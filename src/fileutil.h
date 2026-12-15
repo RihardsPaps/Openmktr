@@ -1,9 +1,19 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share bounded filesystem workers with generation publication.
+// Share the bounded stat identity encoding with generation validation.
+// Expose bounded batches for independent filesystem checks.
+// Publish retained recipe payloads through byte views.
+// Bound the worker's executable-path session service for compaction.
+// Expose a distinct environment identity for admission diagnostics.
+// Separate existence and file-kind projections from strong metadata reads.
+// Record exact bounded readlink queries in reusable observation snapshots.
 // Drop process-only headers after separating runtime supervision.
 // Expose invocation-scoped environment identities for deferred graph reuse.
 // Validate content fingerprints through exact metadata before hashing again.
 // Batch independent metadata probes with bounded native workers.
+// Expose lifetime-safe identities for valid filesystem observation snapshots.
 // Own invocation state and publish coherent generations with typed freshness.
+// Read mutable execution receipts independently of immutable recipe state.
 // Separate runtime services and preserve scoped resource ownership.
 // Preserve owned path strings through filesystem-probe cache lookups.
 // Track and validate incremental evaluation, include proofs and imported Ninja
@@ -39,9 +49,12 @@
 
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -57,6 +70,9 @@ double GetTimestamp(const char* f);
 // Identity includes ctime so timestamp-preserving replacements invalidate
 // caches.
 std::string GetFileIdentity(std::string_view path);
+std::string_view FormatStatIdentity(const struct stat& st,
+                                    char* buffer,
+                                    size_t capacity);
 std::string GetFileIdentityFromStat(const struct stat& st);
 struct FileMetadata {
   struct stat metadata = {};
@@ -67,6 +83,14 @@ struct FileMetadata {
                              : "unreadable";
   }
 };
+// The visitor receives disjoint ranges and must not access session state.
+constexpr size_t kFileBatch = 128;
+void VisitFileBatches(size_t count,
+                      const std::function<void(size_t, size_t)>& visit);
+void VisitFileBatches(size_t count,
+                      size_t batch,
+                      size_t workers,
+                      const std::function<void(size_t, size_t)>& visit);
 std::vector<FileMetadata> StatFiles(const std::vector<std::string>& paths);
 const std::string* InvocationEnvironmentValue(const std::string& name);
 // Content identity for parsed makefiles. Unlike the metadata identity, this
@@ -104,11 +128,27 @@ class ScopedFileObservations {
   FileObservationState* previous_;
   friend bool ObserveFile(const char*, struct stat*);
   friend bool ObserveFile(const std::string&, struct stat*);
+  friend bool ObserveFileImpl(const std::string&, struct stat*, bool);
+  friend bool ObserveExists(const char*);
+  friend ssize_t ObserveReadlink(const char*, char*, size_t);
   friend void InvalidateFileObservations();
+  friend uint64_t ActiveFileObservationToken();
   static thread_local FileObservationState* active_;
 };
+// Nonzero only while the active metadata snapshot is valid and no filesystem
+// effect is running. Tokens are unique within a build session, including when
+// a nested snapshot is destroyed and another occupies the same address.
+// A shared FileObservationCache deliberately retains its snapshot token.
+uint64_t ActiveFileObservationToken();
 bool ObserveFile(const char* path, struct stat* st);
 bool ObserveFile(const std::string& path, struct stat* st);
+bool ObserveExists(const std::string& path);
+bool ObserveExists(const char* path);
+// Follow symlinks, as stat/Exists do; returns the S_IFMT kind or zero on error.
+mode_t ObserveKind(const std::string& path);
+// Records returned bytes, truncation and errno. The initial reusable vocabulary
+// is the PATH_MAX-sized query used by VPATH; other sizes execute uncached.
+ssize_t ObserveReadlink(const char* path, char* bytes, size_t capacity);
 void InvalidateFileObservations();
 uint64_t FilesystemObservationEpoch();
 bool FilesystemEffectsActive();
@@ -120,17 +160,27 @@ class ScopedFilesystemEffect {
   ScopedFilesystemEffect& operator=(const ScopedFilesystemEffect&) = delete;
 };
 bool ReadNinjaRecipeState(const std::string& path, std::string* state);
+// Successful execution is mutable. Check the pathname and its live object
+// again even when the related recipe definition belongs to a leased graph.
+bool ReadRecipeOutputReceipt(const std::string& path,
+                             size_t limit,
+                             std::string* state);
 std::string NinjaRecipeStateOwner(const std::string& path);
 std::string PublishNinjaRecipeState(const std::string& owner,
-                                    const std::string& state);
+                                    std::string_view state);
 void WriteNinjaRecipeState(const std::string& path, const std::string& state);
 
 std::string GetOutputStamp(std::string_view path);
 void DeleteChangedOutput(std::string_view path, const std::string& previous);
 
 std::string GetExecutablePath();
+size_t ExecutablePathSessionSlot();
+size_t FilesystemSessionSlot();
+size_t InvocationEnvironmentSessionSlot();
+std::optional<size_t> ExecutablePathSessionCapacityBound(size_t limit);
 // Capture before Makefile evaluation mutates the process environment.
 const std::string& InvocationEnvironmentIdentity();
+const std::string& AdmissionEnvironmentIdentity();
 
 using GlobMap = std::unordered_map<std::string, std::vector<std::string>>;
 

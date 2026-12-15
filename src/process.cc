@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share complete writes for oversized shell scripts with graph publication.
 // Keep capture pipes separate from closed standard descriptors during spawn.
 // Centralize spawn error checks and let each temporary recipe be removed once.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -41,6 +42,7 @@
 #include <unordered_set>
 
 #include "fileutil.h"
+#include "graph_optimization.h"
 #include "jobserver.h"
 #include "log.h"
 #include "stats.h"
@@ -227,7 +229,7 @@ int RunCommandImpl(const std::string& shell,
   // shell so flags, variables, and control flow retain their usual meaning.
   std::string& recipe_path = resources.script;
   std::string recipe_command;
-  if (cmd.size() > 120000) {
+  if (cmd.size() > kRecipeArgumentLimit) {
     char path[] = "/tmp/omktr-recipe-XXXXXX";
     int& fd = resources.script_fd;
 #if defined(__linux__)
@@ -238,16 +240,8 @@ int RunCommandImpl(const std::string& shell,
     if (fd < 0)
       CheckProcessCall(errno, "mkstemp failed");
     recipe_path = path;
-    size_t written = 0;
-    while (written < cmd.size()) {
-      ssize_t count =
-          HANDLE_EINTR(write(fd, cmd.data() + written, cmd.size() - written));
-      if (count <= 0) {
-        const int error = count == 0 ? EIO : errno;
-        CheckProcessCall(error, "write recipe failed");
-      }
-      written += count;
-    }
+    if (!WriteGraphBytes(fd, cmd))
+      CheckProcessCall(errno, "write recipe failed");
     const int close_result = close(fd);
     fd = -1;
     if (close_result != 0)
@@ -257,9 +251,7 @@ int RunCommandImpl(const std::string& shell,
   const std::string& shell_command = recipe_path.empty() ? cmd : recipe_command;
   const char* argv[] = {NULL, NULL, NULL, NULL};
   std::string cmd_with_shell;
-  if (shell.empty() || shell[0] != '/' ||
-      shell.find_first_of(" $") != std::string::npos ||
-      shellflag.find_first_of(" \t\r\n'\"\\$`") != std::string::npos) {
+  if (!IsSimpleRecipeShell(shell, shellflag)) {
     // A flag string can contain several shell words (for example -e -c),
     // quoting, or expansions. Let the POSIX shell parse those just as it did
     // in the generated invocation before the jobserver supervisor was added.

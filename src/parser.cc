@@ -1,5 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Parse export assignments once and store one conditional frame per endif.
+// Share rule comment scanning and borrow input while parsing.
 // Own invocation state and publish coherent generations with typed freshness.
+// Keep assignment RHS effects out of export-name evaluation.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed build execution, evaluation, or portability for this fork.
@@ -78,27 +81,12 @@ bool HasUnterminatedReference(std::string_view value) {
   return !closers.empty();
 }
 
-std::string StripRuleComment(std::string_view line) {
-  bool escaped = false;
-  for (size_t i = 0; i < line.size(); ++i) {
-    char c = line[i];
-    if (c == '#' && !escaped)
-      return std::string(line.substr(0, i));
-    if (c == '\\')
-      escaped = !escaped;
-    else
-      escaped = false;
-  }
-  return std::string(line);
-}
-
 }  // namespace
 
 class Parser {
   struct IfState {
-    IfStmt* stmt;
-    bool is_in_else;
-    int num_nest;
+    std::vector<Stmt*>* parent;
+    std::vector<Stmt*>* pending_else;
   };
 
   typedef void (Parser::*DirectiveHandler)(std::string_view line,
@@ -107,29 +95,22 @@ class Parser {
 
  public:
   Parser(std::string_view buf, const char* filename, std::vector<Stmt*>* stmts)
-      : buf_(buf),
-        stmts_(stmts),
-        out_stmts_(stmts),
-        loc_(filename, 0),
-        fixed_lineno_(false) {}
+      : buf_(buf), out_stmts_(stmts), loc_(filename, 0), fixed_lineno_(false) {}
 
   Parser(std::string_view buf,
          const Loc& loc,
          std::vector<Stmt*>* stmts,
          bool argv_assignment = false)
       : buf_(buf),
-        stmts_(stmts),
         out_stmts_(stmts),
         loc_(loc),
         fixed_lineno_(true),
         argv_assignment_(argv_assignment) {}
 
   void Parse() {
-    l_ = 0;
-
     for (l_ = 0; l_ < buf_.size();) {
       size_t lf_cnt = 0;
-      size_t e = FindEndOfLine(&lf_cnt);
+      size_t e = FindEndOfLine(buf_, l_, &lf_cnt);
       if (!fixed_lineno_)
         loc_.lineno++;
       std::string_view line(buf_.data() + l_, e - l_);
@@ -169,16 +150,6 @@ class Parser {
     Errors().push_back(stmt);
   }
 
-  size_t FindEndOfLine(size_t* lf_cnt) {
-    return ::FindEndOfLine(buf_, l_, lf_cnt);
-  }
-
-  Value* ParseExpr(Loc* loc,
-                   std::string_view s,
-                   ParseExprOpt opt = ParseExprOpt::NORMAL) {
-    return ::ParseExpr(loc, s, opt);
-  }
-
   void ParseLine(std::string_view line) {
     if (!define_name_.empty()) {
       ParseInsideDefine(line);
@@ -189,20 +160,6 @@ class Parser {
       return;
 
     current_directive_ = AssignDirective::NONE;
-
-    // Conditional directives may be indented with a tab inside a
-    // conditional block.  They must close the makefile conditional rather
-    // than become a recipe for an earlier expansion-only line.
-    if (line[0] == '\t' && !if_stack_.empty() && !after_rule_) {
-      const std::string_view indented = TrimLeftSpace(line);
-      const std::string_view directive = GetDirective(indented);
-      if (directive == "ifdef" || directive == "ifndef" ||
-          directive == "ifeq" || directive == "ifneq" || directive == "else" ||
-          directive == "endif") {
-        HandleDirective(indented, make_directives_);
-        return;
-      }
-    }
 
     if (line[0] == '\t' && after_rule_) {
       CommandStmt* stmt = new CommandStmt();
@@ -220,11 +177,8 @@ class Parser {
     if (line.empty() || line[0] == '#')
       return;
 
-    if (HandleDirective(line, make_directives_)) {
-      return;
-    }
-
-    ParseRuleOrAssign(line);
+    if (!HandleDirective(line))
+      ParseRuleOrAssign(line);
   }
 
   void ParseRuleOrAssign(std::string_view line) {
@@ -244,8 +198,11 @@ class Parser {
 
   void ParseRule(std::string_view line, size_t sep) {
     if (current_directive_ != AssignDirective::NONE) {
-      if (IsInExport())
+      if (static_cast<int>(current_directive_) &
+          static_cast<int>(AssignDirective::EXPORT)) {
+        CreateExport(line, true);
         return;
+      }
       if (sep != std::string::npos) {
         sep += orig_line_with_directives_.size() - line.size();
       }
@@ -265,9 +222,8 @@ class Parser {
     rule_stmt->has_literal_colon = sep != std::string::npos && line[sep] == ':';
     rule_stmt->set_loc(loc_);
 
-    std::string rule_without_comment = StripRuleComment(line);
-    size_t found = FindTwoOutsideParen(
-        std::string_view(rule_without_comment).substr(sep + 1), '=', ';');
+    size_t found =
+        FindTwoOutsideParen(StripRuleComment(line).substr(sep + 1), '=', ';');
     Loc mutable_loc(loc_);
     if (found != std::string::npos) {
       found += sep + 1;
@@ -301,8 +257,8 @@ class Parser {
     // particular, $(eval ...) may define a rule, but that rule comes from the
     // eval text parsed below, not from the line containing the function call.
     const bool standalone_expansion = [&] {
-      for (std::string_view name : {"error", "warning", "info", "eval"}) {
-        const std::string prefix = "$(" + std::string(name) + " ";
+      for (std::string_view prefix :
+           {"$(error ", "$(warning ", "$(info ", "$(eval "}) {
         if (line.substr(0, prefix.size()) != prefix)
           continue;
         // The whole line must be one function expression; a variable
@@ -349,7 +305,7 @@ class Parser {
     stmt->rhs =
         op == AssignOp::EQ &&
                 HasUnterminatedReference(
-                    argv_assignment_ ? std::string(rhs) : StripRuleComment(rhs))
+                    argv_assignment_ ? rhs : StripRuleComment(rhs))
             ? static_cast<Value*>(new DeferredParseError(mutable_loc, rhs))
             : ParseExpr(
                   &mutable_loc, rhs,
@@ -474,24 +430,35 @@ class Parser {
     define_name_ = std::string_view();
   }
 
-  void EnterIf(IfStmt* stmt) {
-    IfState st;
-    st.stmt = stmt;
-    st.is_in_else = false;
-    st.num_nest = num_if_nest_;
-    if_stack_.push(st);
-    out_stmts_ = &stmt->true_stmts;
+  void ParseIf(std::string_view line, std::string_view directive) {
+    ParseCondition(line, directive, false);
   }
 
-  void ParseIfdef(std::string_view line, std::string_view directive) {
-    IfStmt* stmt = new IfStmt();
+  void ParseCondition(std::string_view line,
+                      std::string_view directive,
+                      bool chained) {
+    auto* stmt = new IfStmt();
     stmt->set_loc(loc_);
-    stmt->op = directive[2] == 'n' ? CondOp::IFNDEF : CondOp::IFDEF;
-    Loc mutable_loc(loc_);
-    stmt->lhs = ParseExpr(&mutable_loc, line);
-    stmt->rhs = NULL;
+    const bool negate = directive[2] == 'n';
+    if (directive == "ifdef" || directive == "ifndef") {
+      stmt->op = negate ? CondOp::IFNDEF : CondOp::IFDEF;
+      Loc mutable_loc(loc_);
+      stmt->lhs = ParseExpr(&mutable_loc, line);
+      stmt->rhs = nullptr;
+    } else {
+      stmt->op = negate ? CondOp::IFNEQ : CondOp::IFEQ;
+      if (!ParseIfEqCond(line, stmt)) {
+        Error("*** invalid syntax in conditional.");
+        return;
+      }
+    }
     out_stmts_->push_back(stmt);
-    EnterIf(stmt);
+    // An else-if is a nested AST node but shares its parent's endif.
+    if (chained)
+      if_stack_.top().pending_else = &stmt->false_stmts;
+    else
+      if_stack_.push({out_stmts_, &stmt->false_stmts});
+    out_stmts_ = &stmt->true_stmts;
   }
 
   bool ParseIfEqCond(std::string_view s, IfStmt* stmt) {
@@ -538,40 +505,25 @@ class Parser {
     return true;
   }
 
-  void ParseIfeq(std::string_view line, std::string_view directive) {
-    IfStmt* stmt = new IfStmt();
-    stmt->set_loc(loc_);
-    stmt->op = directive[2] == 'n' ? CondOp::IFNEQ : CondOp::IFEQ;
-
-    if (!ParseIfEqCond(line, stmt)) {
-      Error("*** invalid syntax in conditional.");
-      return;
-    }
-
-    out_stmts_->push_back(stmt);
-    EnterIf(stmt);
-  }
-
   void ParseElse(std::string_view line, std::string_view) {
     if (!CheckIfStack("else"))
       return;
-    IfState& st = if_stack_.top();
-    if (st.is_in_else) {
+    auto& st = if_stack_.top();
+    if (!st.pending_else) {
       Error("*** only one `else' per conditional.");
       return;
     }
-    st.is_in_else = true;
-    out_stmts_ = &st.stmt->false_stmts;
-
-    std::string_view next_if = TrimLeftSpace(line);
-    if (next_if.empty())
+    out_stmts_ = st.pending_else;
+    st.pending_else = nullptr;
+    line = TrimLeftSpace(line);
+    if (line.empty())
       return;
-
-    num_if_nest_ = st.num_nest + 1;
-    if (!HandleDirective(next_if, else_if_directives_)) {
+    const auto directive = GetDirective(line);
+    if (directive == "ifdef" || directive == "ifndef" || directive == "ifeq" ||
+        directive == "ifneq")
+      ParseCondition(DirectiveBody(line, directive), directive, true);
+    else
       WARN_LOC(loc_, "extraneous text after `else' directive");
-    }
-    num_if_nest_ = 0;
   }
 
   void ParseEndif(std::string_view line, std::string_view) {
@@ -581,24 +533,8 @@ class Parser {
       Error("extraneous text after `endif` directive");
       return;
     }
-    int num_nest = if_stack_.top().num_nest;
-    for (int i = 0; i <= num_nest; i++) {
-      if_stack_.pop();
-    }
-    if (if_stack_.empty()) {
-      out_stmts_ = stmts_;
-    } else {
-      const IfState& st = if_stack_.top();
-      if (st.is_in_else)
-        out_stmts_ = &st.stmt->false_stmts;
-      else
-        out_stmts_ = &st.stmt->true_stmts;
-    }
-  }
-
-  bool IsInExport() const {
-    return (static_cast<int>(current_directive_) &
-            static_cast<int>(AssignDirective::EXPORT));
+    out_stmts_ = if_stack_.top().parent;
+    if_stack_.pop();
   }
 
   void CreateExport(std::string_view line, bool is_export) {
@@ -610,26 +546,13 @@ class Parser {
     out_stmts_->push_back(stmt);
   }
 
-  void ParseOverride(std::string_view line, std::string_view) {
+  void ParseModifier(std::string_view line, std::string_view directive) {
+    const auto modifier = directive == "export" ? AssignDirective::EXPORT
+                                                : AssignDirective::OVERRIDE;
     current_directive_ = static_cast<AssignDirective>(
-        (static_cast<int>(current_directive_) |
-         static_cast<int>(AssignDirective::OVERRIDE)));
-    if (HandleDirective(line, assign_directives_))
-      return;
-    if (IsInExport()) {
-      CreateExport(line, true);
-    }
-    ParseRuleOrAssign(line);
-  }
-
-  void ParseExport(std::string_view line, std::string_view) {
-    current_directive_ = static_cast<AssignDirective>(
-        (static_cast<int>(current_directive_) |
-         static_cast<int>(AssignDirective::EXPORT)));
-    if (HandleDirective(line, assign_directives_))
-      return;
-    CreateExport(line, true);
-    ParseRuleOrAssign(line);
+        static_cast<int>(current_directive_) | static_cast<int>(modifier));
+    if (!HandleDirective(line))
+      ParseRuleOrAssign(line);
   }
 
   void ParseUnexport(std::string_view line, std::string_view) {
@@ -651,23 +574,29 @@ class Parser {
   }
 
   std::string_view GetDirective(std::string_view line) {
-    if (line.size() < shortest_directive_len_)
-      return std::string_view();
-    std::string_view prefix = line.substr(0, longest_directive_len_ + 1);
-    size_t space_index = prefix.find_first_of(" \t#");
-    return prefix.substr(0, space_index);
+    // Inspect at most one character beyond the longest directive.
+    const auto prefix = line.substr(0, sizeof("override"));
+    return prefix.substr(0, prefix.find_first_of(" \t#"));
   }
 
-  bool HandleDirective(std::string_view line,
-                       const DirectiveMap& directive_map) {
-    std::string_view directive = GetDirective(line);
-    auto found = directive_map.find(directive);
-    if (found == directive_map.end())
-      return false;
-
-    std::string_view rest = TrimRightSpace(
+  std::string_view DirectiveBody(std::string_view line,
+                                 std::string_view directive) {
+    return TrimRightSpace(
         RemoveComment(TrimLeftSpace(line.substr(directive.size()))));
-    (this->*found->second)(rest, directive);
+  }
+
+  bool HandleDirective(std::string_view line) {
+    if (line.size() < 4)
+      return false;
+    const auto directive = GetDirective(line);
+    auto found = make_directives_.find(directive);
+    if (found == make_directives_.end())
+      return false;
+    if (current_directive_ != AssignDirective::NONE &&
+        found->second != &Parser::ParseModifier &&
+        found->second != &Parser::ParseDefine)
+      return false;
+    (this->*found->second)(DirectiveBody(line, directive), directive);
     return true;
   }
 
@@ -678,7 +607,6 @@ class Parser {
   // a rule, see testcase/rule_in_var.mk.
   bool after_rule_ = false;
 
-  std::vector<Stmt*>* stmts_;
   std::vector<Stmt*>* out_stmts_;
 
   std::string_view define_name_;
@@ -690,7 +618,6 @@ class Parser {
   std::string_view orig_line_with_directives_;
   AssignDirective current_directive_;
 
-  int num_if_nest_ = 0;
   std::stack<IfState> if_stack_;
 
   Loc loc_;
@@ -698,10 +625,6 @@ class Parser {
   bool argv_assignment_ = false;
 
   const static DirectiveMap make_directives_;
-  const static DirectiveMap else_if_directives_;
-  const static DirectiveMap assign_directives_;
-  const static size_t shortest_directive_len_;
-  const static size_t longest_directive_len_;
 };
 
 void Parse(Makefile* mk) {
@@ -735,42 +658,11 @@ const Parser::DirectiveMap Parser::make_directives_ = {
     {"include", &Parser::ParseInclude},   {"-include", &Parser::ParseInclude},
     {"sinclude", &Parser::ParseInclude},  {"define", &Parser::ParseDefine},
     {"load", &Parser::ParseLoad},         {"vpath", &Parser::ParseVpath},
-    {"undefine", &Parser::ParseUndefine}, {"ifdef", &Parser::ParseIfdef},
-    {"ifndef", &Parser::ParseIfdef},      {"ifeq", &Parser::ParseIfeq},
-    {"ifneq", &Parser::ParseIfeq},        {"else", &Parser::ParseElse},
-    {"endif", &Parser::ParseEndif},       {"override", &Parser::ParseOverride},
-    {"export", &Parser::ParseExport},     {"unexport", &Parser::ParseUnexport}};
-
-const Parser::DirectiveMap Parser::else_if_directives_ = {
-    {"ifdef", &Parser::ParseIfdef},
-    {"ifndef", &Parser::ParseIfdef},
-    {"ifeq", &Parser::ParseIfeq},
-    {"ifneq", &Parser::ParseIfeq},
-};
-
-const Parser::DirectiveMap Parser::assign_directives_ = {
-    {"define", &Parser::ParseDefine},
-    {"export", &Parser::ParseExport},
-    {"override", &Parser::ParseOverride},
-};
-
-const size_t Parser::shortest_directive_len_ = []() {
-  size_t result = 9999;
-  for (auto p : Parser::make_directives_) {
-    size_t len = p.first.size();
-    result = std::min(len, result);
-  }
-  return result;
-}();
-
-const size_t Parser::longest_directive_len_ = []() {
-  size_t result = 0;
-  for (auto p : Parser::make_directives_) {
-    size_t len = p.first.size();
-    result = std::max(len, result);
-  }
-  return result;
-}();
+    {"undefine", &Parser::ParseUndefine}, {"ifdef", &Parser::ParseIf},
+    {"ifndef", &Parser::ParseIf},         {"ifeq", &Parser::ParseIf},
+    {"ifneq", &Parser::ParseIf},          {"else", &Parser::ParseElse},
+    {"endif", &Parser::ParseEndif},       {"override", &Parser::ParseModifier},
+    {"export", &Parser::ParseModifier},   {"unexport", &Parser::ParseUnexport}};
 
 void ParseAssignStatement(std::string_view line,
                           size_t sep,

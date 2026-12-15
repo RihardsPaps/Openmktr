@@ -1,4 +1,11 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use ordered node views for aggregate emission validation.
+// Retire the unreachable tagged-root path and keep aggregate and live roots.
+// Drop the unused provisional mixed-demand interface.
+// Validate fragments and sources from the request-owned sidecar storage.
+// Check retained aggregate edge spelling and ordered source names.
+// Check snapshot emissions against their ordered typed sources.
+// Bind retained emission checks to their strict generation owner.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed build execution, evaluation, or portability for this fork.
@@ -26,6 +33,8 @@
 
 #include <time.h>
 
+#include <memory>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,8 +42,39 @@
 #include "dep.h"
 
 class Evaluator;
+struct EmissionRecord;
+namespace capsule_arena {
+class NodeView;
+}
+namespace graph_capsule {
+struct ArenaGeneration;
+}
+namespace resolved_graph {
+class ContextTable;
+}
+
+// Pure, request-local check; it neither publishes nor reserves an owner.
+bool RetainedAggregatePlanCurrent(const AggregateResolvedRoot& root,
+                                  Evaluator* ev);
+
+bool RetainedAggregateEmissionCurrent(
+    const std::pmr::vector<std::shared_ptr<const EmissionRecord>>& fragments,
+    std::string_view target,
+    const std::pmr::vector<capsule_arena::NodeView>& sources,
+    const graph_capsule::ArenaGeneration& generation,
+    Evaluator* evaluator);
+bool AggregateEmissionHeaderMatches(
+    const EmissionRecord& fragment,
+    std::string_view target,
+    const std::pmr::vector<capsule_arena::NodeView>& sources,
+    std::string_view snapshot_token);
 
 void GenerateNinja(const std::vector<NamedDepNode>& nodes,
+                   Evaluator* ev,
+                   const std::string& orig_args,
+                   double start_time);
+
+void GenerateNinja(const std::vector<ResolvedRoot>& nodes,
                    Evaluator* ev,
                    const std::string& orig_args,
                    double start_time);

@@ -1,4 +1,6 @@
 > FORK MODIFICATION NOTICE (2026)
+> Documented checked VPATH provider regeneration and stamp migration.
+> Documented opt-in dependency graph reuse and its verification limits.
 > Reconciled current usage, Portage manager interfaces and measured performance.
 > Locked current distribution dependencies and added selectable Zstandard workspace packing.
 > Fixed reuse of inherited recursive recipe reservations.
@@ -224,6 +226,10 @@ results, and generation arguments retain the existing invalidation checks.
 The stamp persists generation arguments and relevant environment values;
 repeat the desired targets and variable assignments on each invocation.
 Changing `MODE=release` to `MODE=debug`, for example, regenerates the graph.
+VPATH checks include earlier missing candidates and source-following links, so
+changes that select a different provider regenerate the graph. Older stamp
+formats regenerate once after upgrading, including when executable-identity
+checks are explicitly ignored.
 Standard-input Makefiles always regenerate. A failed generation stops the build.
 
 This mode writes its graph, environment script, launcher, and stamp into
@@ -394,6 +400,15 @@ See [Ninja graph optimizations](docs/graph-optimizations.md) for evaluation reus
 generated-include certificates, selective recursive import, compact rules,
 `write-if-changed`, and the optional Linux filesystem monitor. The guide records
 current behavior and links to measured performance results.
+
+Experimental [graph reuse controls](docs/idea01-orchestration/CURRENT.md)
+are disabled by default, including under the aggressive profile.
+[Resolved subgraphs](docs/resolved-subgraphs.md) can reuse dependency
+decisions alongside prepared recipes and Ninja output fragments.
+[Graph capsules](docs/terminal-graph-capsules.md) combine these steps for
+eligible groups of targets. The two approaches are mutually exclusive.
+Validation and storage can cost more than recomputing the graph, especially
+on small builds.
 
 Both modes share the same parser, evaluator, and dependency resolver. The
 execution path branches after Openmktr has interpreted the Makefile's rules.

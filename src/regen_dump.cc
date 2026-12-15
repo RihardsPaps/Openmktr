@@ -1,7 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
-// Decode the KAT6 stamp with imported validation plans.
-// Own invocation state and publish coherent generations with typed freshness.
-// Changed by the Openmktr fork, maintained by Rihards Paps and
+// Decode KAT7, KAT8 and KAT9 stamps with shell environments and validation
+// plans. Own invocation state and publish coherent generations with typed
+// freshness. Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed build execution, evaluation, or portability for this fork.
 // Validate recursive reuse, regeneration inputs, and shared recipe budgets.
@@ -107,7 +107,9 @@ int stamp_dump_main(int argc, char* argv[]) {
     ERROR("Incomplete stamp file");
   char magic[4];
   if (fread(magic, 1, sizeof(magic), fp) != sizeof(magic) ||
-      memcmp(magic, "KAT6", sizeof(magic)) != 0)
+      (memcmp(magic, "KAT7", sizeof(magic)) != 0 &&
+       memcmp(magic, "KAT8", sizeof(magic)) != 0 &&
+       memcmp(magic, "KAT9", sizeof(magic)) != 0))
     ERROR("Unsupported stamp file");
   if (LoadInt(fp) < 0)
     ERROR("Incomplete stamp file");
@@ -190,6 +192,11 @@ int stamp_dump_main(int argc, char* argv[]) {
       ERROR("Incomplete stamp file");
     if (!LoadString(fp, &cmd))
       ERROR("Incomplete stamp file");
+    LoadVecString(fp);  // Captured shell environment.
+    LoadVecString(fp);  // Explicitly unset shell variables.
+    std::string environment_observations;
+    if (!LoadString(fp, &environment_observations))
+      ERROR("Incomplete stamp file");
     if (!LoadString(fp, &result))
       ERROR("Incomplete stamp file");
     int status = LoadInt(fp);
@@ -245,6 +252,12 @@ int stamp_dump_main(int argc, char* argv[]) {
         printf("cmd type: WRITE\n");
       } else if (op == CommandOp::APPEND) {
         printf("cmd type: APPEND\n");
+      } else if (op == CommandOp::GLOB) {
+        printf("cmd type: GLOB\n");
+      } else if (op == CommandOp::REALPATH) {
+        printf("cmd type: REALPATH\n");
+      } else if (op == CommandOp::EVAL_BARRIER) {
+        printf("cmd type: EVAL_BARRIER\n");
       }
       if (op == CommandOp::SHELL)
         printf("  status: %d\n", status);

@@ -24,17 +24,131 @@
 namespace {
 
 constexpr size_t kMaximumIncrementalEvaluationCacheBytes = 8 * 1024 * 1024;
+constexpr size_t kMaximumEvaluationMemoryBytes = 60 * 1024 * 1024;
+constexpr size_t kMaximumFingerprintMemos = 65536;
+constexpr size_t kFingerprintMemoBytes = 64;
 thread_local IncrementalEvaluator* active_evaluation = nullptr;
+
+// Borrow only while inspecting a binding or an immutable dictionary atom.
+// The canonical v8 encoding stays unchanged; hashes only select candidates.
+struct FingerprintView {
+  char origin;
+  std::string_view flavor;
+  std::string_view text;
+  std::string_view expression;
+  std::string_view target_append;
+  bool recursive = false;
+  bool has_target_append = false;
+  char defined;
+  char readonly;
+  char operation;
+
+  size_t EncodedSize() const {
+    return 1 + 8 + flavor.size() + 8 + text.size() +
+           (recursive ? 8 + expression.size() : 0) + 3 +
+           (has_target_append ? 8 + target_append.size() : 0);
+  }
+
+  size_t Hash() const {
+    // libc++'s bulk string hash avoids a new byte-at-a-time hot loop. Each
+    // field, including presence bits and empty fields, contributes separately.
+    size_t result = static_cast<unsigned char>(origin);
+    auto add = [&](size_t value) {
+      result ^= value + size_t(0x9e3779b9) + (result << 6) + (result >> 2);
+    };
+    for (std::string_view field : {flavor, text, expression, target_append})
+      add(std::hash<std::string_view>{}(field));
+    add(recursive);
+    add(has_target_append);
+    add(static_cast<unsigned char>(defined));
+    add(static_cast<unsigned char>(readonly));
+    add(static_cast<unsigned char>(operation));
+    return result;
+  }
+
+  bool operator==(const FingerprintView& other) const {
+    return origin == other.origin && flavor == other.flavor &&
+           text == other.text && expression == other.expression &&
+           target_append == other.target_append &&
+           recursive == other.recursive &&
+           has_target_append == other.has_target_append &&
+           defined == other.defined && readonly == other.readonly &&
+           operation == other.operation;
+  }
+
+  static bool Decode(std::string_view bytes, FingerprintView* result) {
+    if (bytes.empty() || bytes.front() < '0' || bytes.front() > '7')
+      return false;
+    result->origin = bytes.front();
+    bytes.remove_prefix(1);
+    if (!ConsumeGraphStringView(&bytes, &result->flavor) ||
+        !ConsumeGraphStringView(&bytes, &result->text))
+      return false;
+    result->recursive = result->flavor == "recursive";
+    if (result->recursive &&
+        !ConsumeGraphStringView(&bytes, &result->expression))
+      return false;
+    if (bytes.size() < 3)
+      return false;
+    result->defined = bytes[0];
+    result->readonly = bytes[1];
+    result->operation = bytes[2];
+    bytes.remove_prefix(3);
+    result->has_target_append = !bytes.empty();
+    if (result->has_target_append &&
+        !ConsumeGraphStringView(&bytes, &result->target_append))
+      return false;
+    return bytes.empty();
+  }
+
+  std::string Encode() const {
+    // Keep the existing append sequence and actual-capacity admission check.
+    std::string result(1, origin);
+    AppendGraphString(flavor, &result);
+    AppendGraphString(text, &result);
+    if (recursive)
+      AppendGraphString(expression, &result);
+    result += defined;
+    result += readonly;
+    result += operation;
+    if (has_target_append)
+      AppendGraphString(target_append, &result);
+    return result;
+  }
+};
+
+bool ConsumeCount(std::string_view* bytes, size_t maximum, size_t* result) {
+  std::string_view text;
+  if (!ConsumeGraphStringView(bytes, &text) || text.empty())
+    return false;
+  size_t value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9' || static_cast<size_t>(c - '0') > maximum ||
+        value > (maximum - (c - '0')) / 10)
+      return false;
+    value = value * 10 + c - '0';
+  }
+  *result = value;
+  return true;
+}
 }  // namespace
 
 size_t IncrementalEvaluator::EntryBytes(const Entry& entry) const {
   size_t bytes = 256 + 2 * entry.key.size() + entry.result.size();
   for (const auto& read : entry.reads)
-    bytes += 128 + 2 * read.first.size() + read.second.size();
+    bytes += 128 + 2 * read.first.size();
   for (const auto& condition : entry.preconditions)
-    bytes += 96 + condition.first.size() + condition.second.size();
+    bytes += 96 + condition.first.size();
   for (const auto& event : entry.uses)
     bytes += 32 + event.size();
+  for (const auto& operand : entry.operands) {
+    bytes += 96 + operand.identity.size() + operand.value.size();
+    for (const auto& event : operand.uses)
+      bytes += 32 + event.size();
+  }
+  for (const auto& write : entry.writes)
+    bytes += 160 + write.operation.size() + write.scope.size() +
+             write.name.size() + write.value.size();
   return bytes;
 }
 
@@ -51,10 +165,16 @@ void IncrementalEvaluator::StoreEntry(Entry entry) {
   EraseEntry(entry.key);
   if (bytes > 4 * 1024 * 1024)
     return;
-  while (!entries_.empty() && (entries_bytes_ + bytes > 60 * 1024 * 1024 ||
-                               entries_.size() >= 100000))
+  const size_t overhead =
+      fingerprint_bytes_ + kFingerprintMemoBytes * fingerprint_memo_.size();
+  while (!entries_.empty() &&
+         (entries_bytes_ + bytes + overhead > kMaximumEvaluationMemoryBytes ||
+          entries_.size() >= 100000))
     EraseEntry(entries_.begin()->first);
+  if (bytes + overhead > kMaximumEvaluationMemoryBytes)
+    return;
   const std::string key = entry.key;
+  entry.visited = true;
   entries_.emplace(key, std::move(entry));
   entries_bytes_ += bytes;
 }
@@ -174,8 +294,23 @@ void IncrementalEvaluator::ReplayObservation(std::string_view record) {
     if (ConsumeGraphString(&record, &argument) &&
         ConsumeGraphString(&record, &expected) && record.empty())
       ReplayNativeFileRead(evaluator_, argument, expected == "missing");
+  } else if (kind == "content") {
+    std::string_view context, value;
+    if (ConsumeGraphString(&record, &argument) &&
+        ConsumeGraphStringView(&record, &context) &&
+        ConsumeGraphString(&record, &expected) &&
+        ConsumeGraphStringView(&record, &value) && record.empty())
+      ReplayNativeFileRead(evaluator_, argument, expected == "missing");
   } else if (kind == "glob") {
-    // Validation already registered the complete positive/negative query.
+    if (ConsumeGraphString(&record, &argument)) {
+      std::vector<std::string> matches;
+      while (!record.empty()) {
+        if (!ConsumeGraphString(&record, &expected))
+          return;
+        matches.push_back(expected);
+      }
+      RecordNativeGlob(evaluator_, argument, matches);
+    }
   } else if (kind == "find") {
     std::string shell, shellflag, packet;
     if (ConsumeGraphString(&record, &shell) &&
@@ -266,11 +401,11 @@ bool IncrementalEvaluator::AppendScopeIdentity(std::string* key) {
   }
   AppendGraphString(std::to_string(locals_.size()), key);
   for (const auto& binding : locals_) {
-    const std::string identity = Fingerprint(binding.binding);
-    if (identity.empty())
+    FingerprintRef identity = Fingerprint(binding.binding);
+    if (!identity)
       return false;
     AppendGraphString(binding.name, key);
-    AppendGraphString(identity, key);
+    AppendGraphString(*identity, key);
     if (key->size() > 1024 * 1024)
       return false;
   }
@@ -288,54 +423,6 @@ Var* IncrementalEvaluator::StateBinding(const std::string& observation) {
   return evaluator_->PeekVar(name);
 }
 
-bool IncrementalEvaluator::DecodeOperands(const std::string& bytes,
-                                          std::vector<OperandRecord>* operands,
-                                          std::vector<std::string>* writes) {
-  std::string_view view(bytes);
-  std::string count;
-  auto number = [&](size_t* value) {
-    if (!ConsumeGraphString(&view, &count) || count.empty() ||
-        count.find_first_not_of("0123456789") != std::string::npos)
-      return false;
-    char* end;
-    unsigned long n = strtoul(count.c_str(), &end, 10);
-    if (*end || n > 4096)
-      return false;
-    *value = n;
-    return true;
-  };
-  size_t n;
-  if (!number(&n))
-    return false;
-  size_t total_uses = 0;
-  for (size_t i = 0; i < n; ++i) {
-    OperandRecord operand;
-    size_t uses;
-    if (!ConsumeGraphString(&view, &operand.identity) ||
-        !ConsumeGraphString(&view, &operand.value) || !number(&uses) ||
-        operand.identity.size() > 1024 * 1024 ||
-        operand.value.size() > 1024 * 1024 || (total_uses += uses) > 4096)
-      return false;
-    for (size_t j = 0; j < uses; ++j) {
-      std::string name;
-      if (!ConsumeGraphString(&view, &name) || name.empty() ||
-          name.find_first_of("iovsg") != 0)
-        return false;
-      operand.uses.push_back(std::move(name));
-    }
-    operands->push_back(std::move(operand));
-  }
-  if (!number(&n))
-    return false;
-  for (size_t i = 0; i < n; ++i) {
-    std::string operation;
-    if (!ConsumeGraphString(&view, &operation))
-      return false;
-    writes->push_back(std::move(operation));
-  }
-  return view.empty();
-}
-
 bool IncrementalEvaluator::AdmitRecording() {
   if (!enabled_ || admission_disabled_)
     return false;
@@ -351,13 +438,10 @@ bool IncrementalEvaluator::AdmitRecording() {
       state.reusable = false;
     for (auto& region : regions_)
       region.reusable = false;
-    // A miss-heavy source can otherwise keep serializing a cache that its next
-    // evaluation will reject again. Once admission is closed, none of these
-    // entries can be replayed during this evaluation, so discard the inherited
-    // working set and let the cache shrink to the useful entries seen before
-    // the cutoff.
-    entries_.clear();
-    entries_bytes_ = 0;
+    // Fingerprinting can close admission while a caller is validating an
+    // entry through an iterator into entries_. Mark every active region
+    // unusable immediately, but defer destroying entries until Save(), after
+    // evaluation has unwound. No new replay may start after this cutoff.
     LOG_STAT("evaluation recording disabled after %zu hits and %zu misses",
              hits_, misses_);
     LOG_STAT("evaluation recording work: %zu bytes", recording_bytes_);
@@ -379,7 +463,9 @@ void IncrementalEvaluator::AccountRecording(size_t bytes) {
 }
 
 bool IncrementalEvaluator::BeginStatement(const Stmt* statement) {
-  if (!AdmitRecording() ||
+  // A validated prefix describes the filesystem before later applied effects.
+  // Its ordered query replay must run before caches may inspect current state.
+  if (HasValidatedEvaluationPrefix() || !AdmitRecording() ||
       g_flags.graph_optimizations != Flags::GraphOptimizations::kAggressive)
     return false;
   // Nested eval creates mutations inside an expansion. That expansion must
@@ -389,6 +475,7 @@ bool IncrementalEvaluator::BeginStatement(const Stmt* statement) {
   for (auto& expression : regions_)
     expression.reusable = false;
   StateRegion state;
+  state.entry.statement = true;
   state.entry.key = StatementIdentity(statement);
   AccountRecording(state.entry.key.size());
   if (admission_disabled_)
@@ -420,15 +507,21 @@ bool IncrementalEvaluator::BeginStatement(const Stmt* statement) {
       }
     }
     checking_state_ = false;
-    valid = valid && DecodeOperands(found->second.result, &state.operands,
-                                    &state.expected_writes);
+    valid = valid && !admission_disabled_ && found->second.statement;
+    if (valid) {
+      state.operands = found->second.operands;
+      state.expected_writes = found->second.writes;
+    }
     for (const auto& operand : state.operands)
       for (const auto& name : operand.uses)
         if (name.front() != 'i' && name.front() != 'o' &&
             !found->second.reads.count(name))
           valid = false;
     if (valid) {
-      state.entry = found->second;
+      state.entry.reads = found->second.reads;
+      state.entry.read_order = found->second.read_order;
+      state.entry.preconditions = found->second.preconditions;
+      state.entry.uses = found->second.uses;
       state.replay = true;
     } else {
       state.operands.clear();
@@ -447,16 +540,24 @@ void IncrementalEvaluator::StateWrite(std::string_view operation,
                                       std::string_view value) {
   if (states_.empty() || !states_.back().reusable)
     return;
+  RecordStateWrite({std::string(operation), std::string(scope),
+                    std::string(name), std::string(value), nullptr});
+}
+
+void IncrementalEvaluator::RecordStateWrite(WriteRecord record) {
+  if (states_.empty() || !states_.back().reusable)
+    return;
   auto& state = states_.back();
-  if (state.writes.size() >= 4096 || value.size() > 1024 * 1024) {
+  if (state.writes.size() >= 4096 || record.value.size() > 1024 * 1024) {
     state.reusable = false;
     return;
   }
-  std::string record;
-  for (std::string_view field : {operation, scope, name, value})
-    AppendGraphString(field, &record);
-  AccountRecording(record.size());
-  state.write_bytes += record.size();
+  const size_t bytes = 160 + record.operation.size() + record.scope.size() +
+                       record.name.size() + record.value.size();
+  AccountRecording(bytes);
+  if (admission_disabled_)
+    return;
+  state.write_bytes += bytes;
   if (state.write_bytes > 1024 * 1024) {
     state.reusable = false;
     return;
@@ -469,12 +570,13 @@ void IncrementalEvaluator::StateWriteVar(std::string_view scope,
                                          Var* value) {
   if (states_.empty() || !states_.back().reusable)
     return;
-  const std::string fingerprint = Fingerprint(value);
-  if (fingerprint.empty()) {
+  FingerprintRef fingerprint = Fingerprint(value);
+  if (!fingerprint) {
     states_.back().reusable = false;
     return;
   }
-  StateWrite("binding", scope, name, fingerprint);
+  RecordStateWrite(
+      {"binding", std::string(scope), std::string(name), {}, fingerprint});
 }
 
 void IncrementalEvaluator::StateRead(const std::string& name,
@@ -492,8 +594,8 @@ void IncrementalEvaluator::StateRead(const std::string& name,
         return;
       break;
     }
-  std::string fingerprint = Fingerprint(value);
-  if (fingerprint.empty() || name == ".VARIABLES" || name == ".KATI_SYMBOLS") {
+  FingerprintRef fingerprint = Fingerprint(value);
+  if (!fingerprint || name == ".VARIABLES" || name == ".KATI_SYMBOLS") {
     state.reusable = false;
     return;
   }
@@ -506,7 +608,7 @@ void IncrementalEvaluator::StateRead(const std::string& name,
   auto inserted = state.entry.reads.emplace(observation, fingerprint);
   if (inserted.second) {
     state.entry.read_order.push_back(observation);
-    state.observation_bytes += observation.size() + fingerprint.size();
+    state.observation_bytes += observation.size() + sizeof(FingerprintRef);
     if (state.observation_bytes > 1024 * 1024)
       state.reusable = false;
   } else if (inserted.first->second != fingerprint)
@@ -551,10 +653,10 @@ std::string IncrementalEvaluator::Operand(const Value* expression) {
       }
       checking_state_ = false;
     }
-    if (valid) {
+    if (valid && !admission_disabled_) {
       // Restore observation order at the operand's original execution point,
       // after any preceding mutations. Never intern names during validation.
-      OperandRecord operand = state.operands[state.cursor++];
+      const OperandRecord& operand = state.operands[state.cursor++];
       size_t observation_index = 0;
       for (const auto& observation : operand.uses) {
         if (observation.front() == 'o') {
@@ -612,6 +714,9 @@ void IncrementalEvaluator::EndStatement() {
       return;
     }
     if (state.writes == state.expected_writes) {
+      auto found = entries_.find(state.entry.key);
+      if (found != entries_.end())
+        found->second.visited = true;
       ++state_replays_;
       ++state_replay_kinds_[state.kind];
       if (g_flags.regen_debug)
@@ -625,24 +730,10 @@ void IncrementalEvaluator::EndStatement() {
     // regions. Replace the certificate with the accepted current mutations.
     ++state_fallbacks_;
   }
-  std::string bytes;
-  AppendGraphString(std::to_string(state.operands.size()), &bytes);
-  for (const auto& operand : state.operands) {
-    AppendGraphString(operand.identity, &bytes);
-    AppendGraphString(operand.value, &bytes);
-    AppendGraphString(std::to_string(operand.uses.size()), &bytes);
-    for (const auto& name : operand.uses)
-      AppendGraphString(name, &bytes);
-    if (bytes.size() > 1024 * 1024)
-      return;
-  }
-  AppendGraphString(std::to_string(state.writes.size()), &bytes);
-  for (const auto& write : state.writes) {
-    AppendGraphString(write, &bytes);
-    if (bytes.size() > 1024 * 1024)
-      return;
-  }
-  state.entry.result = std::move(bytes);
+  state.entry.operands = std::move(state.operands);
+  state.entry.writes = std::move(state.writes);
+  if (EntryBytes(state.entry) > 1024 * 1024)
+    return;
   StoreEntry(std::move(state.entry));
 }
 
@@ -662,7 +753,7 @@ IncrementalEvaluator::IncrementalEvaluator(Evaluator* evaluator)
   }
   previous_active_ = active_evaluation;
   active_evaluation = this;
-  identity_ = "evaluation-v7\n" + std::string(cwd) + "\n" +
+  identity_ = "evaluation-v8\n" + std::string(cwd) + "\n" +
               GetFileIdentity(GetExecutablePath()) + "\n" +
               g_flags.GraphOptimizationIdentity();
   AppendGraphString(GetExecutablePath(), &identity_);
@@ -687,88 +778,135 @@ IncrementalEvaluator::IncrementalEvaluator(Evaluator* evaluator)
   std::string bytes;
   if (!ReadGraphCache(path_, &bytes))
     return;
+  if (!Load(bytes)) {
+    entries_.clear();
+    entries_bytes_ = 0;
+    fingerprints_.clear();
+    fingerprint_bytes_ = 0;
+    fingerprint_unique_bytes_ = 0;
+  }
+}
+
+bool IncrementalEvaluator::Load(std::string_view bytes) {
   std::string_view view(bytes);
-  std::string identity, key, result, count, name, value;
+  std::string identity;
   if (!ConsumeGraphString(&view, &identity) || identity != identity_)
-    return;
+    return false;
+  size_t count;
+  if (!ConsumeCount(&view, 100000, &count))
+    return false;
+  std::vector<FingerprintRef> dictionary;
+  for (size_t i = 0; i < count; ++i) {
+    std::string value;
+    if (!ConsumeGraphString(&view, &value) || value.empty() ||
+        value.size() > 4 * 1024 * 1024)
+      return false;
+    const size_t previous_count = fingerprints_.size();
+    FingerprintRef fingerprint = InternFingerprint(std::move(value));
+    if (!fingerprint || fingerprints_.size() == previous_count)
+      return false;
+    dictionary.push_back(fingerprint);
+  }
+  auto reference = [&](FingerprintRef* result) {
+    size_t index;
+    if (dictionary.empty() ||
+        !ConsumeCount(&view, dictionary.size() - 1, &index))
+      return false;
+    *result = dictionary[index];
+    return true;
+  };
+  if (!ConsumeCount(&view, 100000, &count))
+    return false;
   size_t loaded_bytes = 0;
-  while (!view.empty() && entries_.size() < 100000) {
+  for (size_t entry_index = 0; entry_index < count; ++entry_index) {
     Entry entry;
+    size_t kind, n;
     if (!ConsumeGraphString(&view, &entry.key) ||
         !ConsumeGraphString(&view, &entry.result) ||
-        !ConsumeGraphString(&view, &count)) {
-      entries_.clear();
-      return;
-    }
-    char* end;
-    unsigned long n = strtoul(count.c_str(), &end, 10);
-    if (end == count.c_str() || *end || n > 4096) {
-      entries_.clear();
-      return;
-    }
-    for (unsigned long i = 0; i < n; ++i) {
-      if (!ConsumeGraphString(&view, &name) ||
-          !ConsumeGraphString(&view, &value)) {
-        entries_.clear();
-        return;
-      }
-      if (!entry.reads.emplace(name, value).second) {
-        entries_.clear();
-        return;
-      }
+        !ConsumeCount(&view, 1, &kind) || entry.key.empty() ||
+        entry.key.size() > 1024 * 1024 || entry.result.size() > 1024 * 1024 ||
+        !ConsumeCount(&view, 4096, &n))
+      return false;
+    entry.statement = kind != 0;
+    if (entry.statement && !entry.result.empty())
+      return false;
+    for (size_t i = 0; i < n; ++i) {
+      std::string name;
+      FingerprintRef fingerprint;
+      if (!ConsumeGraphString(&view, &name) || !reference(&fingerprint) ||
+          !entry.reads.emplace(name, fingerprint).second)
+        return false;
       entry.read_order.push_back(name);
     }
-    if (!ConsumeGraphString(&view, &count)) {
-      entries_.clear();
-      return;
+    if (!ConsumeCount(&view, 4096, &n))
+      return false;
+    for (size_t i = 0; i < n; ++i) {
+      std::string name;
+      FingerprintRef fingerprint;
+      if (!ConsumeGraphString(&view, &name) || !reference(&fingerprint) ||
+          !entry.preconditions.emplace(name, fingerprint).second)
+        return false;
     }
-    n = strtoul(count.c_str(), &end, 10);
-    if (end == count.c_str() || *end || n > 4096) {
-      entries_.clear();
-      return;
-    }
-    for (unsigned long i = 0; i < n; ++i) {
-      if (!ConsumeGraphString(&view, &name) ||
-          !ConsumeGraphString(&view, &value) ||
-          !entry.preconditions.emplace(name, value).second) {
-        entries_.clear();
-        return;
-      }
-    }
-    if (!ConsumeGraphString(&view, &count) || count.empty() ||
-        count.find_first_not_of("0123456789") != std::string::npos) {
-      entries_.clear();
-      return;
-    }
-    n = strtoul(count.c_str(), &end, 10);
-    if (*end || n > 4096) {
-      entries_.clear();
-      return;
-    }
-    for (unsigned long i = 0; i < n; ++i) {
+    if (!ConsumeCount(&view, 4096, &n))
+      return false;
+    for (size_t i = 0; i < n; ++i) {
+      std::string name;
       if (!ConsumeGraphString(&view, &name) || name.empty() ||
           (name.front() != 'i' && name.front() != 'v' && name.front() != 'o') ||
-          (name.front() == 'v' && !entry.reads.count(name.substr(1)))) {
-        entries_.clear();
-        return;
+          (name.front() == 'v' && !entry.reads.count(name.substr(1))))
+        return false;
+      entry.uses.push_back(std::move(name));
+    }
+    if (!ConsumeCount(&view, entry.statement ? 4096 : 0, &n))
+      return false;
+    size_t total_uses = 0;
+    for (size_t i = 0; i < n; ++i) {
+      OperandRecord operand;
+      size_t uses;
+      if (!ConsumeGraphString(&view, &operand.identity) ||
+          !ConsumeGraphString(&view, &operand.value) ||
+          !ConsumeCount(&view, 4096, &uses) || operand.identity.empty() ||
+          operand.identity.size() > 1024 * 1024 ||
+          operand.value.size() > 1024 * 1024 || (total_uses += uses) > 4096)
+        return false;
+      for (size_t j = 0; j < uses; ++j) {
+        std::string event;
+        if (!ConsumeGraphString(&view, &event) || event.empty() ||
+            event.find_first_of("iovsg") != 0 ||
+            (event.front() != 'i' && event.front() != 'o' &&
+             !entry.reads.count(event)))
+          return false;
+        operand.uses.push_back(std::move(event));
       }
-      entry.uses.push_back(name);
+      entry.operands.push_back(std::move(operand));
+    }
+    if (!ConsumeCount(&view, entry.statement ? 4096 : 0, &n))
+      return false;
+    for (size_t i = 0; i < n; ++i) {
+      WriteRecord write;
+      if (!ConsumeGraphString(&view, &write.operation) ||
+          !ConsumeGraphString(&view, &write.scope) ||
+          !ConsumeGraphString(&view, &write.name))
+        return false;
+      if (write.operation == "binding") {
+        if (!reference(&write.binding))
+          return false;
+      } else if (!ConsumeGraphString(&view, &write.value) ||
+                 write.value.size() > 1024 * 1024) {
+        return false;
+      }
+      entry.writes.push_back(std::move(write));
     }
     const std::string key = entry.key;
-    const size_t bytes = EntryBytes(entry);
-    loaded_bytes += bytes;
-    if (bytes > 4 * 1024 * 1024 || loaded_bytes > 60 * 1024 * 1024) {
-      entries_.clear();
-      return;
-    }
-    if (!entries_.emplace(key, std::move(entry)).second) {
-      entries_.clear();
-      return;
-    }
+    const size_t entry_bytes = EntryBytes(entry);
+    loaded_bytes += entry_bytes;
+    if (entry_bytes > 4 * 1024 * 1024 ||
+        loaded_bytes + fingerprint_bytes_ > kMaximumEvaluationMemoryBytes ||
+        !entries_.emplace(key, std::move(entry)).second)
+      return false;
   }
-  if (!view.empty())
-    entries_.clear();
-  entries_bytes_ = entries_.empty() ? 0 : loaded_bytes;
+  entries_bytes_ = loaded_bytes;
+  return view.empty();
 }
 
 IncrementalEvaluator::~IncrementalEvaluator() {
@@ -781,34 +919,137 @@ Var* IncrementalEvaluator::PeekBinding(const std::string& name) {
   return symbol.IsValid() ? evaluator_->PeekVar(symbol) : Var::Undefined();
 }
 
-std::string IncrementalEvaluator::Fingerprint(const Var* value) {
+bool IncrementalEvaluator::AdmitFingerprint(size_t bytes) {
+  if (fingerprints_.size() >= 100000 ||
+      fingerprint_bytes_ + bytes + entries_bytes_ +
+              kFingerprintMemoBytes * fingerprint_memo_.size() >
+          kMaximumEvaluationMemoryBytes) {
+    ++fingerprint_capacity_misses_;
+    return false;
+  }
+  return true;
+}
+
+IncrementalEvaluator::FingerprintRef IncrementalEvaluator::InternFingerprint(
+    std::string value) {
+  FingerprintView fields;
+  if (!FingerprintView::Decode(value, &fields))
+    return nullptr;
+  const size_t hash = fields.Hash();
+  const auto candidates = fingerprints_.equal_range(hash);
+  for (auto found = candidates.first; found != candidates.second; ++found)
+    if (found->second == value)
+      return &found->second;
+  return StoreFingerprint(hash, std::move(value));
+}
+
+IncrementalEvaluator::FingerprintRef IncrementalEvaluator::StoreFingerprint(
+    size_t hash,
+    std::string value) {
+  const size_t bytes = 64 + value.capacity();
+  if (!AdmitFingerprint(bytes))
+    return nullptr;
+  auto inserted = fingerprints_.emplace(hash, std::move(value));
+  fingerprint_bytes_ += bytes;
+  fingerprint_unique_bytes_ += inserted->second.size();
+  return &inserted->second;
+}
+
+IncrementalEvaluator::FingerprintRef IncrementalEvaluator::Fingerprint(
+    const Var* value) {
+  if (admission_disabled_)
+    return nullptr;
+  ++fingerprint_calls_;
   if (value->Deprecated() || value->Obsolete() ||
       !value->VisibilityPrefix().empty() ||
       (strcmp(value->Flavor(), "simple") != 0 &&
        strcmp(value->Flavor(), "recursive") != 0 && value->IsDefined()))
-    return {};
+    return nullptr;
   if (value->String().size() > 1024 * 1024)
-    return {};
-  std::string result = std::to_string(static_cast<int>(value->Origin()));
-  AppendGraphString(value->Flavor(), &result);
-  AppendGraphString(value->String(), &result);
-  if (const auto* recursive = dynamic_cast<const RecursiveVar*>(value)) {
-    if (recursive->v_->IncrementalIdentity().empty() ||
-        value->SelfReferential())
-      return {};
-    AppendGraphString(recursive->v_->IncrementalIdentity(), &result);
+    return nullptr;
+  // ShellStatusVar also has simple flavor, but changes through session state.
+  // Only these final classes have a complete Var mutation stamp contract.
+  const auto* recursive = dynamic_cast<const RecursiveVar*>(value);
+  const bool memoizable = dynamic_cast<const SimpleVar*>(value) || recursive;
+  const uint64_t revision = memoizable ? value->FingerprintRevision() : 0;
+  if (revision) {
+    auto memo = fingerprint_memo_.find(value);
+    if (memo != fingerprint_memo_.end() && memo->second.revision == revision) {
+      FingerprintRef fingerprint = memo->second.fingerprint;
+      ++fingerprint_memo_hits_;
+      fingerprint_memo_bytes_ += fingerprint->size();
+      fingerprint_referenced_bytes_ += fingerprint->size();
+      return fingerprint;
+    }
   }
-  result += value->IsDefined() ? '1' : '0';
-  result += value->ReadOnly() ? '1' : '0';
-  result += static_cast<char>(value->op());
+  FingerprintView fields;
+  fields.origin = '0' + static_cast<int>(value->Origin());
+  fields.flavor = value->Flavor();
+  fields.text = value->String();
+  fields.recursive = recursive != nullptr;
+  if (recursive) {
+    fields.expression = recursive->Expression()->IncrementalIdentity();
+    if (fields.expression.empty() || value->SelfReferential())
+      return nullptr;
+  }
+  fields.defined = value->IsDefined() ? '1' : '0';
+  fields.readonly = value->ReadOnly() ? '1' : '0';
+  fields.operation = static_cast<char>(value->op());
+  fields.has_target_append = value->TargetAppend() != nullptr;
   if (value->TargetAppend())
-    AppendGraphString(value->TargetAppend()->IncrementalIdentity(), &result);
-  AccountRecording(result.size());
-  return result;
+    fields.target_append = value->TargetAppend()->IncrementalIdentity();
+  const size_t logical_bytes = fields.EncodedSize();
+  fingerprint_logical_bytes_ += logical_bytes;
+  // Preserve the exact logical work cutoff even when no bytes are copied.
+  AccountRecording(logical_bytes);
+  if (admission_disabled_ || logical_bytes > 4 * 1024 * 1024)
+    return nullptr;
+  FingerprintRef fingerprint = nullptr;
+  const size_t hash = fields.Hash();
+  const auto candidates = fingerprints_.equal_range(hash);
+  for (auto found = candidates.first; found != candidates.second; ++found) {
+    FingerprintView existing;
+    if (FingerprintView::Decode(found->second, &existing) &&
+        fields == existing) {
+      fingerprint = &found->second;
+      ++fingerprint_dictionary_hits_;
+      break;
+    }
+  }
+  if (!fingerprint) {
+    // The actual string may have spare capacity. This lower bound rejects
+    // impossible admissions without allocating; near the limit the original
+    // actual-capacity check in StoreFingerprint still decides admission.
+    if (!AdmitFingerprint(64 + logical_bytes)) {
+      ++fingerprint_unmaterialized_misses_;
+      return nullptr;
+    }
+    std::string result = fields.Encode();
+    fingerprint_constructed_bytes_ += result.size();
+    // No dictionary mutations occurred after the complete exact lookup above.
+    fingerprint = StoreFingerprint(hash, std::move(result));
+  }
+  if (fingerprint) {
+    fingerprint_referenced_bytes_ += fingerprint->size();
+    if (revision &&
+        (!recursive ||
+         recursive->Expression()->SupportsFingerprintMemoization()) &&
+        (!value->TargetAppend() ||
+         value->TargetAppend()->SupportsFingerprintMemoization())) {
+      if (fingerprint_memo_.size() >= kMaximumFingerprintMemos)
+        fingerprint_memo_.clear();
+      if (fingerprint_bytes_ + entries_bytes_ +
+              kFingerprintMemoBytes * (fingerprint_memo_.size() + 1) <=
+          kMaximumEvaluationMemoryBytes)
+        fingerprint_memo_[value] = {revision, fingerprint};
+    }
+  }
+  return fingerprint;
 }
 
 bool IncrementalEvaluator::ShouldTrace(const Value* expression) {
-  return AdmitRecording() && regions_.size() < 128 &&
+  return !HasValidatedEvaluationPrefix() && AdmitRecording() &&
+         regions_.size() < 128 &&
          expression->IsIncrementalCandidate(
              g_flags.graph_optimizations ==
              Flags::GraphOptimizations::kAggressive);
@@ -841,7 +1082,7 @@ bool IncrementalEvaluator::BeginRegion(std::string key,
   reusable = reusable && !key.empty() && key.size() <= 1024 * 1024;
   auto found = reusable ? entries_.find(key) : entries_.end();
   if (found != entries_.end()) {
-    bool valid = true;
+    bool valid = !found->second.statement;
     std::vector<std::string> observations;
     // Check assignment precedence before validating an RHS that ordinary
     // evaluation might skip. Validation must not intern obsolete names.
@@ -858,6 +1099,7 @@ bool IncrementalEvaluator::BeginRegion(std::string key,
           break;
         }
       }
+    valid = valid && !admission_disabled_;
     if (valid)
       for (const auto& event : found->second.uses)
         if (event.front() == 'o') {
@@ -869,6 +1111,7 @@ bool IncrementalEvaluator::BeginRegion(std::string key,
           observations.push_back(std::move(current));
         }
     if (valid) {
+      found->second.visited = true;
       // Repeat use tracking, not evaluation. This retains environment and
       // undefined-variable dependencies in the generated regeneration stamp.
       size_t observation_index = 0;
@@ -904,15 +1147,15 @@ void IncrementalEvaluator::Read(const std::string& name, Var* value) {
   if (admission_disabled_)
     return;
   StateRead(name, value, 'v', true);
-  if (!enabled_ || regions_.empty())
+  if (admission_disabled_ || !enabled_ || regions_.empty())
     return;
   // Special built-ins observe more state than a variable's stored text.
   if (name == ".VARIABLES" || name == ".KATI_SYMBOLS") {
     Effect();
     return;
   }
-  std::string fingerprint = Fingerprint(value);
-  if (fingerprint.empty()) {
+  FingerprintRef fingerprint = Fingerprint(value);
+  if (!fingerprint) {
     Effect();
     return;
   }
@@ -943,7 +1186,7 @@ void IncrementalEvaluator::Read(const std::string& name, Var* value) {
     if (inserted.second)
       region.entry.read_order.push_back(name);
     if (inserted.second) {
-      region.observation_bytes += name.size() + fingerprint.size();
+      region.observation_bytes += name.size() + sizeof(FingerprintRef);
       if (region.observation_bytes > 1024 * 1024)
         region.reusable = false;
     }
@@ -982,6 +1225,30 @@ void IncrementalEvaluator::End(std::string* output) {
 void IncrementalEvaluator::Save() {
   if (!enabled_)
     return;
+  if (admission_disabled_) {
+    // Validation has unwound. Keep complete entries actually used or captured
+    // in this invocation, without preserving an unproductive inherited cache.
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      auto current = it++;
+      if (!current->second.visited)
+        EraseEntry(current->first);
+    }
+  }
+  LOG_STAT(
+      "evaluation fingerprints: %zu calls, %zu constructed bytes, "
+      "%zu memo hits, %zu memo reused bytes",
+      fingerprint_calls_, fingerprint_constructed_bytes_,
+      fingerprint_memo_hits_, fingerprint_memo_bytes_);
+  LOG_STAT(
+      "evaluation fingerprint materialization: %zu logical bytes, "
+      "%zu dictionary hits, %zu rejected before construction",
+      fingerprint_logical_bytes_, fingerprint_dictionary_hits_,
+      fingerprint_unmaterialized_misses_);
+  LOG_STAT(
+      "evaluation fingerprint dictionary: %zu atoms, %zu unique bytes, "
+      "%zu referenced bytes, %zu capacity misses",
+      fingerprints_.size(), fingerprint_unique_bytes_,
+      fingerprint_referenced_bytes_, fingerprint_capacity_misses_);
   LOG_STAT("state program replays: %zu, %zu boundary fallbacks", state_replays_,
            state_fallbacks_);
   LOG_STAT("native observations: %zu validated, %zu invalidated",
@@ -995,29 +1262,98 @@ void IncrementalEvaluator::Save() {
              hits_, misses_, effects_);
     return;
   }
-  std::string bytes;
-  AppendGraphString(identity_, &bytes);
+  std::unordered_map<FingerprintRef, size_t> ids;
+  std::vector<FingerprintRef> dictionary;
+  size_t dictionary_bytes = 0;
+  size_t entry_count = 0;
+  std::string records;
   for (const auto& item : entries_) {
     const Entry& entry = item.second;
-    AppendGraphString(entry.key, &bytes);
-    AppendGraphString(entry.result, &bytes);
-    AppendGraphString(std::to_string(entry.reads.size()), &bytes);
+    std::string record;
+    std::unordered_map<FingerprintRef, size_t> added_ids;
+    std::vector<FingerprintRef> added;
+    size_t added_bytes = 0;
+    auto text = [&](std::string_view value) {
+      AppendGraphString(value, &record);
+    };
+    auto number = [&](size_t value) { text(std::to_string(value)); };
+    auto reference = [&](FingerprintRef fingerprint) {
+      auto existing = ids.find(fingerprint);
+      if (existing != ids.end()) {
+        number(existing->second);
+        return;
+      }
+      auto inserted = added_ids.emplace(fingerprint, ids.size() + added.size());
+      if (inserted.second) {
+        added.push_back(fingerprint);
+        added_bytes += 8 + fingerprint->size();
+      }
+      number(inserted.first->second);
+    };
+    text(entry.key);
+    text(entry.result);
+    number(entry.statement ? 1 : 0);
+    number(entry.reads.size());
     for (const auto& name : entry.read_order) {
-      AppendGraphString(name, &bytes);
-      AppendGraphString(entry.reads.at(name), &bytes);
+      text(name);
+      reference(entry.reads.at(name));
     }
-    AppendGraphString(std::to_string(entry.preconditions.size()), &bytes);
+    number(entry.preconditions.size());
     for (const auto& condition : entry.preconditions) {
-      AppendGraphString(condition.first, &bytes);
-      AppendGraphString(condition.second, &bytes);
+      text(condition.first);
+      reference(condition.second);
     }
-    AppendGraphString(std::to_string(entry.uses.size()), &bytes);
+    number(entry.uses.size());
     for (const auto& event : entry.uses)
-      AppendGraphString(event, &bytes);
-    if (bytes.size() > 60 * 1024 * 1024)
-      break;
+      text(event);
+    number(entry.operands.size());
+    for (const auto& operand : entry.operands) {
+      text(operand.identity);
+      text(operand.value);
+      number(operand.uses.size());
+      for (const auto& event : operand.uses)
+        text(event);
+    }
+    number(entry.writes.size());
+    for (const auto& write : entry.writes) {
+      text(write.operation);
+      text(write.scope);
+      text(write.name);
+      if (write.binding)
+        reference(write.binding);
+      else
+        text(write.value);
+    }
+    const size_t header = 8 + identity_.size() + 8 +
+                          std::to_string(ids.size() + added.size()).size() + 8 +
+                          std::to_string(entry_count + 1).size();
+    // The graph envelope is three lengths, a 12-byte magic and a checksum
+    // of at most 20 digits. Reserve 64 bytes so the writer obeys the loader's
+    // file-size bound, not just its payload bound.
+    if (header + dictionary_bytes + added_bytes + records.size() +
+            record.size() >
+        kMaximumIncrementalEvaluationCacheBytes - 64)
+      continue;
+    for (FingerprintRef fingerprint : added) {
+      ids.emplace(fingerprint, dictionary.size());
+      dictionary.push_back(fingerprint);
+    }
+    dictionary_bytes += added_bytes;
+    records += record;
+    ++entry_count;
   }
+  std::string bytes;
+  AppendGraphString(identity_, &bytes);
+  AppendGraphString(std::to_string(dictionary.size()), &bytes);
+  for (FingerprintRef fingerprint : dictionary)
+    AppendGraphString(*fingerprint, &bytes);
+  AppendGraphString(std::to_string(entry_count), &bytes);
+  bytes += records;
   WriteGraphCache(path_, bytes);
+  LOG_STAT(
+      "evaluation dictionary persistence: %zu entries, %zu atoms, "
+      "%zu payload bytes",
+      entry_count, dictionary.size(), bytes.size());
   LOG_STAT("evaluation regions: %zu hits, %zu misses, %zu effect barriers",
            hits_, misses_, effects_);
   LOG_STAT("assignment region replays: %zu", assignment_replays_);

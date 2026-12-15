@@ -80,6 +80,27 @@ class Workspace(unittest.TestCase):
         self.assertEqual(next(self.cache.glob("*/index.json")).read_bytes(), before)
         self.assertNotEqual(self.command("status", "--profile", "../outside", success=False).returncode, 0)
 
+    def test_list_and_gc_validate_metadata_before_packing(self):
+        self.build(self.source)
+        profile = self.profile()
+        base = profile.parent
+        for directory in (base, profile):
+            directory.chmod(0o750)
+        self.command("list")
+        for directory in (base, profile):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o750)
+        for path in (base / "index.json", profile / "state.json"):
+            external = self.root / path.name
+            path.rename(external)
+            path.symlink_to(external)
+            for action in ("list", "gc"):
+                result = self.command(action, "--idle-seconds=0", success=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("symlink", result.stderr)
+                self.assertTrue((profile / "content").exists())
+            path.unlink()
+            external.rename(path)
+
     def test_workspace_target_keeps_legacy_direct_execution(self):
         (self.source / "Makefile").write_text("workspace:\n\t@printf target > result\n")
         subprocess.run([str(TOOL), "workspace"], cwd=self.source, env=self.env,
@@ -157,8 +178,16 @@ class Workspace(unittest.TestCase):
     def test_same_directory_and_new_version_reuse_unchanged_objects(self):
         self.build(self.source)
         directory = self.directory()
+        base = directory.parents[2]
+        metadata = [base / name for name in ("index.json", "compilers.json")]
+        stamps = [path.stat().st_mtime_ns for path in metadata]
         before = {p: (directory / p).stat().st_mtime_ns for p in ("a.o", "b.o", "app")}
         self.build()
+        self.assertEqual([path.stat().st_mtime_ns for path in metadata], stamps)
+        manifest = directory.parents[1] / "inputs.json"
+        stamp = manifest.stat().st_mtime_ns
+        self.build(self.source)
+        self.assertEqual(manifest.stat().st_mtime_ns, stamp)
         self.assertEqual(before, {p: (directory / p).stat().st_mtime_ns for p in before})
         upgraded = self.root / "package-2.0"
         shutil.copytree(self.source, upgraded)

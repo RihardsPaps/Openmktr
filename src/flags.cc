@@ -1,11 +1,26 @@
 // FORK MODIFICATION NOTICE (2026)
-// Own invocation state and publish coherent generations with typed freshness.
-// Validate and propagate depfile inference ablations through recursive builds.
-// Exclude structured timing diagnostics from propagated build options.
-// Default to Make's serial execution unless jobs are explicitly configured.
-// Control pattern-variable indexing independently of evaluation memoization.
-// Preserve inherited FIFO authentication without treating it as an explicit -j.
-// Add configurable Ninja graph optimizations and content-preserving output
+// Share inherited and explicit options without changing recursive transport.
+// Resolve command-line precedence once and retain ordered export names.
+// Expose and version default-off generation-owned Ninja emission shards.
+// Enable strict journal monitoring with ordinary validation fallback.
+// Enable explicit resident delta refresh for checked arena snapshots.
+// Refuse unfinished arena mechanisms when capsules are active.
+// Namespace and transport independently controlled arena mechanisms.
+// Version precise recipe identity families and explicit native offset
+// snapshots. Add opt-in canonical full-context recipe identities. Add checked
+// terminal graph capsules and direct Ninja consumer reuse. Transport
+// default-off resolved subgraph controls and schema identity. Control text
+// statistics independently from structured JSON collection. Keep emission and
+// recipe preparation explicit in transport and identity. Keep certified
+// selection reuse default-off with explicit recursive transport. Own invocation
+// state and publish coherent generations with typed freshness. Keep build-only
+// pinned recipe dispatch outside recursive option transport. Validate and
+// propagate depfile inference ablations through recursive builds. Exclude
+// structured timing diagnostics from propagated build options. Default to
+// Make's serial execution unless jobs are explicitly configured. Control
+// pattern-variable indexing independently of evaluation memoization. Preserve
+// inherited FIFO authentication without treating it as an explicit -j. Add
+// configurable Ninja graph optimizations and content-preserving output
 // generation. Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Carry effective graph controls through opaque recursive invocations.
@@ -44,6 +59,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <unordered_map>
 
 #include "log.h"
 #include "stringprintf.h"
@@ -54,53 +70,170 @@ Flags& SessionFlags() {
   return SessionService<Flags>();
 }
 
+// The order of disabled features and of reuse modes is part of the transport.
+static constexpr std::string_view kGraphFeatures[] = {"resolution",
+                                                      "evaluation",
+                                                      "pattern_index",
+                                                      "includes",
+                                                      "recursive",
+                                                      "compact",
+                                                      "monitor",
+                                                      "depfiles",
+                                                      "incremental_emission",
+                                                      "recipe_preparation",
+                                                      "selection_queries",
+                                                      "resolved_subgraphs",
+                                                      "graph_capsules"};
+
 static bool IsGraphOptimizationFeature(std::string_view feature) {
-  return feature == "resolution" || feature == "evaluation" ||
-         feature == "pattern_index" || feature == "includes" ||
-         feature == "recursive" || feature == "compact" ||
-         feature == "monitor" || feature == "depfiles";
+  return std::find(std::begin(kGraphFeatures), std::end(kGraphFeatures),
+                   feature) != std::end(kGraphFeatures);
+}
+
+using Mode = Flags::IncrementalEmission;
+struct ReuseOption {
+  std::string_view option;
+  std::string_view transport;
+  Mode Flags::* field;
+  const char* error;
+};
+
+static constexpr ReuseOption kReuseOptions[] = {
+    {"--graph_capsules=", "capsule=", &Flags::graph_capsules,
+     "Invalid graph capsule mode"},
+    {"--resolved_subgraphs=", "resolved=", &Flags::resolved_subgraphs,
+     "invalid resolved subgraphs mode"},
+    {"--incremental_emission=", "emission=", &Flags::incremental_emission,
+     "Invalid incremental emission mode"},
+    {"--recipe_preparation=", "preparation=", &Flags::recipe_preparation,
+     "Invalid recipe preparation mode"},
+    {"--selection_queries=", "selection=", &Flags::selection_queries,
+     "Invalid selection query mode"}};
+
+static bool SetGraphProfile(std::string_view value, Flags* flags) {
+  if (value == "off")
+    flags->graph_optimizations = Flags::GraphOptimizations::kOff;
+  else if (value == "safe")
+    flags->graph_optimizations = Flags::GraphOptimizations::kSafe;
+  else if (value == "aggressive")
+    flags->graph_optimizations = Flags::GraphOptimizations::kAggressive;
+  else
+    return false;
+  return true;
+}
+
+static bool ParseReuseOption(std::string_view arg,
+                             Flags* flags,
+                             bool inherited) {
+  for (const auto& option : kReuseOptions) {
+    auto prefix = inherited ? option.transport : option.option;
+    if (!HasPrefix(arg, prefix))
+      continue;
+    auto value = arg.substr(prefix.size());
+    if (value == "shadow")
+      flags->*option.field = Mode::kShadow;
+    else if (value == "reuse")
+      flags->*option.field = Mode::kReuse;
+    else if (inherited)
+      return false;
+    else if (value == "off")
+      flags->*option.field = Mode::kOff;
+    else
+      ERROR("%s: %.*s", option.error, SPF(arg));
+    return true;
+  }
+  return false;
 }
 
 static bool ReadInheritedGraphOptimizations(const char* value, Flags* flags) {
   std::string_view settings(value);
-  if (settings.size() > 256 || !HasPrefix(settings, "v1:"))
+  if (settings.size() > 1024 || !HasPrefix(settings, "v1:"))
     return false;
   settings.remove_prefix(3);
   size_t separator = settings.find(':');
-  std::string_view profile = settings.substr(0, separator);
-  if (profile == "off")
-    flags->graph_optimizations = Flags::GraphOptimizations::kOff;
-  else if (profile == "safe")
-    flags->graph_optimizations = Flags::GraphOptimizations::kSafe;
-  else if (profile == "aggressive")
-    flags->graph_optimizations = Flags::GraphOptimizations::kAggressive;
-  else
+  if (!SetGraphProfile(settings.substr(0, separator), flags))
     return false;
   while (separator != std::string_view::npos) {
     settings.remove_prefix(separator + 1);
     separator = settings.find(':');
     const std::string_view feature = settings.substr(0, separator);
-    if (!IsGraphOptimizationFeature(feature))
+    if (feature == "capsule_recipe=full") {
+      flags->capsule_full_context = true;
+      continue;
+    }
+    if (feature == "capsule_snapshot=offset") {
+      flags->capsule_offset_snapshot = true;
+      continue;
+    }
+    if (feature == "capsule_snapshot=arena") {
+      flags->capsule_arena_snapshot = true;
+      continue;
+    }
+    if (feature == "capsule_engine=arena") {
+      flags->capsule_engine = Flags::CapsuleEngine::kArena;
+      continue;
+    }
+    if (feature == "capsule_validation=journal" ||
+        feature == "capsule_validation=closed-world") {
+      flags->capsule_validation = feature == "capsule_validation=journal"
+                                      ? Flags::CapsuleValidation::kJournal
+                                      : Flags::CapsuleValidation::kClosedWorld;
+      continue;
+    }
+    if (feature == "capsule_refresh=delta") {
+      flags->capsule_refresh = Flags::CapsuleRefresh::kDelta;
+      continue;
+    }
+    if (feature == "capsule_admission=auto") {
+      flags->capsule_admission = Flags::CapsuleAdmission::kAuto;
+      continue;
+    }
+    if (IsGraphOptimizationFeature(feature))
+      flags->disabled_graph_optimizations.emplace_back(feature);
+    else if (!ParseReuseOption(feature, flags, true))
       return false;
-    flags->disabled_graph_optimizations.emplace_back(feature);
   }
   return true;
 }
 
-std::string Flags::GraphOptimizationTransport() const {
+std::string Flags::GraphOptimizationTransport(
+    bool include_capsule_admission_mode) const {
   std::string result =
       graph_optimizations == GraphOptimizations::kOff    ? "v1:off"
       : graph_optimizations == GraphOptimizations::kSafe ? "v1:safe"
                                                          : "v1:aggressive";
-  for (const char* feature :
-       {"resolution", "evaluation", "pattern_index", "includes", "recursive",
-        "compact", "monitor", "depfiles"})
+  for (auto feature : kGraphFeatures)
     if (std::find(disabled_graph_optimizations.begin(),
                   disabled_graph_optimizations.end(),
                   feature) != disabled_graph_optimizations.end()) {
       result += ':';
       result += feature;
     }
+  if (capsule_full_context)
+    result += ":capsule_recipe=full";
+  if (capsule_offset_snapshot)
+    result += ":capsule_snapshot=offset";
+  if (capsule_arena_snapshot)
+    result += ":capsule_snapshot=arena";
+  if (capsule_engine == CapsuleEngine::kArena)
+    result += ":capsule_engine=arena";
+  if (capsule_validation != CapsuleValidation::kScan)
+    result += capsule_validation == CapsuleValidation::kJournal
+                  ? ":capsule_validation=journal"
+                  : ":capsule_validation=closed-world";
+  if (capsule_refresh == CapsuleRefresh::kDelta)
+    result += ":capsule_refresh=delta";
+  if (include_capsule_admission_mode &&
+      capsule_admission == CapsuleAdmission::kAuto)
+    result += ":capsule_admission=auto";
+  for (const auto& option : kReuseOptions) {
+    const auto mode = this->*option.field;
+    if (mode == Mode::kOff)
+      continue;
+    result += ':';
+    result += option.transport;
+    result += mode == Mode::kShadow ? "shadow" : "reuse";
+  }
   return result;
 }
 
@@ -110,13 +243,56 @@ bool Flags::GraphOptimizationEnabled(std::string_view feature) const {
                 disabled_graph_optimizations.end(),
                 feature) != disabled_graph_optimizations.end())
     return false;
+  if (feature == "graph_capsules")
+    return graph_capsules != IncrementalEmission::kOff;
+  if (feature == "resolved_subgraphs")
+    return resolved_subgraphs != IncrementalEmission::kOff;
+  if (feature == "incremental_emission")
+    return incremental_emission != IncrementalEmission::kOff;
+  if (feature == "recipe_preparation")
+    return recipe_preparation != IncrementalEmission::kOff;
+  if (feature == "selection_queries")
+    return selection_queries != SelectionQueries::kOff;
+  if (!IsGraphOptimizationFeature(feature))
+    return false;
   return graph_optimizations == GraphOptimizations::kAggressive ||
          (feature != "recursive" && feature != "monitor" &&
           feature != "depfiles");
 }
 
-std::string Flags::GraphOptimizationIdentity() const {
+std::string Flags::GraphOptimizationIdentity(
+    bool include_capsule_admission_mode) const {
   std::string result = "graph-v1";
+  if (emission_shards)
+    result += " emission_shards=force-v2";
+  if (ArenaCapsules()) {
+    result += " capsule_engine=arena-v1";
+    result += capsule_validation == CapsuleValidation::kScan
+                  ? " validation=scan"
+              : capsule_validation == CapsuleValidation::kJournal
+                  ? " validation=journal"
+                  : " validation=closed-world-assumption-v1";
+    result += capsule_refresh == CapsuleRefresh::kDelta ? " refresh=delta-v1"
+                                                        : " refresh=restart";
+    if (include_capsule_admission_mode)
+      result += capsule_admission == CapsuleAdmission::kAuto
+                    ? " admission=auto-v1"
+                    : " admission=forced";
+    if (capsule_arena_snapshot)
+      result += " snapshot=arena-v1";
+  }
+  if (GraphOptimizationEnabled("graph_capsules") && capsule_full_context)
+    result += " capsule_recipe=projection-v8";
+  if (GraphOptimizationEnabled("graph_capsules") && capsule_offset_snapshot)
+    result += " capsule_snapshot=offset-v1";
+  if (GraphOptimizationEnabled("graph_capsules"))
+    result += graph_capsules == IncrementalEmission::kShadow
+                  ? " capsule=shadow-v1"
+                  : " capsule=reuse-v1";
+  if (GraphOptimizationEnabled("resolved_subgraphs"))
+    result += resolved_subgraphs == IncrementalEmission::kShadow
+                  ? " resolved=shadow-v1"
+                  : " resolved=reuse-v1";
   for (const char* feature : {"evaluation", "includes", "recursive", "compact",
                               "monitor", "depfiles"}) {
     result += ' ';
@@ -129,32 +305,57 @@ std::string Flags::GraphOptimizationIdentity() const {
                                                       : " pattern_index=0";
   result += GraphOptimizationEnabled("resolution") ? " resolution=1"
                                                    : " resolution=0";
+  result += " emission=";
+  result += !GraphOptimizationEnabled("incremental_emission")      ? "off"
+            : incremental_emission == IncrementalEmission::kShadow ? "shadow"
+                                                                   : "reuse";
+  // Preserve ordinary feature identities while the experiment is disabled.
+  if (GraphOptimizationEnabled("selection_queries"))
+    result += selection_queries == SelectionQueries::kShadow
+                  ? " selection=shadow-v1"
+                  : " selection=reuse-v1";
+  result += " recipe_preparation=";
+  result += !GraphOptimizationEnabled("recipe_preparation")      ? "off"
+            : recipe_preparation == IncrementalEmission::kShadow ? "shadow"
+                                                                 : "reuse";
+  if (GraphOptimizationEnabled("graph_capsules"))
+    result += graph_capsules == IncrementalEmission::kShadow
+                  ? " capsules=shadow-v1"
+                  : " capsules=reuse-v1";
   return result;
 }
 
-// Return the variable name from a command-line assignment.  The suffix is
-// kept here because assignment operators have different precedence rules:
-// plain '=' and ':=' replace an inherited command-line value, while '+=' and
-// '?=' intentionally operate conditionally/on top of it.
-static std::string_view CommandLineVariableName(std::string_view assignment) {
-  size_t equal = assignment.find('=');
-  if (equal == std::string_view::npos || equal == 0)
-    return {};
-
-  std::string_view name = assignment.substr(0, equal);
-  if (!name.empty() &&
-      (name.back() == ':' || name.back() == '+' || name.back() == '?')) {
-    name.remove_suffix(1);
+// Unlike WordScanner, MAKEFLAGS preserves escaped whitespace and backslashes.
+std::vector<std::string> SplitMakeFlags(std::string_view flags) {
+  std::vector<std::string> words;
+  std::string word;
+  for (size_t i = 0; i < flags.size(); ++i) {
+    if (isspace(static_cast<unsigned char>(flags[i]))) {
+      if (!word.empty()) {
+        words.push_back(std::move(word));
+        word.clear();
+      }
+    } else {
+      if (flags[i] == '\\' && i + 1 < flags.size())
+        ++i;
+      word += flags[i];
+    }
   }
-  return TrimSpace(name);
+  if (!word.empty())
+    words.push_back(std::move(word));
+  return words;
 }
 
-static bool ReplacesInheritedCommandLineValue(std::string_view assignment) {
-  size_t equal = assignment.find('=');
-  if (equal == std::string_view::npos || equal == 0)
-    return false;
-  std::string_view name = assignment.substr(0, equal);
-  return name.back() != '+' && name.back() != '?';
+static std::string_view StripAssignmentOperator(std::string_view name) {
+  if (!name.empty() &&
+      (name.back() == ':' || name.back() == '+' || name.back() == '?'))
+    name.remove_suffix(1);
+  return name;
+}
+
+std::string_view CommandLineVariableName(std::string_view assignment) {
+  return TrimSpace(
+      StripAssignmentOperator(assignment.substr(0, assignment.find('='))));
 }
 
 static Flags::OutputSync ParseOutputSync(std::string_view value) {
@@ -169,33 +370,6 @@ static Flags::OutputSync ParseOutputSync(std::string_view value) {
   ERROR("Invalid --output-sync mode: %.*s", static_cast<int>(value.size()),
         value.data());
   return Flags::OutputSync::kTarget;
-}
-
-static bool ParseCommandLineOptionWithArg(std::string_view option,
-                                          char* argv[],
-                                          int* index,
-                                          const char** out_arg) {
-  const char* arg = argv[*index];
-  if (!HasPrefix(arg, option))
-    return false;
-  if (arg[option.size()] == '\0') {
-    if (argv[*index + 1] == nullptr)
-      ERROR("Missing value for %.*s", static_cast<int>(option.size()),
-            option.data());
-    ++*index;
-    *out_arg = argv[*index];
-    return true;
-  }
-  if (arg[option.size()] == '=') {
-    *out_arg = arg + option.size() + 1;
-    return true;
-  }
-  // E.g, -j999
-  if (option.size() == 2) {
-    *out_arg = arg + option.size();
-    return true;
-  }
-  return false;
 }
 
 double ParseLoadLimit(const char* value) {
@@ -245,18 +419,23 @@ void Flags::Parse(int argc, char** argv) {
     if (!valid_graph_transport) {
       graph_optimizations = GraphOptimizations::kOff;
       disabled_graph_optimizations.clear();
+      for (const auto& option : kReuseOptions)
+        this->*option.field = Mode::kOff;
+      capsule_full_context = false;
+      capsule_offset_snapshot = false;
     }
   }
   evaluation_context.clear();
   for (int index = 0; index < argc; ++index) {
-    const std::string argument(argv[index]);
+    const std::string_view argument(argv[index]);
     if (argument.empty() || argument.front() == '-' ||
         argument.find('=') == std::string::npos) {
-      evaluation_context += std::to_string(argument.size()) + ":" + argument;
+      evaluation_context += std::to_string(argument.size());
+      evaluation_context += ':';
+      evaluation_context += argument;
     }
   }
   executable_path = GetExecutablePath();
-  subkati_args.push_back(executable_path.c_str());
   num_cpus = sysconf(_SC_NPROCESSORS_ONLN);
   num_jobs = 1;
   num_jobs_specified = false;
@@ -281,49 +460,63 @@ void Flags::Parse(int argc, char** argv) {
       num_jobs = value;
   }
 
-  if (const char* makeflags = getenv("MAKEFLAGS")) {
-    // GNU make uses backslash escaping in MAKEFLAGS/MAKEOVERRIDES so that
-    // whitespace inside a command-line variable value survives recursive
-    // make invocations.  WordScanner is intentionally a simple whitespace
-    // scanner and is used throughout Kati, so do not change it globally.
-    //
-    // Parse MAKEFLAGS here with the small amount of escaping needed for
-    // recursive command-line variable propagation.
-    std::vector<std::string> makeflags_tokens;
-    std::string token;
-    bool escaped = false;
+  auto job_count = [](const char* value) {
+    char* end = nullptr;
+    long jobs = strtol(value, &end, 10);
+    return !*end && jobs > 0 && jobs <= INT_MAX ? static_cast<int>(jobs) : 0;
+  };
 
-    for (const char* p = makeflags;; ++p) {
-      char c = *p;
-
-      if (escaped) {
-        token += c;
-        escaped = false;
-        continue;
-      }
-
-      if (c == '\\') {
-        escaped = true;
-        continue;
-      }
-
-      if (c == '\0') {
-        if (!token.empty())
-          makeflags_tokens.push_back(std::move(token));
+  // Both argv and MAKEFLAGS may cluster these execution options.
+  auto execution_mode = [&](char option) {
+    switch (option) {
+      case 'r':
+        no_builtin_rules = true;
         break;
-      }
-
-      if (isspace(static_cast<unsigned char>(c))) {
-        if (!token.empty()) {
-          makeflags_tokens.push_back(std::move(token));
-          token.clear();
-        }
-        continue;
-      }
-
-      token += c;
+      case 'e':
+        environment_overrides = true;
+        break;
+      case 'n':
+        is_dry_run = true;
+        break;
+      case 'q':
+        is_question = true;
+        break;
+      case 'k':
+        keep_going = true;
+        break;
+      case 's':
+        is_silent_mode = true;
+        break;
+      case 't':
+        is_touch = true;
+        break;
+      default:
+        return false;
     }
+    return true;
+  };
+  auto long_mode = [&](std::string_view option) {
+    if (option == "--dry-run" || option == "--just-print")
+      is_dry_run = true;
+    else if (option == "--question")
+      is_question = true;
+    else if (option == "--keep-going")
+      keep_going = true;
+    else if (option == "--silent" || option == "--quiet")
+      is_silent_mode = true;
+    else if (option == "--touch")
+      is_touch = true;
+    else if (option == "--environment-overrides")
+      environment_overrides = true;
+    else if (option == "--strict-compat")
+      strict_compat = true;
+    else
+      return false;
+    return true;
+  };
 
+  if (const char* makeflags = getenv("MAKEFLAGS")) {
+    const auto makeflags_tokens = SplitMakeFlags(makeflags);
     for (size_t i = 0; i < makeflags_tokens.size(); ++i) {
       const std::string& tok = makeflags_tokens[i];
       const char* next = i + 1 < makeflags_tokens.size()
@@ -343,10 +536,8 @@ void Flags::Parse(int argc, char** argv) {
         const char* value =
             tok == "--jobs" ? next : tok.c_str() + strlen("--jobs=");
         if (value && isdigit(static_cast<unsigned char>(*value))) {
-          char* end = nullptr;
-          long parsed = strtol(value, &end, 10);
-          if (end != value && *end == '\0' && parsed > 0 && parsed <= INT_MAX) {
-            num_jobs = static_cast<int>(parsed);
+          if (int jobs = job_count(value)) {
+            num_jobs = jobs;
             if (tok == "--jobs")
               ++i;
           }
@@ -372,12 +563,8 @@ void Flags::Parse(int argc, char** argv) {
               ++i;
             }
             if (*value && isdigit(static_cast<unsigned char>(*value))) {
-              char* end = nullptr;
-              long parsed = strtol(value, &end, 10);
-              if (end != value && *end == '\0' && parsed > 0 &&
-                  parsed <= INT_MAX) {
-                num_jobs = static_cast<int>(parsed);
-              }
+              if (int jobs = job_count(value))
+                num_jobs = jobs;
             }
             break;
           }
@@ -389,50 +576,15 @@ void Flags::Parse(int argc, char** argv) {
               ++i;
             break;
           }
-          if (tok[j] == 'C' || tok[j] == 'f' || tok[j] == 'I' ||
-              tok[j] == 'j' || tok[j] == 'o' || tok[j] == 'W')
+          if (strchr("CfIoW", tok[j]))
             break;
-          switch (tok[j]) {
-            case 'r':
-              no_builtin_rules = true;
-              break;
-            case 'e':
-              environment_overrides = true;
-              break;
-            case 'n':
-              is_dry_run = true;
-              break;
-            case 'q':
-              is_question = true;
-              break;
-            case 'k':
-              keep_going = true;
-              break;
-            case 's':
-              is_silent_mode = true;
-              break;
-            case 't':
-              is_touch = true;
-              break;
-          }
+          execution_mode(tok[j]);
         }
-      }
-      if (tok == "--dry-run" || tok == "--just-print")
-        is_dry_run = true;
-      else if (tok == "--question")
-        is_question = true;
-      else if (tok == "--keep-going")
-        keep_going = true;
-      else if (tok == "--silent" || tok == "--quiet")
-        is_silent_mode = true;
-      else if (tok == "--touch")
-        is_touch = true;
-      else if (tok == "--no-builtin-rules")
+      } else if (tok == "--no-builtin-rules") {
         no_builtin_rules = true;
-      else if (tok == "--environment-overrides")
-        environment_overrides = true;
-      else if (tok == "--strict-compat")
-        strict_compat = true;
+      } else if (long_mode(tok)) {
+        continue;
+      }
       if (tok == "-I" || tok == "--include-dir" || tok == "--include") {
         if (i + 1 < makeflags_tokens.size())
           include_dirs.push_back(makeflags_tokens[++i]);
@@ -458,30 +610,40 @@ void Flags::Parse(int argc, char** argv) {
     load_limit_set = true;
   }
 
+  std::unordered_map<std::string_view, size_t> last_replacement;
+  bool explicit_stat_logs = false;
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
+    if (arg[0] != '-') {
+      if (const char* equal = strchr(arg, '=')) {
+        // These transport variables must not become recursive overrides.
+        const auto name = CommandLineVariableName(arg);
+        if (name == "MAKEFLAGS" || name == "MAKEOVERRIDES")
+          continue;
+        // Only replacements on argv supersede earlier assignments. Inherited
+        // assignments, += and ?= otherwise retain their evaluation order.
+        if (equal != arg && equal[-1] != '+' && equal[-1] != '?')
+          last_replacement[name] = cl_vars.size();
+        cl_vars.push_back(arg);
+      } else {
+        targets.push_back(Intern(TrimLeadingCurdir(arg)));
+      }
+      continue;
+    }
     if (strcmp(arg, "--version") == 0 || strcmp(arg, "-v") == 0) {
       printf("GNU Make 4.2.1\nomktr %s\n", kGitVersion);
       throw BuildExit{0};
     }
-    bool should_propagate = true;
-    int pi = i;
-
     bool consume_next;
     if (ParseLoadOption(arg, argv[i + 1], &consume_next, &load_limit)) {
       load_limit_set = true;
       if (consume_next)
         ++i;
-      // Regeneration replays this invocation's original arguments.
-      for (; pi <= i; ++pi)
-        subkati_args.push_back(argv[pi]);
       continue;
     }
 
-    if (arg[0] == '-' && arg[1] != '-' && arg[1] != '\0' && arg[2] != '\0') {
+    if (arg[1] != '-' && arg[1] != '\0' && arg[2] != '\0') {
       bool valid_cluster = true;
-      bool handled = false;
-
       for (size_t pos = 1; arg[pos] != '\0'; pos++) {
         char option = arg[pos];
 
@@ -489,48 +651,23 @@ void Flags::Parse(int argc, char** argv) {
           ParseLoadOption(std::string("-l") + (arg + pos + 1), argv[i + 1],
                           &consume_next, &load_limit);
           load_limit_set = true;
-          handled = true;
           if (consume_next)
             ++i;
           break;
         }
 
-        if (option == 'c' || option == 'd' || option == 'e' || option == 'i' ||
-            option == 'n' || option == 'q' || option == 's' || option == 't' ||
-            option == 'k' || option == 'r' || option == 'w') {
-          handled = true;
-          switch (option) {
-            case 'c':
-              is_syntax_check_only = true;
-              break;
-            case 'e':
-              environment_overrides = true;
-              break;
-            case 'i':
-            case 'n':
-              is_dry_run = true;
-              break;
-            case 'q':
-              is_question = true;
-              break;
-            case 's':
-              is_silent_mode = true;
-              break;
-            case 't':
-              is_touch = true;
-              break;
-            case 'k':
-              keep_going = true;
-              break;
-            case 'r':
-              no_builtin_rules = true;
-              break;
-          }
+        if (execution_mode(option) || option == 'w' || option == 'd')
+          continue;
+        if (option == 'c') {
+          is_syntax_check_only = true;
+          continue;
+        }
+        if (option == 'i') {
+          is_dry_run = true;
           continue;
         }
 
         if (option == 'C' || option == 'f' || option == 'j') {
-          handled = true;
           if (option == 'j')
             num_jobs_specified = true;
 
@@ -551,20 +688,13 @@ void Flags::Parse(int argc, char** argv) {
 
           if (option == 'C') {
             working_dir = value;
-            should_propagate = false;
           } else if (option == 'f') {
             makefiles.push_back(value);
-            if (makefile == nullptr)
-              makefile = value;
-            should_propagate = false;
           } else {
             num_jobs = strtol(value, NULL, 10);
             if (num_jobs <= 0)
               ERROR("Invalid -j flag: %s", value);
           }
-
-          if (arg[pos + 1] != '\0')
-            break;
 
           break;
         }
@@ -573,96 +703,143 @@ void Flags::Parse(int argc, char** argv) {
         break;
       }
 
-      if (valid_cluster && handled)
+      if (valid_cluster)
         continue;
     }
 
+    const int first = i;
+    auto option = [&](std::string_view name, const char** out) {
+      if (!HasPrefix(arg, name))
+        return false;
+      const char* rest = arg + name.size();
+      if (!*rest) {
+        if (!argv[i + 1])
+          ERROR("Missing value for %.*s", SPF(name));
+        *out = argv[++i];
+      } else if (*rest == '=') {
+        *out = rest + 1;
+      } else if (name.size() == 2) {
+        *out = rest;
+      } else {
+        return false;
+      }
+      return true;
+    };
     if (!strcmp(arg, "-f")) {
-      const char* value = argv[++i];
-      makefiles.push_back(value);
-      if (makefile == nullptr)
-        makefile = value;
-      should_propagate = false;
+      makefiles.push_back(argv[++i]);
     } else if (!strcmp(arg, "-c")) {
       is_syntax_check_only = true;
     } else if (!strcmp(arg, "-i")) {
       is_dry_run = true;
-    } else if (!strcmp(arg, "-n") || !strcmp(arg, "--just-print") ||
-               !strcmp(arg, "--dry-run")) {
-      is_dry_run = true;
-    } else if (!strcmp(arg, "-q") || !strcmp(arg, "--question")) {
-      is_question = true;
-    } else if (!strcmp(arg, "-k") || !strcmp(arg, "--keep-going")) {
-      keep_going = true;
-    } else if (ParseCommandLineOptionWithArg("-o", argv, &i, &old_file)) {
+    } else if ((arg[1] && !arg[2] && execution_mode(arg[1])) ||
+               long_mode(arg)) {
+      continue;
+    } else if (option("-o", &old_file) || option("--old-file", &old_file)) {
       old_files.emplace_back(TrimLeadingCurdir(old_file));
-    } else if (ParseCommandLineOptionWithArg("--old-file", argv, &i,
-                                             &old_file)) {
-      old_files.emplace_back(TrimLeadingCurdir(old_file));
-    } else if (ParseCommandLineOptionWithArg("-W", argv, &i, &what_if_file)) {
+    } else if (option("-W", &what_if_file) ||
+               option("--what-if", &what_if_file) ||
+               option("--new-file", &what_if_file)) {
       what_if_files.emplace_back(TrimLeadingCurdir(what_if_file));
-    } else if (ParseCommandLineOptionWithArg("--what-if", argv, &i,
-                                             &what_if_file) ||
-               ParseCommandLineOptionWithArg("--new-file", argv, &i,
-                                             &what_if_file)) {
-      what_if_files.emplace_back(TrimLeadingCurdir(what_if_file));
-    } else if (!strcmp(arg, "-t") || !strcmp(arg, "--touch")) {
-      is_touch = true;
-    } else if (!strcmp(arg, "-s") || !strcmp(arg, "--silent") ||
-               !strcmp(arg, "--quiet")) {
-      is_silent_mode = true;
     } else if (!strcmp(arg, "-w") || !strcmp(arg, "--print-directory")) {
       // Accepted for GNU make command-line compatibility. Directory changes
       // are already handled by -C and recursive recipes.
-    } else if (!strcmp(arg, "-e") || !strcmp(arg, "--environment-overrides")) {
-      environment_overrides = true;
     } else if (!strcmp(arg, "--output-sync")) {
       output_sync = OutputSync::kTarget;
     } else if (HasPrefix(arg, "--output-sync=")) {
       output_sync = ParseOutputSync(arg + strlen("--output-sync="));
     } else if (!strcmp(arg, "-d")) {
       enable_debug = true;
-    } else if (HasPrefix(arg, "--stats_json=") ||
-               !strcmp(arg, "--stats_json")) {
-      const int first = i;
-      if (!ParseCommandLineOptionWithArg("--stats_json", argv, &i,
-                                         &stats_json) ||
-          !stats_json || !*stats_json)
+    } else if (option("--stats_json", &stats_json)) {
+      if (!*stats_json)
         ERROR("--stats_json requires a nonempty filename");
       for (int index = first; index <= i; ++index)
         diagnostic_arg_indices.push_back(index);
-      enable_stat_logs = true;
-      should_propagate = false;
+      if (!explicit_stat_logs)
+        enable_stat_logs = true;
+    } else if (HasPrefix(arg, "--stat_logs=")) {
+      const std::string_view value(arg + strlen("--stat_logs="));
+      if (value != "on" && value != "off")
+        ERROR("Invalid statistics log mode: %s", arg);
+      enable_stat_logs = value == "on";
+      explicit_stat_logs = true;
+      diagnostic_arg_indices.push_back(i);
     } else if (!strcmp(arg, "--kati_stats")) {
-      enable_stat_logs = true;
+      if (!explicit_stat_logs)
+        enable_stat_logs = true;
     } else if (HasPrefix(arg, "--graph_optimizations=")) {
       std::string_view value(arg + strlen("--graph_optimizations="));
-      if (value == "off")
-        graph_optimizations = GraphOptimizations::kOff;
-      else if (value == "safe")
-        graph_optimizations = GraphOptimizations::kSafe;
-      else if (value == "aggressive")
-        graph_optimizations = GraphOptimizations::kAggressive;
-      else
+      if (!SetGraphProfile(value, this))
         ERROR("Invalid graph optimization profile: %s", arg);
-      should_propagate = false;
     } else if (HasPrefix(arg, "--disable_graph_optimization=")) {
       std::string value(arg + strlen("--disable_graph_optimization="));
       if (!IsGraphOptimizationFeature(value))
         ERROR("Invalid graph optimization feature: %s", value.c_str());
       disabled_graph_optimizations.push_back(std::move(value));
-      should_propagate = false;
+    } else if (!strcmp(arg, "--emission_shards=force")) {
+      emission_shards = true;
+    } else if (ParseReuseOption(arg, this, false)) {
+      continue;
+    } else if (HasPrefix(arg, "--capsule_engine=")) {
+      const std::string_view value(arg + strlen("--capsule_engine="));
+      if (value == "arena")
+        capsule_engine = CapsuleEngine::kArena;
+      else if (value == "legacy")
+        capsule_engine = CapsuleEngine::kLegacy;
+      else
+        ERROR("Invalid capsule engine: %s", arg);
+    } else if (HasPrefix(arg, "--capsule_validation=")) {
+      const std::string_view value(arg + strlen("--capsule_validation="));
+      if (value == "scan")
+        capsule_validation = CapsuleValidation::kScan;
+      else if (value == "journal")
+        capsule_validation = CapsuleValidation::kJournal;
+      else if (value == "closed-world")
+        capsule_validation = CapsuleValidation::kClosedWorld;
+      else
+        ERROR("Invalid capsule validation: %s", arg);
+    } else if (HasPrefix(arg, "--capsule_refresh=")) {
+      const std::string_view value(arg + strlen("--capsule_refresh="));
+      if (value == "restart")
+        capsule_refresh = CapsuleRefresh::kRestart;
+      else if (value == "delta")
+        capsule_refresh = CapsuleRefresh::kDelta;
+      else
+        ERROR("Invalid capsule refresh: %s", arg);
+    } else if (HasPrefix(arg, "--capsule_admission=")) {
+      const std::string_view value(arg + strlen("--capsule_admission="));
+      if (value == "forced")
+        capsule_admission = CapsuleAdmission::kForced;
+      else if (value == "auto")
+        capsule_admission = CapsuleAdmission::kAuto;
+      else
+        ERROR("Invalid capsule admission: %s", arg);
+      capsule_admission_arg_indices.push_back(i);
+    } else if (HasPrefix(arg, "--capsule_snapshot=")) {
+      const std::string_view value(arg + strlen("--capsule_snapshot="));
+      capsule_arena_snapshot = value == "arena";
+      if (value == "offset")
+        capsule_offset_snapshot = true;
+      else if (value == "segments" || value == "arena")
+        capsule_offset_snapshot = false;
+      else
+        ERROR("Invalid capsule snapshot format: %s", arg);
+    } else if (HasPrefix(arg, "--capsule_recipe_identity=")) {
+      const std::string_view value(arg + strlen("--capsule_recipe_identity="));
+      if (value == "full")
+        capsule_full_context = true;
+      else if (value == "observed")
+        capsule_full_context = false;
+      else
+        ERROR("Invalid capsule recipe identity mode: %s", arg);
+    } else if (!strcmp(arg, "--internal-pinned-recipes")) {
+      pinned_recipe_dispatch = true;
     } else if (!strcmp(arg, "--recursive_cache")) {
       setenv("OMKTR_RECURSIVE_CACHE", "1", 1);
-      should_propagate = false;
-    } else if (ParseCommandLineOptionWithArg("--internal-import-root", argv, &i,
-                                             &import_root) ||
-               ParseCommandLineOptionWithArg("--internal-import-gate", argv, &i,
-                                             &import_gate)) {
-      should_propagate = false;
+    } else if (option("--internal-import-root", &import_root) ||
+               option("--internal-import-gate", &import_gate)) {
+      continue;
     } else if (!strcmp(arg, "--ninja_stats")) {
       ninja_stats = true;
-      should_propagate = false;
     } else if (!strcmp(arg, "--warn")) {
       enable_kati_warnings = true;
     } else if (!strcmp(arg, "--ninja")) {
@@ -684,10 +861,7 @@ void Flags::Parse(int argc, char** argv) {
       regen_debug = true;
     } else if (!strcmp(arg, "--explain")) {
       explain = true;
-      explain_arg_indices.push_back(i);
-      should_propagate = false;
-    } else if (!strcmp(arg, "--strict-compat")) {
-      strict_compat = true;
+      diagnostic_arg_indices.push_back(i);
     } else if (!strcmp(arg, "--regen_ignoring_kati_binary")) {
       regen_ignoring_kati_binary = true;
     } else if (!strcmp(arg, "--dump_kati_stamp")) {
@@ -700,8 +874,6 @@ void Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--color_warnings")) {
       color_warnings = true;
     } else if (!strcmp(arg, "--no_builtin_rules")) {
-      no_builtin_rules = true;
-    } else if (!strcmp(arg, "-r")) {
       no_builtin_rules = true;
     } else if (!strcmp(arg, "--no_ninja_prelude")) {
       no_ninja_prelude = true;
@@ -747,23 +919,19 @@ void Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--werror_real_no_cmds")) {
       warn_real_no_cmds = true;
       werror_real_no_cmds = true;
-    } else if (ParseCommandLineOptionWithArg("-C", argv, &i, &working_dir)) {
-      should_propagate = false;
-    } else if (ParseCommandLineOptionWithArg("-I", argv, &i, &include_dir) ||
-               ParseCommandLineOptionWithArg("--include-dir", argv, &i,
-                                             &include_dir) ||
-               ParseCommandLineOptionWithArg("--include", argv, &i,
-                                             &include_dir)) {
+    } else if (option("-C", &working_dir)) {
+      continue;
+    } else if (option("-I", &include_dir) ||
+               option("--include-dir", &include_dir) ||
+               option("--include", &include_dir)) {
       include_dirs.emplace_back(include_dir);
       command_line_include_dirs.emplace_back(include_dir);
-    } else if (ParseCommandLineOptionWithArg("--dump_include_graph", argv, &i,
-                                             &dump_include_graph)) {
-    } else if (ParseCommandLineOptionWithArg("--dump_variable_assignment_trace",
-                                             argv, &i,
-                                             &dump_variable_assignment_trace)) {
-    } else if (ParseCommandLineOptionWithArg(
-                   "--variable_assignment_trace_filter", argv, &i,
-                   &variable_assignment_trace_filter)) {
+    } else if (option("--dump_include_graph", &dump_include_graph) ||
+               option("--dump_variable_assignment_trace",
+                      &dump_variable_assignment_trace)) {
+      continue;
+    } else if (option("--variable_assignment_trace_filter",
+                      &variable_assignment_trace_filter)) {
       for (std::string_view pat :
            WordScanner(variable_assignment_trace_filter)) {
         traced_variables_pattern.push_back(Pattern(pat));
@@ -771,98 +939,69 @@ void Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "-j")) {
       num_jobs_specified = true;
       if (i + 1 < argc && isdigit(static_cast<unsigned char>(argv[i + 1][0]))) {
-        num_jobs_str = argv[++i];
-        char* end = nullptr;
-        long parsed = strtol(num_jobs_str, &end, 10);
-        if (*end != '\0' || parsed <= 0 || parsed > INT_MAX)
-          ERROR("Invalid -j flag: %s", num_jobs_str);
-        num_jobs = static_cast<int>(parsed);
+        num_jobs = job_count(argv[++i]);
+        if (!num_jobs)
+          ERROR("Invalid -j flag: %s", argv[i]);
       } else {
         num_jobs = std::max(1, num_cpus);
       }
-    } else if (ParseCommandLineOptionWithArg("-j", argv, &i, &num_jobs_str)) {
-      num_jobs_specified = true;
-      char* end = nullptr;
-      long parsed = strtol(num_jobs_str, &end, 10);
-      if (*num_jobs_str == '\0' || *end != '\0' || parsed <= 0 ||
-          parsed > INT_MAX) {
+    } else if (option("--remote_num_jobs", &num_jobs_str)) {
+      remote_num_jobs = job_count(num_jobs_str);
+      if (!remote_num_jobs)
         ERROR("Invalid -j flag: %s", num_jobs_str);
-      }
-      num_jobs = static_cast<int>(parsed);
-    } else if (ParseCommandLineOptionWithArg("--remote_num_jobs", argv, &i,
-                                             &num_jobs_str)) {
-      char* end = nullptr;
-      long parsed = strtol(num_jobs_str, &end, 10);
-      if (*num_jobs_str == '\0' || *end != '\0' || parsed <= 0 ||
-          parsed > INT_MAX) {
-        ERROR("Invalid -j flag: %s", num_jobs_str);
-      }
-      remote_num_jobs = static_cast<int>(parsed);
-    } else if (ParseCommandLineOptionWithArg("--ninja_suffix", argv, &i,
-                                             &ninja_suffix)) {
-    } else if (ParseCommandLineOptionWithArg("--ninja_dir", argv, &i,
-                                             &ninja_dir)) {
+    } else if (option("--ninja_suffix", &ninja_suffix) ||
+               option("--ninja_dir", &ninja_dir) ||
+               option("--ignore_optional_include",
+                      &ignore_optional_include_pattern) ||
+               option("--ignore_dirty", &ignore_dirty_pattern) ||
+               option("--no_ignore_dirty", &no_ignore_dirty_pattern) ||
+               option("--default_pool", &default_pool)) {
+      continue;
     } else if (!strcmp(arg, "--use_find_emulator")) {
       use_find_emulator = true;
-    } else if (ParseCommandLineOptionWithArg(
-                   "--ignore_optional_include", argv, &i,
-                   &ignore_optional_include_pattern)) {
-    } else if (ParseCommandLineOptionWithArg("--ignore_dirty", argv, &i,
-                                             &ignore_dirty_pattern)) {
-    } else if (ParseCommandLineOptionWithArg("--no_ignore_dirty", argv, &i,
-                                             &no_ignore_dirty_pattern)) {
-    } else if (ParseCommandLineOptionWithArg("--writable", argv, &i,
-                                             &writable_str)) {
+    } else if (option("--writable", &writable_str)) {
       writable.push_back(writable_str);
-    } else if (ParseCommandLineOptionWithArg("--default_pool", argv, &i,
-                                             &default_pool)) {
     } else if (!strcmp(arg, "--emit_sandbox_disabled")) {
       emit_sandbox_disabled = true;
-    } else if (arg[0] == '-') {
-      ERROR("Unknown flag: %s", arg);
     } else {
-      if (strchr(arg, '=')) {
-        // MAKEFLAGS and MAKEOVERRIDES are transport variables, not ordinary
-        // recursive command-line overrides.  Treating a packed
-        // MAKEOVERRIDES=... argument as a command-line variable preserves
-        // stale state and causes the next Kati level to re-promote it over
-        // the environment established by the invoking recipe.
-        const std::string_view name = CommandLineVariableName(arg);
-        if (name == "MAKEFLAGS" || name == "MAKEOVERRIDES") {
-          should_propagate = false;
-          continue;
-        }
-
-        // GNU make applies plain command-line assignments in order, so the
-        // last assignment for a variable wins.  This applies both to values
-        // inherited through MAKEFLAGS and to earlier assignments on argv.
-        // Keep '+=' and '?=' entries so their distinct command-line semantics
-        // remain intact.
-        if (ReplacesInheritedCommandLineValue(arg)) {
-          std::string_view name = CommandLineVariableName(arg);
-          for (size_t j = 0; j < cl_vars.size();) {
-            if (CommandLineVariableName(cl_vars[j]) == name) {
-              cl_vars.erase(cl_vars.begin() + j);
-            } else {
-              ++j;
-            }
-          }
-        }
-        cl_vars.push_back(arg);
-        should_propagate = false;
-      } else {
-        should_propagate = false;
-        targets.push_back(Intern(TrimLeadingCurdir(arg)));
-      }
-    }
-
-    if (should_propagate) {
-      for (; pi <= i; pi++) {
-        subkati_args.push_back(argv[pi]);
-      }
+      ERROR("Unknown flag: %s", arg);
     }
   }
 
+  size_t kept = 0;
+  for (size_t i = 0; i < cl_vars.size(); ++i) {
+    const auto assignment = cl_vars[i];
+    const auto last =
+        last_replacement.find(CommandLineVariableName(assignment));
+    if (last != last_replacement.end() && i < last->second)
+      continue;
+    cl_vars[kept++] = assignment;
+    // Export spelling trims before stripping the operator. "X +=..." has
+    // export name "X " but override name "X".
+    const auto lhs = assignment.substr(0, assignment.find('='));
+    const auto name = StripAssignmentOperator(TrimSpace(lhs));
+    if (!name.empty() && name != "SHELL")
+      cl_export_names.push_back(name);
+  }
+  cl_vars.resize(kept);
+
+  if (GraphOptimizationEnabled("graph_capsules") &&
+      (capsule_validation == CapsuleValidation::kClosedWorld ||
+       (capsule_refresh == CapsuleRefresh::kDelta &&
+        (!ArenaCapsules() || !capsule_arena_snapshot ||
+         capsule_admission != CapsuleAdmission::kForced))))
+    ERROR("selected arena capsule mechanism is not implemented yet");
+  if (GraphOptimizationEnabled("graph_capsules") &&
+      ((capsule_engine == CapsuleEngine::kLegacy &&
+        (capsule_arena_snapshot ||
+         capsule_validation != CapsuleValidation::kScan ||
+         capsule_refresh != CapsuleRefresh::kRestart ||
+         capsule_admission != CapsuleAdmission::kForced)) ||
+       (capsule_engine == CapsuleEngine::kArena &&
+        graph_capsules != IncrementalEmission::kReuse)))
+    ERROR(
+        "arena capsule controls require --capsule_engine=arena and "
+        "--graph_capsules=reuse");
   if (traced_variables_pattern.size() &&
       dump_variable_assignment_trace == nullptr) {
     ERROR(

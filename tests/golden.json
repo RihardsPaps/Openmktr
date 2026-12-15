@@ -3508,12 +3508,12 @@
   },
   "override_export.mk:test:direct": {
     "files": [],
-    "output": "echo $A\nmake_A\necho $B\nmake_B\necho \n\necho \n\nenv | grep 'override B'\n*** [test] Error 1\n    command: env | grep 'override B'\n",
+    "output": "echo $A\noverride_A\necho $B\nexport_B\necho \n\necho \n\nenv | grep 'override B'\n*** [test] Error 1\n    command: env | grep 'override B'\n",
     "status": 1
   },
   "override_export.mk:test:ninja": {
     "files": [],
-    "output": "[1/1] build test\nFAILED: [code=1] test \ncd '<TESTDIR>' && '<KATI>' --internal-run-recipe '/bin/sh' '-c' 'cd '\\''<TESTDIR>'\\'' && if [ -r '\\''././env.sh'\\'' ]; then . '\\''././env.sh'\\''; fi; if [ \"${KATI_RECIPE_CHANGED:-0}\" != 1 ] && [ -e '\\''test'\\'' ]; then :; else (echo $A ) && (echo $B ) && (echo ) && (echo ) && (env | grep '\\''override B'\\'' ); fi' '<TESTDIR>/test' '<TESTDIR>/./.kati_recipes/f9e6e6ef197c2b25'\nmake_A\nmake_B\n\n\nninja: build stopped: subcommand failed.\n",
+    "output": "[1/1] build test\nFAILED: [code=1] test \ncd '<TESTDIR>' && '<KATI>' --internal-run-recipe '/bin/sh' '-c' 'cd '\\''<TESTDIR>'\\'' && if [ -r '\\''././env.sh'\\'' ]; then . '\\''././env.sh'\\''; fi; if [ \"${KATI_RECIPE_CHANGED:-0}\" != 1 ] && [ -e '\\''test'\\'' ]; then :; else export A='\\''override_A'\\''; export B='\\''export_B'\\''; (echo $A ) && (echo $B ) && (echo ) && (echo ) && (env | grep '\\''override B'\\'' ); fi' '<TESTDIR>/test' '<TESTDIR>/./.kati_recipes/f9e6e6ef197c2b25'\noverride_A\nexport_B\n\n\nninja: build stopped: subcommand failed.\n",
     "status": 1
   },
   "override_override.mk:test:direct": {

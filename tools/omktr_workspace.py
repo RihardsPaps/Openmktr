@@ -5,7 +5,7 @@
 """Persistent, version-independent build workspaces and idle compression."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import io
@@ -64,11 +64,12 @@ def atomic_json(path, value):
 
 
 def read_json(path):
+    if path.is_symlink():
+        raise RuntimeError(f"workspace metadata must not be a symlink: {path}")
     return json.loads(path.read_text())
 
 
-def identity(path):
-    s = path.lstat()
+def identity(s):
     return [s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
 
@@ -110,7 +111,7 @@ def require_synchronized(state):
         raise RuntimeError("source synchronization incomplete; rerun with --source before building or packing")
 
 
-def private_metadata_directory(path):
+def private_metadata_directory(path, *, readonly=False):
     if path.is_symlink():
         raise RuntimeError("workspace metadata directory must not be a symlink")
     info = path.stat()
@@ -119,7 +120,8 @@ def private_metadata_directory(path):
         raise RuntimeError("workspace metadata must belong to the build user and not be writable by other users")
     # Child commands may choose a permissive umask; keep their data behind
     # a private parent even when this is an existing cache.
-    path.chmod(0o700)
+    if not readonly and stat.S_IMODE(info.st_mode) != 0o700:
+        path.chmod(0o700)
 
 
 def portage_lock(builddir):
@@ -148,8 +150,7 @@ def check_owner(state, owner=None):
         raise WorkspaceBusy(f"workspace belongs to an active Portage build: {previous}")
 
 
-def tree(root):
-    result = {}
+def tree_entries(root):
     for directory, dirs, files in os.walk(root, followlinks=False):
         parent = Path(directory)
         for name in sorted(dirs + files):
@@ -167,9 +168,8 @@ def tree(root):
             else:
                 raise RuntimeError(f"cannot retain special file: {path}")
             record.update(mode=stat.S_IMODE(s.st_mode), mtime_ns=s.st_mtime_ns,
-                          identity=identity(path))
-            result[relative] = record
-    return result
+                          identity=identity(s))
+            yield relative, record
 
 
 def synchronize(source, destination, state, workspace, force=False):
@@ -179,12 +179,13 @@ def synchronize(source, destination, state, workspace, force=False):
     if not source.is_dir():
         raise RuntimeError("--source must be a prepared source directory")
     destination.mkdir(parents=True, exist_ok=True)
-    records = tree(source)
+    records = dict(tree_entries(source))
     manifest_path = workspace / "inputs.json"
-    old = read_json(manifest_path) if manifest_path.exists() else {}
+    has_manifest = manifest_path.exists()
+    old = read_json(manifest_path) if has_manifest else {}
     old_links = {name: item["target"] for name, item in old.items() if item["kind"] == "link"}
     new_links = {name: item["target"] for name, item in records.items() if item["kind"] == "link"}
-    if manifest_path.exists() and old_links != new_links:
+    if has_manifest and old_links != new_links:
         # Make and Ninja stat the referent, not the link. A new referent may
         # predate every retained output, even for links to whole directories
         # or external files whose timestamps we must not modify. Start cold
@@ -196,8 +197,9 @@ def synchronize(source, destination, state, workspace, force=False):
     # Record newly introduced input names before publishing any of them.
     # After interruption, a different prepared release can then remove those
     # inputs instead of mistaking them for retained generated outputs.
-    atomic_json(manifest_path, {**{k: v for k, v in records.items() if k not in old}, **old})
-    changed = []
+    if not records.keys() <= old.keys():
+        atomic_json(manifest_path, records | old)
+    same_source = not force and state.get("source") == str(source)
     newest = None
     timestamp_ranks = {}
     for name in sorted(old.keys() - records.keys(), key=lambda p: (-p.count("/"), p)):
@@ -211,80 +213,63 @@ def synchronize(source, destination, state, workspace, force=False):
                 pass  # Retain unrelated generated files inside old directories.
         else:
             remove_owned(target, workspace)
-        changed.append(name)
-    for name, item in sorted(records.items(), key=lambda p: (p[0].count("/"), p[0])):
+    # tree_entries walks top down, so parents are established before children.
+    for name, item in records.items():
         origin, target = source / name, destination / name
         previous = old.get(name, {})
         if item["kind"] == "file":
-            same_origin = (previous.get("identity") == item["identity"] and
-                           previous.get("origin") == str(source))
-            item["sha256"] = previous["sha256"] if same_origin else digest(origin)
-        same = False
-        retain = False
-        if target.exists() or target.is_symlink():
+            cached = same_source and previous.get("identity") == item["identity"]
+            item["sha256"] = previous["sha256"] if cached else digest(origin)
+        try:
             s = target.lstat()
-            if item["kind"] == "dir":
-                same = stat.S_ISDIR(s.st_mode)
-                retain = same
-            elif item["kind"] == "link":
-                same = stat.S_ISLNK(s.st_mode) and os.readlink(target) == item["target"]
-            elif stat.S_ISREG(s.st_mode):
-                # A build may regenerate a distributed source or configure
-                # an input in place. An unchanged incoming file must not
-                # overwrite that derived state on the next synchronization.
-                retain = (not force and previous.get("kind") == "file" and
-                          previous.get("sha256") == item["sha256"])
-                if retain:
-                    same = True
-                elif not force:
-                    same_destination = previous.get("destination_identity") == identity(target)
-                    current = previous.get("sha256") if same_destination else digest(target)
-                    same = current == item["sha256"]
-            if retain:
+        except FileNotFoundError:
+            pass
+        else:
+            # Keep build-generated changes to a distributed file when its
+            # incoming bytes are unchanged. Recovery must restore the source.
+            if ((item["kind"] == "dir" and stat.S_ISDIR(s.st_mode)) or
+                    (item["kind"] == "file" and stat.S_ISREG(s.st_mode) and
+                     not force and previous.get("sha256") == item["sha256"])):
                 if ((force or previous.get("mode") != item["mode"]) and
                         stat.S_IMODE(s.st_mode) != item["mode"]):
                     os.chmod(target, item["mode"])
-                    changed.append(name)
-            else:
-                same = same and stat.S_IMODE(s.st_mode) == item["mode"]
-        if not same:
-            if target.exists() or target.is_symlink():
-                remove_owned(target, workspace)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if item["kind"] == "dir":
-                target.mkdir()
-            elif item["kind"] == "link":
-                target.symlink_to(item["target"])
-            else:
-                if newest is None:
-                    newest = 1000 + max([time.time_ns()] + [r["mtime_ns"] for r in tree(workspace / "content").values()])
-                    timestamp_ranks = {value: rank for rank, value in enumerate(sorted({
-                        record["mtime_ns"] for record in records.values() if record["kind"] == "file"}))}
-                # Preserve input age ordering and ties, including distributed
-                # generated sources. Microseconds remain distinct to the
-                # direct executor's floating-point timestamp comparisons.
-                stamp = newest + 1000 * timestamp_ranks[item["mtime_ns"]]
-                fd, temporary = tempfile.mkstemp(prefix=".input-", dir=workspace / ".sync")
-                try:
-                    with os.fdopen(fd, "wb") as out, origin.open("rb") as incoming:
-                        shutil.copyfileobj(incoming, out)
-                    os.chmod(temporary, item["mode"])
-                    os.utime(temporary, ns=(stamp, stamp))
-                    os.replace(temporary, target)
-                finally:
-                    Path(temporary).unlink(missing_ok=True)
-            if item["kind"] == "dir":
-                os.chmod(target, item["mode"])
-            changed.append(name)
-        item["origin"] = str(source)
-        item["destination_identity"] = identity(target)
-    atomic_json(manifest_path, records)
-    state["source_digest"] = hashlib.sha256(encoded({
-        k: {f: v[f] for f in ("kind", "mode", "sha256", "target") if f in v}
-        for k, v in records.items()})).hexdigest()
+                continue
+            if stat.S_IMODE(s.st_mode) == item["mode"]:
+                if item["kind"] == "link" and stat.S_ISLNK(s.st_mode) and os.readlink(target) == item["target"]:
+                    continue
+                if item["kind"] == "file" and not force and stat.S_ISREG(s.st_mode) and digest(target) == item["sha256"]:
+                    continue
+            remove_owned(target, workspace)
+        if item["kind"] == "dir":
+            target.mkdir()
+            os.chmod(target, item["mode"])
+        elif item["kind"] == "link":
+            target.symlink_to(item["target"])
+        else:
+            if newest is None:
+                newest = time.time_ns()
+                for _, entry in tree_entries(workspace / "content"):
+                    newest = max(newest, entry["mtime_ns"])
+                newest += 1000
+                timestamp_ranks = {value: rank for rank, value in enumerate(sorted({
+                    record["mtime_ns"] for record in records.values() if record["kind"] == "file"}))}
+            # Preserve input age ordering and ties, including distributed
+            # generated sources. Microseconds remain distinct to the
+            # direct executor's floating-point timestamp comparisons.
+            stamp = newest + 1000 * timestamp_ranks[item["mtime_ns"]]
+            with tempfile.NamedTemporaryFile(prefix=".input-", dir=workspace / ".sync", delete=False) as out:
+                with origin.open("rb") as incoming:
+                    shutil.copyfileobj(incoming, out)
+            os.chmod(out.name, item["mode"])
+            os.utime(out.name, ns=(stamp, stamp))
+            os.replace(out.name, target)
+    if not has_manifest or force or records != old:
+        atomic_json(manifest_path, records)
+        state["source_digest"] = hashlib.sha256(encoded({
+            k: {f: v[f] for f in ("kind", "mode", "sha256", "target") if f in v}
+            for k, v in records.items()})).hexdigest()
     state["source"] = str(source)
     state["input_count"] = len(records)
-    return changed
 
 
 def has_zstd_module():
@@ -345,12 +330,12 @@ def pack(workspace, state, compression=DEFAULT_COMPRESSION):
             raise RuntimeError("unsupported workspace archive format")
         return dict(already_packed=True, compression=stored_format)
     content = workspace / "content"
-    entries = tree(content)
+    entries = dict(tree_entries(content))
     if any(item.get("links", 1) > 1 for item in entries.values()):
         raise RuntimeError("cannot compress hard-linked files without changing their inode relationships")
     fd, temporary = tempfile.mkstemp(prefix=".archive-", dir=workspace)
     os.close(fd)
-    original_bytes = sum(v["identity"][3] for v in entries.values() if v["kind"] == "file")
+    original_bytes = 0
     try:
         with workspace_archive(Path(temporary), compression) as archive:
             for name, item in sorted(entries.items()):
@@ -367,6 +352,7 @@ def pack(workspace, state, compression=DEFAULT_COMPRESSION):
                     archive.addfile(member)
                 else:
                     member.size = item["identity"][3]
+                    original_bytes += member.size
                     item["sha256"] = digest(path)
                     with path.open("rb") as stream:
                         archive.addfile(member, stream)
@@ -403,22 +389,24 @@ def restore_archive(archive_path, staging=None):
     # are created last, so neither absolute links nor .. can redirect writes.
     with workspace_archive(archive_path) as archive:
         inventory = archive.getmembers()
-        if sum(m.name == "manifest.json" for m in inventory) != 1:
+        members = {m.name: m for m in inventory}
+        if len(members) != len(inventory):
+            raise RuntimeError("workspace archive inventory mismatch")
+        descriptor = members.pop("manifest.json", None)
+        if descriptor is None or not descriptor.isfile():
             raise RuntimeError("workspace archive is missing its manifest")
-        with archive.extractfile("manifest.json") as stream:
+        with archive.extractfile(descriptor) as stream:
             manifest = json.load(stream)
         entries = manifest["entries"]
-        members = [m for m in inventory if m.name != "manifest.json"]
-        if len(members) != len(entries) or len({m.name for m in members}) != len(entries):
+        if len(members) != len(entries):
             raise RuntimeError("workspace archive inventory mismatch")
-        for member in members:
+        for member in members.values():
             if not member.name.startswith("payload/"):
                 raise RuntimeError("unsafe workspace archive namespace")
-            member.name = member.name[len("payload/"):]
-            name = PurePosixPath(member.name)
-            item = entries.get(member.name)
-            if (name.is_absolute() or ".." in name.parts or not item or
-                    not member.name or member.name != str(name)):
+            relative = member.name.removeprefix("payload/")
+            name = PurePosixPath(relative)
+            item = entries.get(relative)
+            if name.is_absolute() or ".." in name.parts or not item or not relative or relative != str(name):
                 raise RuntimeError("unsafe workspace archive path")
             for parent in name.parents:
                 if str(parent) != "." and entries.get(str(parent), {}).get("kind") != "dir":
@@ -426,7 +414,9 @@ def restore_archive(archive_path, staging=None):
             expected = {"dir": member.isdir(), "file": member.isfile(), "link": member.issym()}
             if not expected[item["kind"]]:
                 raise RuntimeError("workspace archive type mismatch")
-            target = staging / member.name if staging else None
+            target = staging / name if staging else None
+            if member.issym() and member.linkname != item["target"]:
+                raise RuntimeError("workspace archive link mismatch")
             if member.isdir():
                 if target:
                     target.mkdir(parents=True, exist_ok=True)
@@ -443,20 +433,15 @@ def restore_archive(archive_path, staging=None):
                         checksum = hashlib.file_digest(incoming, "sha256").hexdigest()
                 if checksum != item["sha256"]:
                     raise RuntimeError("workspace restored file checksum mismatch")
-        for member in members:
-            item = entries[member.name]
-            target = staging / member.name if staging else None
-            if member.issym():
-                if member.linkname != item["target"]:
-                    raise RuntimeError("workspace archive link mismatch")
-                if target:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.symlink_to(item["target"])
-            elif target:
-                os.chmod(target, item["mode"])
         if staging:
+            # Restore children before changing parent permissions and timestamps.
             for name, item in sorted(entries.items(), key=lambda p: -p[0].count("/")):
-                os.utime(staging / name, ns=(item["mtime_ns"], item["mtime_ns"]), follow_symlinks=False)
+                target = staging / name
+                if item["kind"] == "link":
+                    target.symlink_to(item["target"])
+                else:
+                    target.chmod(item["mode"])
+                os.utime(target, ns=(item["mtime_ns"], item["mtime_ns"]), follow_symlinks=False)
         return manifest
 
 
@@ -491,11 +476,14 @@ def unpack(workspace, state):
             remove_owned(staging, workspace)
 
 
-def package_base(root, name):
+def package_key(name):
     if not name or "\n" in name or "\r" in name:
         raise RuntimeError("workspace name must be nonempty and contain no newlines")
-    key = hashlib.sha256(name.encode()).hexdigest()[:24]
-    base = root / key
+    return hashlib.sha256(name.encode()).hexdigest()[:24]
+
+
+def package_base(root, name):
+    base = root / package_key(name)
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     private_metadata_directory(base)
     return base
@@ -522,6 +510,7 @@ def configuration(base, context, out_of_tree):
     except (FileNotFoundError, ValueError):
         cache = {}
     compilers = {}
+    changed = False
     for variable, default in (("CC", "clang"), ("CXX", "clang++")):
         words = shlex.split(os.environ.get(variable) or default)
         if not words or any(x in words for x in (";", "|", "&&")):
@@ -531,15 +520,17 @@ def configuration(base, context, out_of_tree):
             found = shutil.which(word)
             if found and not word.startswith("-"):
                 path = Path(found).resolve()
-                stamp = identity(path)
+                stamp = identity(path.lstat())
                 previous = cache.get(str(path), {})
-                checksum = previous.get("sha256") if previous.get("identity") == stamp else digest(path)
-                cache[str(path)] = dict(identity=stamp, sha256=checksum)
-                files.append(dict(path=str(path), sha256=checksum))
+                if previous.get("identity") != stamp or not previous.get("sha256"):
+                    cache[str(path)] = previous = dict(identity=stamp, sha256=digest(path))
+                    changed = True
+                files.append(dict(path=str(path), sha256=previous["sha256"]))
         if not files:
             raise RuntimeError(f"cannot identify {variable} compiler: {words[0]}")
         compilers[variable] = dict(arguments=words, files=files)
-    atomic_json(cache_path, cache)
+    if changed:
+        atomic_json(cache_path, cache)
     return dict(environment={k: os.environ.get(k, "") for k in CONFIG_ENV},
                 compilers=compilers, context=context, out_of_tree=out_of_tree)
 
@@ -547,8 +538,6 @@ def configuration(base, context, out_of_tree):
 def select_profile(base, index, context, out_of_tree):
     key = hashlib.sha256(encoded(context)).hexdigest()[:24]
     workspace = base / key
-    if workspace.is_symlink():
-        raise RuntimeError("workspace profile must not be a symlink")
     workspace.mkdir(mode=0o700, exist_ok=True)
     private_metadata_directory(workspace)
     path = workspace / "state.json"
@@ -564,27 +553,55 @@ def select_profile(base, index, context, out_of_tree):
         atomic_json(path, state)
         (workspace / "content/source").mkdir(parents=True)
         (workspace / "content/build").mkdir()
-    index["current"] = key
-    index["out_of_tree"] = out_of_tree
-    index["context"] = context["context"]["user"]
-    if key not in index["profiles"]:
-        index["profiles"].append(key)
-    atomic_json(base / "index.json", index)
+    selection = dict(current=key, out_of_tree=out_of_tree, context=context["context"]["user"])
+    new_profile = key not in index["profiles"]
+    if new_profile or not selection.items() <= index.items():
+        index.update(selection)
+        if new_profile:
+            index["profiles"].append(key)
+        atomic_json(base / "index.json", index)
     return workspace, state
 
 
-def current_profile(base, index):
-    key = index.get("current", "")
-    if key not in index["profiles"] or len(key) != 24 or any(c not in "0123456789abcdef" for c in key):
-        raise RuntimeError("workspace has no selected configuration; run with --source first")
+def read_profile(base, key, *, readonly=False):
+    if not isinstance(key, str) or len(key) != 24 or any(c not in "0123456789abcdef" for c in key):
+        raise RuntimeError("invalid profile")
     workspace = base / key
-    if workspace.is_symlink():
-        raise RuntimeError("workspace profile must not be a symlink")
-    private_metadata_directory(workspace)
+    private_metadata_directory(workspace, readonly=readonly)
     state = read_json(workspace / "state.json")
     if state.get("schema") != SCHEMA:
         raise RuntimeError("unsupported workspace schema")
     return workspace, state
+
+
+def maintain(root, args):
+    listing = args.action == "list"
+    result, count = [], 0
+    for marker in sorted(root.glob("*/index.json")):
+        base = marker.parent
+        if base.is_symlink():
+            raise RuntimeError("workspace index must not be a symlink")
+        index = read_json(marker)
+        if index.get("schema") != SCHEMA or package_key(index["name"]) != base.name:
+            raise RuntimeError("workspace identity/schema mismatch")
+        private_metadata_directory(base, readonly=listing)
+        try:
+            with nullcontext() if listing else locked(base / ".lock", nonblocking=True):
+                for key in index["profiles"]:
+                    workspace, state = read_profile(base, key, readonly=listing)
+                    if listing:
+                        result.append(dict(name=index["name"], profile=key, current=key == index.get("current"),
+                                           packed=state.get("packed", False), last_used=state.get("last_used")))
+                    elif not state.get("packed") and time.time() - state["last_used"] >= args.idle_seconds:
+                        try:
+                            pack(workspace, state, args.compression)
+                            count += 1
+                        except WorkspaceBusy:
+                            pass
+        except BlockingIOError:
+            if listing:
+                raise
+    return result if listing else dict(packed_workspaces=count)
 
 
 def paths(workspace, state):
@@ -698,47 +715,8 @@ def main():
         raise RuntimeError("workspace cache must belong to the current build user")
     if stat.S_IMODE(cache_owner.st_mode) & 0o022:
         raise RuntimeError("workspace cache must not be writable by other users")
-    if args.action == "list":
-        result = []
-        for marker in sorted(root.glob("*/index.json")):
-            if marker.is_symlink() or marker.parent.is_symlink():
-                raise RuntimeError("workspace index must not be a symlink")
-            index = read_json(marker)
-            if hashlib.sha256(index["name"].encode()).hexdigest()[:24] != marker.parent.name:
-                raise RuntimeError("workspace index path mismatch")
-            for key in index["profiles"]:
-                if len(key) != 24 or any(c not in "0123456789abcdef" for c in key):
-                    raise RuntimeError("invalid profile")
-                profile = marker.parent / key
-                if profile.is_symlink() or (profile / "state.json").is_symlink():
-                    raise RuntimeError("workspace profile must not be a symlink")
-                state = read_json(profile / "state.json")
-                if index.get("schema") != SCHEMA or state.get("schema") != SCHEMA:
-                    raise RuntimeError("unsupported workspace schema")
-                result.append(dict(name=index["name"], profile=key, current=key == index.get("current"),
-                                   packed=state.get("packed", False), last_used=state.get("last_used")))
-        print(json.dumps(result))
-        return
-    if args.action == "gc":
-        count = 0
-        for marker in sorted(root.glob("*/index.json")):
-            index = read_json(marker)
-            base = package_base(root, index["name"])
-            if base != marker.parent:
-                raise RuntimeError("workspace index path mismatch")
-            try:
-                with locked(base / ".lock", nonblocking=True):
-                    for key in index["profiles"]:
-                        workspace, state = current_profile(base, {**index, "current": key})
-                        if not state.get("packed") and time.time() - state["last_used"] >= args.idle_seconds:
-                            try:
-                                pack(workspace, state, args.compression)
-                                count += 1
-                            except WorkspaceBusy:
-                                pass
-            except BlockingIOError:
-                pass
-        print(json.dumps(dict(packed_workspaces=count)))
+    if args.action in ("list", "gc"):
+        print(json.dumps(maintain(root, args)))
         return
     owner, dependencies = None, {}
     if args.action.startswith("portage-"):
@@ -807,9 +785,10 @@ def main():
                 state["last_used"] = time.time()
                 atomic_json(workspace / "state.json", state)
             return
-        if args.profile:
-            index = {**index, "current": args.profile}
-        workspace, state = current_profile(base, index)
+        key = args.profile or index.get("current", "")
+        if key not in index["profiles"]:
+            raise RuntimeError("workspace has no selected configuration; run with --source first")
+        workspace, state = read_profile(base, key)
         if args.action != "status":
             check_owner(state, owner)
         if args.action == "pack":

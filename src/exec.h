@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share shell quoting, identifier checks and recursive command recognition.
 // Allow silent no-op checks while remaking included makefiles.
 // Certify successful computed include-remake recipes for subsequent Ninja use.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -25,7 +26,7 @@
 #ifndef EXEC_H_
 #define EXEC_H_
 
-#include <string>
+#include <string_view>
 #include <vector>
 
 #include "dep.h"
@@ -34,7 +35,7 @@ class Evaluator;
 // True when a shell recipe invokes this Kati executable recursively.  Both
 // the direct executor and the Ninja emitter use the same boundary test so
 // recursive scheduling and recursive environment handling cannot drift apart.
-bool IsRecursiveKatiCommand(const std::string& command);
+bool IsRecursiveKatiCommand(std::string_view command);
 
 struct ExecResult {
   bool needs_build;

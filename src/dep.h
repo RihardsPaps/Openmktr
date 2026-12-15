@@ -1,4 +1,14 @@
 // FORK MODIFICATION NOTICE (2026)
+// Move rebuilt plans as a unit while retaining published node identity.
+// Drop the unused dependency debug declaration.
+// Use the production ordered trace visitor for aggregate checks.
+// Retire the unreachable tagged-root path and keep aggregate and live roots.
+// Expose checked aggregate name and ordered observation contracts.
+// Visit compact aggregate facts in original resolver occurrence order.
+// Define tagged live or retained roots for graph consumers.
+// Add checked terminal graph capsules and direct Ninja consumer reuse.
+// Carry checked owned recipe inputs directly into preparation consumers.
+// Bind semantic resolved results to exact shared immutable descriptors.
 // Retain whether a target has a truncated whole-second timestamp.
 // Allocate double-colon rule groups only for targets that use them.
 // Store only the logical execution flag needed by recipe expansion.
@@ -28,13 +38,19 @@
 #ifndef DEP_H_
 #define DEP_H_
 
+#include <array>
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
+#include "capsule_graph.h"
 #include "freshness.h"
 #include "loc.h"
 #include "symtab.h"
@@ -45,14 +61,53 @@ class Value;
 class Var;
 class Vars;
 class Frame;
+struct ObservationRecord;
+namespace graph_capsule {
+struct Adopted;
+struct AggregateRootRequest;
+}  // namespace graph_capsule
+namespace resolved_graph {
+struct Node;
+class ContextTable;
+}  // namespace resolved_graph
 
 typedef std::pair<Symbol, struct DepNode*> NamedDepNode;
 
-struct DepNode {
-  DepNode(Symbol output, bool is_phony, bool is_restat);
-  ~DepNode();
-  std::string DebugString();
+struct AggregateResolvedRoot {
+  std::string requested;
+  std::shared_ptr<graph_capsule::AggregateRootRequest> request;
+};
+using ResolvedRoot = std::variant<NamedDepNode, AggregateResolvedRoot>;
 
+// Checked graph names must be the current declarations' exact ordered inputs.
+bool AggregateDeclaredNamesMatch(const capsule_arena::GraphHandle& action,
+                                 const capsule_arena::GraphHandle& source,
+                                 std::string_view declared_action,
+                                 std::string_view declared_source);
+bool AggregateTraceShape(const std::vector<ObservationRecord>& trace,
+                         std::string_view root,
+                         std::string_view action,
+                         const std::vector<std::string_view>& sources,
+                         bool builtin_probes = true);
+bool VisitCompactAggregateTrace(
+    std::string_view wire,
+    std::string_view root,
+    std::string_view action,
+    const std::pmr::vector<std::string_view>& sources,
+    const std::function<bool(const ObservationRecord&)>& visitor);
+
+// Request-local whole-demand certificate. A materialized island or changed
+// recipe/effect epoch revokes it; it is never persisted with graph pages.
+struct CapsuleDemandSafety {
+  bool valid = false;
+  uint64_t recipe_epoch = 0;
+  uint64_t effect_epoch = 0;
+};
+CapsuleDemandSafety& CurrentCapsuleDemandSafety();
+
+// Ordinary resolution can replace the plan of an already published node.
+struct DepPlan {
+  DepPlan(Symbol output, bool is_phony, bool is_restat);
   Symbol output;
   // The spelling used by make while expanding automatic variables and
   // recursive recipes.  |output| is the canonical spelling used by Ninja
@@ -62,9 +117,7 @@ struct DepNode {
   // Existing source-tree copy of a rule-bearing logical target. The rule and
   // its prerequisites remain in the graph until execution decides freshness.
   Symbol vpath_provider;
-  // Direct execution sets this when a rule discards a previously usable
-  // VPATH copy. Automatic variables must then retain the logical filename.
-  mutable std::atomic<bool> vpath_discarded{false};
+  Symbol output_pattern;
   std::vector<Value*> cmds;
   std::vector<NamedDepNode> deps;
   std::vector<NamedDepNode> order_onlys;
@@ -123,13 +176,32 @@ struct DepNode {
   std::unique_ptr<RuntimeInputs> runtime_inputs;
   std::vector<std::vector<Symbol>> wait_groups;
   std::vector<Symbol> actual_validations;
-  Vars* rule_vars;
   Var* depfile_var;
   Var* ninja_pool_var;
   Var* tags_var;
-  Symbol output_pattern;
   Loc rule_loc;
   Loc loc;
+};
+
+struct DepNode : DepPlan {
+  using DepPlan::DepPlan;
+  ~DepNode();
+
+  Vars* rule_vars = nullptr;
+  std::shared_ptr<graph_capsule::Adopted> capsule;
+
+  // Advisory exact-context-table identity, never a session Symbol ordinal.
+  std::string resolved_result;
+  // Checked immutable values remain alive through Ninja preparation. Consumers
+  // expand only the projection they actually need, using its checked owner.
+  mutable std::shared_ptr<const resolved_graph::Node> resolved_semantics;
+  mutable std::shared_ptr<const resolved_graph::ContextTable>
+      resolved_context_owner;
+  std::array<uint64_t, 3> resolved_metadata_revisions{};
+  uint64_t resolved_recipe_epoch = 0;
+  // Direct execution sets this when a rule discards a previously usable
+  // VPATH copy. Automatic variables must then retain the logical filename.
+  mutable std::atomic<bool> vpath_discarded{false};
 };
 
 void MakeDep(Evaluator* ev,
@@ -137,6 +209,14 @@ void MakeDep(Evaluator* ev,
              const std::unordered_map<Symbol, Vars*>& rule_vars,
              const std::vector<Symbol>& targets,
              std::vector<NamedDepNode>* nodes,
+             std::vector<std::unique_ptr<DepNode>>* storage,
+             bool add_parent_directory_edges = true);
+
+void MakeDep(Evaluator* ev,
+             const std::vector<const Rule*>& rules,
+             const std::unordered_map<Symbol, Vars*>& rule_vars,
+             const std::vector<Symbol>& targets,
+             std::vector<ResolvedRoot>* nodes,
              std::vector<std::unique_ptr<DepNode>>* storage,
              bool add_parent_directory_edges = true);
 

@@ -37,22 +37,23 @@ ResolutionCache::ResolutionCache(std::string identity, bool enabled)
     return;
   std::map<std::string, Entry> decoded;
   while (!data.empty()) {
-    std::string key, result, observations;
+    std::string key, result;
+    std::string_view records;
     if (decoded.size() >= 8192 || !ConsumeGraphString(&data, &key) ||
         key.size() > 1024 * 1024 || !ConsumeGraphString(&data, &result) ||
         (result != "0" && result != "1") ||
-        !ConsumeGraphString(&data, &observations) ||
-        observations.size() > 1024 * 1024)
+        !ConsumeGraphStringView(&data, &records) ||
+        records.size() > 1024 * 1024)
       return;
     Entry entry{result == "1", {}};
-    std::string_view records(observations);
     while (!records.empty()) {
-      std::string bytes;
+      std::string_view bytes;
       ObservationRecord record;
       if (entry.observations.size() >= 8192 ||
-          !ConsumeGraphString(&records, &bytes) ||
+          !ConsumeGraphStringView(&records, &bytes) ||
           !ObservationRecord::Decode(bytes, &record) ||
           (record.kind != ObservationKind::Metadata &&
+           record.kind != ObservationKind::Exists &&
            record.kind != ObservationKind::Glob &&
            record.kind != ObservationKind::Intern))
         return;
@@ -91,20 +92,27 @@ bool ResolutionCache::Resolve(const std::string& key,
   if (found != entries_.end()) {
     const auto epoch = FilesystemObservationEpoch();
     bool valid = true;
-    for (const auto& observation : found->second.observations) {
-      work_ += observation.Encode().size();
-      if (work_ > kWorkBudget || !observation.Validate()) {
-        valid = false;
-        break;
+    {
+      ObservationLog validation(false);
+      for (const auto& observation : found->second.observations) {
+        work_ += observation.EncodedSize();
+        if (work_ > kWorkBudget || !observation.Validate(nullptr, true)) {
+          valid = false;
+          break;
+        }
       }
+      valid &= validation.valid();
     }
     if (valid && epoch == FilesystemObservationEpoch() &&
         !FilesystemEffectsActive()) {
       // Interning is an observable ordered effect (.KATI_SYMBOLS). Replay it
       // only after every positive and negative filesystem witness validates.
-      for (const auto& observation : found->second.observations)
+      for (const auto& observation : found->second.observations) {
         if (observation.kind == ObservationKind::Intern)
           Intern(observation.fields[0]);
+        else
+          ObservationLog::Record(observation);
+      }
       RecordStatCounter("resolution_hits");
       return found->second.result;
     }
@@ -115,7 +123,7 @@ bool ResolutionCache::Resolve(const std::string& key,
   if (observations.valid() && entries_.size() < 8192) {
     size_t bytes = key.size() + 64;
     for (const auto& record : observations.records())
-      bytes += record.Encode().size() + 8;
+      bytes += record.EncodedSize() + 8;
     work_ += bytes;
     if (bytes_ + bytes < kStorageBudget && work_ <= kWorkBudget) {
       entries_[key] = {result, observations.records()};

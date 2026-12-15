@@ -30,10 +30,17 @@ int main() {
   simulated = true;
   assert(GetWallTime() == 1000);
   assert(GetMonotonicTime() == 10);
-  g_flags.enable_stat_logs = true;
-  Stats& stats = SessionStats("clock regression");
+  constexpr const char* name = "clock regression";
+  g_flags.enable_stat_logs = false;
+  assert(!SessionStats(name));
   {
-    ScopedStatsRecorder record(&stats);
+    ScopedStatsRecorder disabled(name);
+    disabled.MarkInteresting("ignored");
+  }
+  g_flags.enable_stat_logs = true;
+  Stats& stats = *SessionStats(name);
+  {
+    ScopedStatsRecorder record(name);
     wall -= 600;
     monotonic += 2;
   }
@@ -44,7 +51,7 @@ int main() {
   ReportAllStats();
   ReportAllStats();
   {
-    ScopedStatsRecorder record(&stats);
+    ScopedStatsRecorder record(name);
     wall += 3600;
     monotonic += 3;
   }

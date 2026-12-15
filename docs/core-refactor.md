@@ -146,7 +146,15 @@ No raw recipes or environment values are included. Phases can overlap and must
 not be added into a wall-time total. The build supervisor and generation child
 report separately. Missing records on fatal exits never count as success.
 Existing `--kati_stats` diagnostics remain available, including resolution hits
-and misses. Scheduler worker counts describe spawned threads; peak active tasks
+and misses. `--stat_logs=off` suppresses text statistics while `--stats_json`
+continues collecting phases, counters and accumulated statistics. Use
+`--stat_logs=on` to request text explicitly. The explicit text preference wins
+over `--stats_json` and `--kati_stats` in either argument order; repeated
+`--stat_logs` settings use the last value. Without an explicit preference, both
+legacy options retain their existing text output. The new control applies only
+to the current invocation, is not propagated to recursive Make commands, and
+does not change the persisted graph argument identity.
+Scheduler worker counts describe spawned threads; peak active tasks
 also include the calling thread. Filesystem timestamps and regeneration
 checkpoints remain wall-clock
 observations; elapsed timing uses monotonic clocks.

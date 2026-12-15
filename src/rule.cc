@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip unused wait groups and allocate deferred expressions on demand.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed build execution, evaluation, or portability for this fork.
@@ -128,10 +129,12 @@ void Rule::ParseSecondaryInputs(
     }
     std::string expanded;
     const std::string expression(input);
-    auto cached = secondary_exprs.find(expression);
-    if (cached == secondary_exprs.end()) {
+    if (!secondary_exprs_)
+      secondary_exprs_ = std::make_shared<SecondaryExpressions>();
+    auto cached = secondary_exprs_->find(expression);
+    if (cached == secondary_exprs_->end()) {
       Value* parsed_expr = ParseExpr(&secondary_loc, input);
-      cached = secondary_exprs.emplace(expression, parsed_expr).first;
+      cached = secondary_exprs_->emplace(expression, parsed_expr).first;
     }
     cached->second->Eval(ev, &expanded);
     Rule parsed;
@@ -169,9 +172,11 @@ void Rule::ParseSecondaryInputs(
 void Rule::ParseInputs(const std::string_view& inputs_str) {
   bool is_order_only = false;
   std::vector<Symbol> wait_group;
+  const bool collect_groups = inputs_str.find(".WAIT") != inputs_str.npos;
   auto add_input = [&](Symbol input) {
     (is_order_only ? order_only_inputs : inputs).push_back(input);
-    wait_group.push_back(input);
+    if (collect_groups)
+      wait_group.push_back(input);
   };
   for (auto const& input : PrerequisiteWords(inputs_str, secondary_expansion)) {
     if (input == "|") {

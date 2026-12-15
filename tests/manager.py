@@ -17,6 +17,8 @@ class FakePortage:
         return value
     def packages(self):
         return [dict(package='cat/pkg', installed=True, available=True)]
+    def matcher(self, package):
+        return lambda atom: self.matches(atom, package)
     def matches(self, atom, package):
         return atom == package or atom == '*/*'
 
@@ -75,6 +77,25 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(snapshot.show('cat/pkg')['state'], 'disabled')
         self.assertEqual(self.backend.snapshot().show('cat/pkg')['state'], 'indeterminate')
 
+    def test_overlapping_atoms_query_each_portage_tree_once(self):
+        from unittest import mock
+        portage = m.Portage.__new__(m.Portage)
+        portage.module = mock.Mock()
+        portage.atom = FakePortage().atom
+        portage.module.match_from_list.return_value = ['cat/pkg-1']
+        portage.db = {name: mock.Mock() for name in ('vartree', 'porttree')}
+        for tree in portage.db.values():
+            tree.dbapi.match.return_value = ['cat/pkg-1']
+        (self.root / 'package.env').write_text('>=cat/pkg-1 custom\ncat/pkg custom\n<cat/pkg-2 custom\n')
+        (self.root / 'env').mkdir()
+        (self.root / 'env/custom').write_text('CFLAGS="-O2"\n')
+        snapshot = m.Backend(self.root, portage).snapshot()
+        info = snapshot.show('cat/pkg')
+        self.assertEqual([row['line'] for row in info['entries']], [1, 2, 3])
+        self.assertEqual(info['state'], 'disabled')
+        for tree in portage.db.values():
+            tree.dbapi.match.assert_called_once_with('cat/pkg')
+
     def test_legacy_configuration_and_new_options(self):
         import hashlib
         values = m.settings({'jobs':'4'})
@@ -96,6 +117,36 @@ class ManagerTests(unittest.TestCase):
         self.apply(packages=['cat/a', 'cat/b'])
         self.assertEqual(self.backend.show('cat/a')['state'], 'managed')
         self.assertFalse(self.backend.plan('configure', ['cat/a'], {})['changes'])
+
+    def test_packages_and_batch_scan_configuration_once(self):
+        import io
+        import json
+        from unittest import mock
+        packages = ['cat/a', 'cat/b', 'cat/c']
+        (self.root / 'env').mkdir()
+        (self.root / 'env/custom').write_text('CFLAGS="-O2"\n')
+        (self.root / 'package.env').write_text('*/* custom\ncat/b custom\n')
+        self.backend.portage.packages = lambda: [dict(package=p, installed=True, available=True) for p in packages]
+        backend = m.Backend
+        with (mock.patch.object(m, 'Backend', lambda root=self.root, portage=self.backend.portage: backend(root, portage)),
+              mock.patch.object(backend, 'files', wraps=self.backend.files) as files,
+              mock.patch('sys.argv', ['manager', 'packages', '--json']),
+              mock.patch('sys.stdout', new_callable=io.StringIO) as output):
+            m.main()
+            files.assert_called_once()
+        rows = json.loads(output.getvalue())
+        self.assertEqual([row['package'] for row in rows], packages)
+        self.assertEqual(rows[1]['entries'], self.backend.show('cat/b')['entries'])
+        snapshot = self.backend.snapshot()
+        with mock.patch.object(snapshot, 'show', wraps=snapshot.show) as show:
+            snapshot.catalog_info('cat/b')
+            show.assert_called_once_with('cat/b')
+        with mock.patch.object(m.Backend, 'files', wraps=self.backend.files) as files:
+            plan = self.backend.plan('configure', packages, {})
+            files.assert_called_once()
+        self.backend.apply(plan)
+        self.assertFalse(self.backend.plan('configure', packages, {})['changes'])
+
     def test_preserve_and_disable(self):
         path = self.root / 'package.env'
         path.write_text('# personal\nother/pkg custom\n')
@@ -208,10 +259,12 @@ class ManagerTests(unittest.TestCase):
         self.apply(packages=['cat/a'], values={'mode':'ninja', 'strict':True, 'jobs':'8'})
         self.apply(packages=['cat/b'], values={'mode':'direct', 'jobs':'2'})
         controller = m.Controller(self.backend)
-        initial = controller.initial_settings(['cat/a', 'cat/b'])
+        self.backend.portage.packages = lambda: [dict(package='cat/a'), dict(package='cat/b')]
+        information = self.backend.discover()
+        initial = controller.initial_settings(['cat/a', 'cat/b'], information)
         self.assertIsNone(initial['mode'])
         self.assertIsNone(initial['strict'])
-        self.assertEqual(controller.initial_settings(['cat/a'])['mode'], 'ninja')
+        self.assertEqual(controller.initial_settings(['cat/a'], information)['mode'], 'ninja')
         controller.stage('configure', ['cat/a','cat/b'], {'jobs':'4'})
         self.backend.apply(controller.pending)
         self.assertEqual(self.backend.show('cat/a')['settings']['mode'], 'ninja')
@@ -223,7 +276,7 @@ class ManagerTests(unittest.TestCase):
         (self.root / 'env/openmktr-ninja').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
         (self.root / 'package.env').write_text('cat/pkg openmktr-ninja\n')
         controller = m.Controller(self.backend)
-        self.assertEqual(controller.initial_settings(['cat/pkg'])['mode'], 'ninja')
+        self.assertEqual(controller.initial_settings(['cat/pkg'], self.backend.discover())['mode'], 'ninja')
         controller.stage('adopt', ['cat/pkg'], {})
         self.backend.apply(controller.pending)
         self.assertEqual(self.backend.show('cat/pkg')['settings']['mode'], 'ninja')

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Remove unused logging macros.
 // Remove the redundant self-include from the diagnostic interface.
 // Own invocation state and publish coherent generations with typed freshness.
 // Fork changes are covered by MPL-2.0; see docs/LICENSING.md and NOTICE.
@@ -65,12 +66,6 @@ void ReportError(std::string message);
       fprintf(stderr, "*kati*: %s\n", StringPrintf(args).c_str()); \
   } while (0)
 
-#define PLOG(...)                                                  \
-  do {                                                             \
-    fprintf(stderr, "%s: %s\n", StringPrintf(__VA_ARGS__).c_str(), \
-            strerror(errno));                                      \
-  } while (0)
-
 #define PERROR(...)                                                     \
   ReportError(StringPrintf("%s: %s", StringPrintf(__VA_ARGS__).c_str(), \
                            strerror(errno)))
@@ -78,12 +73,6 @@ void ReportError(std::string message);
 #define WARN(...)                                               \
   do {                                                          \
     fprintf(stderr, "%s\n", StringPrintf(__VA_ARGS__).c_str()); \
-  } while (0)
-
-#define KATI_WARN(...)                                            \
-  do {                                                            \
-    if (g_flags.enable_kati_warnings)                             \
-      fprintf(stderr, "%s\n", StringPrintf(__VA_ARGS__).c_str()); \
   } while (0)
 
 #define ERROR(...) ReportError(StringPrintf(__VA_ARGS__))

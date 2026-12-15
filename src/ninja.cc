@@ -1,5 +1,54 @@
 // FORK MODIFICATION NOTICE (2026)
+// Traverse live Ninja dependencies with an explicit postorder stack.
+// Track traversal by symbol and emit pinned bindings without a node index.
+// Share import validation and use the visited symbol set for alias checks.
+// Compare immutable emission objects directly against checked files.
+// Share recipe owner hashing and collision ordering with retained emission.
+// Share shell quoting, identifier checks and recursive command recognition.
+// Collect per-node recipe timing only for the statistics log.
+// Validate the retained emission header directly against ordered node views.
+// Validate aggregate sources through their retained node views.
+// Retire the unreachable tagged-root path and keep aggregate and live roots.
+// Remove obsolete mixed-demand emission and keep aggregate selection.
+// Unify source recipe checks and traversal of dependency edge groups.
+// Release rendered commands and skip caching single-input fragments.
+// Batch independent content reads for the include proof and the main stamp.
+// Avoid copying live commands and stream formatting each recipe owner.
+// Pin proven ordinary capsule recipe scripts in the private Ninja graph.
+// Verify retained recipe bytes without copying emission fragments.
+// Validate fragments and sources from the request-owned sidecar storage.
+// Fall back within the same generator on a scoped retained proof refusal.
+// Acquire shared staging capacity before selecting optional emission shards.
+// Keep exact recipe authority when retained emission switches to inline.
+// Qualify admission observations only after retained emission validation.
+// Measure capsule preparation and serialize durable calibration attempts.
+// Require launcher authority for packed shard recipes.
+// Bind retained recipe descriptors into generation launch authority.
+// Publish checked Ninja shards and retain pure emission across source moves.
+// Recheck named recipe packs before activating retained shard references.
+// Link exact retained rule definitions and separate newly rendered aliases.
+// Replay ordered independent typed demands in a single Ninja conversion.
+// Omit unused incremental-emission keys for capsule-only captures.
+// Bind aggregate Ninja edges and input manifests to checked graph views.
+// Bind snapshot emission to checked ordered source and helper identities.
+// Read ordered paged input views without reserializing packet lists.
+// Check retained launch bytes against the strict generation owner.
+// Commit checked retained emission publications on the one-way Ninja path.
+// Traverse checked paged dependency views for eligible capsule packets.
+// Seal VPATH kind probes into the current regeneration stamp format.
+// Seal VPATH provider proofs into the versioned regeneration stamp.
+// Consume bounded immutable pages of ordered capsule edges.
+// Consume immutable multi-root family DAG spans without facade edge vectors.
+// Share checked capsule guards and compiled preparation obligations.
+// Add checked terminal graph capsules and direct Ninja consumer reuse.
+// Remove the nonpublishing cost-floor worker and proof bypasses.
+// Consume checked resolved views lazily and release them after preparation.
+// Look up pure static command batches before automatic binding or construction.
+// Finalize validated recipe preparations after ordinary node construction.
+// Reuse checked canonical emission records after ordinary recipe evaluation.
 // Scope recursive invalidation through Kbuild fixdep ownership frontiers.
+// Pin build-mode recipe scripts independently of changing freshness metadata.
+// Defer effectful exports and revalidate observed recursive environments.
 // Admit opaque expansion without serializing ordinary compiler execution.
 // Serialize deferred recursive calls with ordinary opaque recursive recipes.
 // Use one resolution-aware freshness guard and preserve low-resolution outputs.
@@ -82,6 +131,7 @@
 #include "graph_import.h"
 #include "graph_optimization.h"
 #include "import_observer.h"
+#include "regen.h"
 
 #ifndef OMKTR_NINJA_EXECUTABLE
 #define OMKTR_NINJA_EXECUTABLE "ninja"
@@ -98,6 +148,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <map>
@@ -110,6 +161,7 @@
 
 #include "command.h"
 #include "dep.h"
+#include "emission_cache.h"
 #include "eval.h"
 #include "exec.h"
 #include "file_cache.h"
@@ -117,10 +169,12 @@
 #include "find.h"
 #include "flags.h"
 #include "func.h"
+#include "graph_capsule.h"
 #include "io.h"
 #include "log.h"
 #include "ninja_launcher.h"
 #include "recipe_state.h"
+#include "resolved_graph.h"
 #include "stats.h"
 #include "stringprintf.h"
 #include "strutil.h"
@@ -128,17 +182,35 @@
 #include "var.h"
 #include "version.h"
 
-static std::string ShellQuote(std::string_view s) {
-  std::string out = "'";
-  for (char c : s) {
-    if (c == '\'') {
-      out += "'\\''";
-    } else {
-      out += c;
-    }
-  }
-  out += "'";
-  return out;
+// Validation probes the occupied names. Only publication claims a name.
+template <class Occupied>
+static std::string NextRecipeOwner(std::string_view target,
+                                   std::string_view directory,
+                                   Occupied occupied) {
+  char digits[16];
+  const auto end =
+      std::to_chars(digits, digits + sizeof(digits), GraphHash(target), 16);
+  std::string base(directory);
+  base += '/';
+  base.append(digits, end.ptr);
+  std::string path = base;
+  size_t collision = 0;
+  while (occupied(path))
+    path = base + "." + std::to_string(++collision);
+  return path;
+}
+
+std::string graph_capsule::ExpectedRetainedEmissionOwner(
+    std::string_view target,
+    std::string_view directory,
+    const std::unordered_set<std::string>& occupied) {
+  if (target.empty() || target.size() >= PATH_MAX || directory.empty() ||
+      directory.size() >= PATH_MAX || target.find('\0') != target.npos ||
+      directory.find('\0') != directory.npos)
+    return {};
+  return NextRecipeOwner(target, directory, [&](const auto& path) {
+    return occupied.count(path);
+  });
 }
 
 static std::string EncodeShellScript(std::string_view script) {
@@ -154,6 +226,20 @@ static std::string EncodeShellScript(std::string_view script) {
     start = end + 1;
   }
   return encoded + ")\"";
+}
+
+// Command bytes are decoded by both Ninja and sealed-script helpers. Only
+// dollars need escaping here; path escapes for spaces/colons are not script.
+static std::string EscapeCommandEnvironment(std::string prefix) {
+  if (prefix.find('\n') != std::string::npos)
+    prefix = EncodeShellScript(prefix) + "; ";
+  std::string escaped;
+  for (char c : prefix) {
+    if (c == '$')
+      escaped += '$';
+    escaped += c;
+  }
+  return escaped;
 }
 
 static bool EnsureDirectory(std::string_view path) {
@@ -475,27 +561,12 @@ static std::vector<InferredCompiler> GetCompilersFromRecipe(
 }
 
 struct NinjaNode {
-  const DepNode* node;
+  const DepNode* node = nullptr;
   std::vector<Command> commands;
-  int rule_id;
+  std::shared_ptr<graph_capsule::Adopted> capsule;
+  capsule_arena::GraphHandle graph;
+  std::shared_ptr<graph_capsule::AggregateRootRequest> aggregate;
 };
-
-static bool IsShellIdentifier(std::string_view name) {
-  if (name.empty())
-    return false;
-
-  unsigned char first = static_cast<unsigned char>(name[0]);
-  if (!(isalpha(first) || first == '_'))
-    return false;
-
-  for (size_t i = 1; i < name.size(); i++) {
-    unsigned char c = static_cast<unsigned char>(name[i]);
-    if (!(isalnum(c) || c == '_'))
-      return false;
-  }
-
-  return true;
-}
 
 class OutputMetadata {
  public:
@@ -534,6 +605,23 @@ static std::string DirectoryMarker(std::string_view output) {
   return marker + "/.kati-directory-marker-" + suffix;
 }
 
+static bool RetainedEnvironmentMatches(
+    const EmissionRecord& fragment,
+    const graph_capsule::ArenaGeneration& generation,
+    std::string_view bytes,
+    std::string_view snapshot,
+    std::string_view prefix,
+    std::string_view workspace_prefix) {
+  graph_capsule::StaticLaunchEnvironment captured;
+  return !fragment.launch_environment_id.empty() &&
+         graph_capsule::DecodeStaticLaunchEnvironment(
+             generation.LaunchEnvironment(fragment.launch_environment_id),
+             &captured) &&
+         captured.bytes == bytes && captured.snapshot == snapshot &&
+         captured.prefix == prefix &&
+         captured.workspace_prefix == workspace_prefix;
+}
+
 class NinjaGenerator {
  public:
   NinjaGenerator(Evaluator* ev, double start_time)
@@ -543,6 +631,7 @@ class NinjaGenerator {
         shell_(EscapeNinja(ev->GetShell())),
         shell_flags_(EscapeNinja(ev->GetShellFlag())),
         kati_binary_(GetExecutablePath()),
+        recipe_directory_(g_flags.ninja_dir ? g_flags.ninja_dir : "."),
         start_time_(start_time),
         default_target_(NULL) {
     char cwd[PATH_MAX];
@@ -559,6 +648,8 @@ class NinjaGenerator {
     }
     quoted_binary_ = ShellQuote(kati_binary_);
     ninja_binary_ = EscapeNinja(quoted_binary_);
+    emission_enabled_ =
+        g_flags.GraphOptimizationEnabled("incremental_emission");
     if (g_flags.GraphOptimizationEnabled("compact")) {
       const size_t slash = working_dir_.rfind('/');
       const std::string prefix = working_dir_.substr(0, slash + 1);
@@ -576,8 +667,97 @@ class NinjaGenerator {
 
   ~NinjaGenerator() { ev_->set_avoid_io(false); }
 
+  static bool ValidateAggregatePlan(const AggregateResolvedRoot& root,
+                                    Evaluator* ev) {
+    const auto& request = root.request;
+    const auto& demand = CurrentCapsuleDemandSafety();
+    if (!request || !request->lease || !request->preflight ||
+        !request->replay_plan || !request->prelude_transition ||
+        !demand.valid || request->recipe_epoch != demand.recipe_epoch ||
+        request->effect_epoch != demand.effect_epoch ||
+        !graph_capsule::AutomaticPreludeAvailable() || g_flags.import_root ||
+        g_flags.gen_all_targets || g_flags.generate_empty_ninja ||
+        g_flags.ninja_stats || g_flags.detect_android_echo ||
+        g_flags.GraphOptimizationEnabled("recursive") ||
+        (request->snapshot
+             ? std::none_of(g_flags.targets.begin(), g_flags.targets.end(),
+                            [&](Symbol target) {
+                              return target.str() == root.requested;
+                            })
+             : g_flags.targets.size() != 1 ||
+                   g_flags.targets[0].str() != root.requested) ||
+        !request->preflight())
+      return false;
+    if (request->snapshot) {
+      const auto* page = request->snapshot.root.page.get();
+      if (!page || request->snapshot_root.owner != page ||
+          request->snapshot_action.owner != page ||
+          request->snapshot_source.owner != page ||
+          !capsule_arena::NodeView(request->snapshot_root).valid() ||
+          !capsule_arena::NodeView(request->snapshot_action).valid() ||
+          !capsule_arena::NodeView(request->snapshot_source).valid() ||
+          request->lease->graph_atoms != page->atoms())
+        return false;
+    } else {
+      if (!request->root || !request->action || request->source_views.empty() ||
+          request->root.owner != request->action.owner ||
+          request->lease->graph_atoms != request->root.owner->atoms())
+        return false;
+      for (const auto& view : request->source_views)
+        if (!view.graph_handle() ||
+            view.graph_handle().owner != request->root.owner)
+          return false;
+    }
+    EmissionRuleNames names;
+    for (const auto& fragment : request->fragments) {
+      if (!fragment || !fragment->pinned.empty() ||
+          !fragment->replacements.empty() ||
+          (!fragment->rule_key.empty() &&
+           !names.Reserve(fragment->rule_name, fragment->rule_key)))
+        return false;
+      for (const auto& name : fragment->interns)
+        if (!FindSymbol(name).IsValid() && !request->value_only_names)
+          return false;
+    }
+    if (request->value_only_names &&
+        !graph_capsule::ValidateValueOnlyNames(request->value_only_names, ev))
+      return false;
+    return graph_capsule::ValidatePreparedReplay(
+        request->replay_plan, request->DemandOwner(),
+        request->DemandGeneration(), ev);
+  }
+
+  CommandEvaluator* PreludeEvaluator() { return &ce_; }
+
+  void GenerateAggregate(const std::vector<ResolvedRoot>& roots,
+                         const std::string& orig_args) {
+    Generate({}, orig_args, &roots);
+  }
+
+  void GenerateScopedFallback(const AggregateResolvedRoot& root,
+                              const std::string& orig_args) {
+    CHECK(root.request && root.request->materialize_scoped);
+    ce_.EndAutomaticTarget();
+    root.request->prelude_transition(nullptr);
+    const bool previous_avoid_io = ev_->avoid_io();
+    ev_->set_avoid_io(false);
+    struct RestoreAvoidIo {
+      Evaluator* evaluator;
+      bool previous;
+      ~RestoreAvoidIo() { evaluator->set_avoid_io(previous); }
+    } restore{ev_, previous_avoid_io};
+    DepNode* ordinary = root.request->materialize_scoped();
+    CHECK(ordinary);
+    ev_->set_avoid_io(previous_avoid_io);
+    RecordStatCounter("capsule.aggregate.scoped_same_generator_fallbacks");
+    std::vector<ResolvedRoot> roots;
+    roots.emplace_back(NamedDepNode{FindSymbol(root.requested), ordinary});
+    GenerateAggregate(roots, orig_args);
+  }
+
   void Generate(const std::vector<NamedDepNode>& nodes,
-                const std::string& orig_args) {
+                const std::string& orig_args,
+                const std::vector<ResolvedRoot>* aggregates = nullptr) {
     if (g_flags.ninja_dir && !EnsureDirectory(g_flags.ninja_dir))
       ERROR("*** cannot create Ninja output directory: %s", g_flags.ninja_dir);
     // Batch the immutable runtime-recipe publications made while expanding
@@ -588,7 +768,10 @@ class NinjaGenerator {
     // entries once per batch, and avoid a separate payload fsync for every
     // target. The graph bundle itself retains full payload durability.
     GraphObjectBatch runtime_objects(false);
-    PopulateNinjaNodes(nodes);
+    auto& admission = graph_capsule::Current().admission;
+    if (admission.active())
+      admission.BeginMaterialization();
+    PopulateNinjaNodes(nodes, aggregates);
     if (g_flags.import_root) {
       const char* path = getenv("KATI_IMPORT_DEPENDENCY_INDEX");
       std::string bytes;
@@ -724,13 +907,24 @@ class NinjaGenerator {
       MakefileCacheManager::Get().AddGeneratedGraphDep(dirty_marker);
     }
     GenerationTransaction generation;
+    // Calibration is optional work, not part of the ordinary competitor.
+    if (admission.active())
+      admission.EndMaterialization();
+    if (admission.BeginCalibration(generation)) {
+      for (const auto& node : nodes_)
+        if (node.node && !admission.CalibrateNode(node.node->output.str()))
+          break;
+      admission.EndCalibration();
+    }
+    if (admission.active())
+      admission.BeginMaterialization();
     generation_id_ = std::string(Basename(generation.directory()));
     // Raw Ninja readers retain the parsed graph but cannot hold our bundle
     // lease. Its recipe proofs therefore reference immutable stable objects.
     intermediate_states_path_ =
         GetFilename(".kati_intermediate_states-") + generation_id_;
     for (const NinjaNode& nn : nodes_)
-      if (nn.node->intermediate)
+      if (nn.node && nn.node->intermediate)
         intermediate_proofs_[nn.node] = IntermediateProof(nn.node);
     if (g_flags.import_root) {
       if (!cycle_edges_.empty())
@@ -750,12 +944,58 @@ class NinjaGenerator {
       }
     }
     PrepareImports();
+    const bool can_pin_recipes =
+        !g_flags.import_root && g_flags.GraphOptimizationEnabled("compact");
+    pin_canonical_recipes_ =
+        can_pin_recipes && g_flags.ArenaCapsules() &&
+        g_flags.graph_capsules == Flags::IncrementalEmission::kReuse &&
+        g_flags.capsule_full_context && !g_flags.emission_shards &&
+        !g_flags.GraphOptimizationEnabled("incremental_emission") &&
+        !g_flags.GraphOptimizationEnabled("recipe_preparation") &&
+        std::none_of(nodes_.begin(), nodes_.end(),
+                     [](const NinjaNode& node) {
+                       return !node.node || node.capsule || node.aggregate ||
+                              graph_capsule::Capturing(node.node);
+                     }) &&
+        std::any_of(nodes_.begin(), nodes_.end(), [](const NinjaNode& node) {
+          return node.commands.size() == 1 &&
+                 node.commands.front().runtime_identity_proven;
+        });
+    use_pinned_recipes_ =
+        can_pin_recipes &&
+        (pin_canonical_recipes_ ||
+         (!graph_capsule::Enabled() && g_flags.pinned_recipe_dispatch &&
+          g_flags.graph_optimizations ==
+              Flags::GraphOptimizations::kAggressive)) &&
+        PinnedRecipesSupported();
     // Command expansion is complete. Capture exports once before serializing
     // the graph so every recipe refers to this immutable environment snapshot.
     GenerateShell();
-    RecipeStateBatch recipe_states;
-    GenerateNinja();
-    recipe_states.Flush();
+    if (graph_capsule::AggregateCaptureActive() && graph_capsule::Enabled() &&
+        graph_capsule::Current().values) {
+      const graph_capsule::StaticLaunchEnvironment environment{
+          env_bytes_, env_snapshot_, environment_prefix_,
+          workspace_environment_};
+      const std::string encoded =
+          graph_capsule::EncodeStaticLaunchEnvironment(environment);
+      if (!encoded.empty())
+        launch_environment_id_ = graph_capsule::Current().values->Bind(encoded);
+    }
+    for (const auto& node : nodes_)
+      if (node.aggregate) {
+        if (!node.aggregate->materialize_selection_companion &&
+            (!node.aggregate->preflight || !node.aggregate->preflight()))
+          ERROR("aggregate graph changed before emission");
+        for (const auto& fragment : node.aggregate->fragments)
+          if (!fragment || !node.aggregate->lease ||
+              !RetainedEnvironmentMatches(
+                  *fragment, *node.aggregate->lease, env_bytes_, env_snapshot_,
+                  environment_prefix_, workspace_environment_))
+            ERROR("aggregate launch environment changed after preflight");
+      }
+    RecipeStateBatch recipe_states(g_flags.emission_shards &&
+                                   !g_flags.import_root &&
+                                   !use_pinned_recipes_);
     std::unordered_set<std::string> runtime_contexts;
     for (const auto& node : nodes_)
       for (const auto& command : node.commands)
@@ -764,28 +1004,101 @@ class NinjaGenerator {
           AbsPath(command.runtime_context, &absolute);
           runtime_contexts.insert(std::move(absolute));
         }
-    std::vector<std::string> ordered_contexts(runtime_contexts.begin(),
-                                              runtime_contexts.end());
+    InitializeEmissionCache();
+    GenerateNinja();
+    FinishEmissionCache();
+    if (use_pinned_recipes_)
+      GeneratePinnedGraph();
+    recipe_states.Flush();
+    for (const auto& node : nodes_)
+      if (node.aggregate &&
+          (!node.aggregate->lease ||
+           !RetainedAggregateEmissionCurrent(
+               node.aggregate->fragments,
+               (node.aggregate->snapshot
+                    ? capsule_arena::NodeView(node.aggregate->snapshot_action)
+                    : capsule_arena::NodeView(node.aggregate->action))
+                   .name(0),
+               node.aggregate->source_views, *node.aggregate->lease, ev_)))
+        ERROR("aggregate emission object changed after publication");
+    if (admission.active()) {
+      admission.EndMaterialization();
+      size_t aggregates = 0, packets = 0, ordinary = 0;
+      for (const auto& node : nodes_) {
+        if (node.aggregate)
+          ++aggregates;
+        else if (node.capsule)
+          ++packets;
+        else
+          ++ordinary;
+      }
+      admission.FinalizeEmission(
+          aggregates, packets, ordinary,
+          !graph_capsule::Current().mixed_selection_demand &&
+              nodes_.size() == 1,
+          BuildSession::Current().RequestSidecarBytes());
+    }
+    graph_capsule::FinishGeneration();
+    admission.BeginPublicationTail();
+    graph_capsule::Current().admission.Publish();
+    if (!pinned_recipes_.empty()) {
+      std::string dispatch;
+      AppendGraphString("pinned-recipes-v1", &dispatch);
+      const std::string path = PinnedRecipeManifestPath(PinnedGraphFilename());
+      if (!WriteGraphCacheParts(path, {dispatch, pinned_recipes_}))
+        ERROR("cannot publish pinned recipe manifest");
+    }
+    for (const auto& node : nodes_)
+      if (node.capsule)
+        for (const auto& preparation : node.capsule->preparations)
+          if (preparation)
+            for (const auto& context :
+                 graph_capsule::RuntimeContexts(preparation)) {
+              std::string absolute;
+              AbsPath(context, &absolute);
+              runtime_contexts.insert(std::move(absolute));
+            }
+    std::vector<std::string_view> ordered_contexts(runtime_contexts.begin(),
+                                                   runtime_contexts.end());
     std::sort(ordered_contexts.begin(), ordered_contexts.end());
-    std::string context_manifest, previous_context_manifest;
+    std::string context_manifest;
     AppendGraphString("runtime-context-manifest-v1", &context_manifest);
-    for (const std::string& context : ordered_contexts)
+    for (std::string_view context : ordered_contexts)
       AppendGraphString(context, &context_manifest);
     const std::string context_manifest_path =
         RuntimeContextManifestPath(GetNinjaFilename());
     if (!ordered_contexts.empty() ||
         access(context_manifest_path.c_str(), F_OK) == 0) {
-      if ((!ReadGraphCache(context_manifest_path, &previous_context_manifest) ||
-           previous_context_manifest != context_manifest) &&
+      if (!GraphCacheReader(context_manifest_path.c_str())
+               .MatchesFile(context_manifest, false) &&
           !WriteGraphCache(context_manifest_path, context_manifest))
         ERROR("cannot publish runtime context manifest");
       MakefileCacheManager::Get().AddGeneratedGraphDep(context_manifest_path);
+    }
+    if (use_pinned_recipes_) {
+      const std::string path =
+          RuntimeContextManifestPath(PinnedGraphFilename());
+      if (!WriteGraphCache(path, context_manifest))
+        ERROR("cannot publish private runtime context manifest");
+      MakefileCacheManager::Get().AddGeneratedGraphDep(path);
     }
     // Sealing changes object metadata. Observe it only after the durability
     // barriers, so the generated dependency identities certify the final files.
     generation.SyncObjects();
     runtime_objects.Flush();
     GenerateStamp(orig_args);
+    if (!recipe_states.FinalizeRequiredDescriptors() ||
+        !recipe_states.RetainedPacksCurrent())
+      ERROR("retained immutable recipe pack changed before generation commit");
+    auto recipe_draft =
+        nodes_.size() == 1 && nodes_.front().aggregate
+            ? std::move(nodes_.front().aggregate->recipe_descriptor_draft)
+            : nullptr;
+    generation.SetRequiredRecipeDescriptors(
+        recipe_states.TakeRequiredDescriptors(), inline_recipe_authority_,
+        std::move(recipe_draft));
+    if (admission.active())
+      generation.EnableObservationIdentity();
     generation.Commit();
     if (g_flags.import_root) {
       std::string manifest;
@@ -843,6 +1156,8 @@ class NinjaGenerator {
                            manifest))
         ERROR("cannot publish imported graph manifest");
     }
+    admission.CompletePublicationTail(generation,
+                                      !graph_capsule::Store::ResidentRequest());
   }
 
   static std::string GetStampTempFilename() {
@@ -856,14 +1171,78 @@ class NinjaGenerator {
   }
 
  private:
-  void PopulateNinjaNodes(const std::vector<NamedDepNode>& nodes) {
+  void FinalizeMixedSelection(size_t slot) {
+    auto request = nodes_[slot].aggregate;
+    CHECK(request && request->snapshot &&
+          request->materialize_selection_companion);
+    if (ce_.current_dep_node())
+      RecordStatCounter("capsule.mixed.selection_prelude_restored");
+    ce_.EndAutomaticTarget();
+    const AggregateResolvedRoot root{
+        std::string(capsule_arena::NodeView(request->snapshot_root).name(0)),
+        request};
+    request->prelude_transition(&ce_);
+    const auto& demand = CurrentCapsuleDemandSafety();
+    // ValidateAggregatePlan checked the immutable shape before the generator
+    // installed its automatic variables. Here preflight checks that this
+    // generator owns those bindings and that its target scope has ended.
+    const bool current =
+        demand.valid && demand.recipe_epoch == request->recipe_epoch &&
+        demand.effect_epoch == request->effect_epoch && request->preflight() &&
+        (!request->value_only_names || graph_capsule::ValidateValueOnlyNames(
+                                           request->value_only_names, ev_)) &&
+        graph_capsule::ApplyPreparedReplay(request->replay_plan,
+                                           request->snapshot.root.page, 1, ev_);
+    request->prelude_transition(nullptr);
+    if (!current) {
+      // Both producers were checked pure. Only the affected side has been
+      // prepared. Resolve and prepare the remaining root before opening the
+      // generation, then place it at its original emission position.
+      const size_t previous_size = nodes_.size();
+      PopulateNinjaNode(*request->materialize_selection_companion());
+      const size_t inserted = nodes_.size() - previous_size;
+      std::rotate(nodes_.begin() + slot, nodes_.begin() + previous_size,
+                  nodes_.end());
+      nodes_.erase(nodes_.begin() + slot + inserted);
+      return;
+    }
+    auto& state = graph_capsule::Current();
+    if (state.store &&
+        state.store->RetainDirectComponent(request->snapshot, root.requested))
+      RecordStatCounter("capsule.paged.aggregate_restage_roots");
+    else
+      RecordStatCounter("capsule.paged.aggregate_restage_refused");
+    RecordStatCounter("capsule.paged.aggregate_consumed_roots");
+    RecordStatCounter("capsule.paged.aggregate_consumed_nodes",
+                      request->source_views.size() + 2);
+  }
+
+  void PopulateNinjaNodes(const std::vector<NamedDepNode>& nodes,
+                          const std::vector<ResolvedRoot>* aggregates) {
     ScopedTimeReporter tr("ninja gen (eval)");
+    std::optional<size_t> mixed_slot;
+    if (aggregates)
+      for (const auto& root : *aggregates) {
+        if (const auto* aggregate = std::get_if<AggregateResolvedRoot>(&root)) {
+          NinjaNode node{};
+          node.graph = aggregate->request->root;
+          node.aggregate = aggregate->request;
+          if (node.aggregate->materialize_selection_companion)
+            mixed_slot = nodes_.size();
+          nodes_.push_back(std::move(node));
+        } else {
+          PopulateNinjaNode(*std::get<NamedDepNode>(root).second);
+        }
+      }
     for (auto const& [symbol, depnode] : nodes) {
       PopulateNinjaNode(*depnode);
     }
+    if (mixed_slot)
+      FinalizeMixedSelection(*mixed_slot);
+    FinishRuntimeRecipePreparations();
+    // Keep the legacy field. Static preparation is timed in the total.
     LOG_STAT("ninja node recipe evaluation: %.6f / %zu; static fallback: %.6f",
-             runtime_recipe_seconds_, runtime_recipe_count_,
-             static_command_seconds_);
+             runtime_recipe_seconds_, runtime_recipe_count_, 0.0);
     LOG_STAT(
         "runtime recipe detail: inspect=%.6f context=%.6f metadata=%.6f "
         "publish=%.6f; inspected=%zu deferred=%zu",
@@ -872,9 +1251,12 @@ class NinjaGenerator {
         runtime_recipe_profile_.metadata_seconds,
         runtime_recipe_profile_.publish_seconds,
         runtime_recipe_profile_.inspections, runtime_recipe_profile_.deferred);
-    for (NinjaNode& nn : nodes_)
-      nn.rule_id = nn.commands.empty() ? -1 : rule_id_++;
     for (const NinjaNode& nn : nodes_) {
+      // Preserve the starting number of ordinary generated rules.
+      if (!nn.commands.empty())
+        ++rule_id_;
+      if (!nn.node)
+        continue;
       for (const auto& edge : nn.node->deps)
         if (edge.second->intermediate)
           intermediate_parents_[edge.second].push_back(nn.node);
@@ -1020,7 +1402,307 @@ class NinjaGenerator {
     return path;
   }
 
-  void PopulateNinjaNode(const DepNode& node) {
+  struct ArenaPacketView {
+    std::shared_ptr<const capsule_arena::GraphPages> owner;
+    std::vector<capsule_arena::GraphHandle> nodes;
+    std::map<std::string_view, size_t, std::less<>> producer_by_name;
+  };
+
+  static bool PrepareArenaComponent(const graph_capsule::Adopted& capsule,
+                                    ArenaPacketView* view) {
+    auto refuse = [](const char* reason) {
+      RecordStatCounter(
+          (std::string("capsule.paged.parity_") + reason).c_str());
+      return false;
+    };
+    if (!g_flags.ArenaCapsules() || !graph_capsule::Current().store)
+      return false;
+    view->owner = graph_capsule::Current().store->PagedGraph();
+    if (!view->owner || !view->owner->atoms())
+      return false;
+    const auto& record = *capsule.record;
+    capsule_arena::AtomTable::Builder names(view->owner->atoms());
+    for (size_t i = 0; i < record.producers.size(); ++i) {
+      const auto& producer = record.producers[i];
+      const auto name = names.Intern<capsule_arena::NameId>(producer.names[0]);
+      const auto ref = view->owner->Find(view->owner->atoms().get(), name);
+      if (!ref)
+        return refuse("missing_name");
+      capsule_arena::GraphHandle handle{view->owner, *ref};
+      const capsule_arena::NodeView node(handle);
+      if (!node.valid() || node.name(0) != producer.names[0] ||
+          node.name(1) != producer.names[1] ||
+          node.name(2) != producer.names[2] ||
+          node.name(3) != producer.names[3] ||
+          !view->producer_by_name.emplace(node.name(0), i).second)
+        return refuse("names");
+      const auto* stored = handle.Get();
+      uint32_t flags = 0;
+      for (size_t bit = 0; bit < producer.flags.size(); ++bit)
+        if (producer.flags[bit] == '1')
+          flags |= uint32_t{1} << bit;
+      if (!capsule.values || node.flags() != flags ||
+          view->owner->atoms()->Get(stored->scope) !=
+              capsule.values->Get(producer.scope) ||
+          node.location_file() != producer.file ||
+          node.location_file(true) != producer.rule_file ||
+          node.location_line() !=
+              static_cast<uint32_t>(std::stol(producer.line)) ||
+          node.location_line(true) !=
+              static_cast<uint32_t>(std::stol(producer.rule_line)))
+        return refuse("header");
+      if ((stored->rule && view->owner->atoms()->Get(stored->rule) !=
+                               capsule.values->Get(producer.selected_rule)) ||
+          (!stored->rule && !producer.selected_rule.empty()))
+        return refuse("rule");
+      const std::vector<std::string> empty;
+      const std::array<const std::vector<std::string>*, 5> lists = {
+          &empty, &producer.implicit_inputs, &producer.inputs[0],
+          &producer.inputs[1], &producer.inputs[2]};
+      for (size_t list = 0; list < lists.size(); ++list) {
+        size_t position = 0;
+        if (!node.VisitInputs(list,
+                              [&](std::string_view value) {
+                                return position < lists[list]->size() &&
+                                       value == (*lists[list])[position++];
+                              }) ||
+            position != lists[list]->size())
+          return refuse("lists");
+      }
+      std::string absent_metadata;
+      if (!resolved_graph::BindingIdentity(Symbol{}, nullptr, &absent_metadata))
+        return refuse("metadata");
+      for (const auto metadata : stored->metadata)
+        if (!metadata || view->owner->atoms()->Get(metadata) != absent_metadata)
+          return refuse("metadata");
+      view->nodes.push_back(std::move(handle));
+    }
+    for (size_t i = 0; i < record.producers.size(); ++i) {
+      const auto* node = view->nodes[i].Get();
+      size_t ordinal = node->edge_begin;
+      for (const auto& operation : record.producers[i].operations) {
+        if (operation.kind != graph_capsule::Operation::Kind::kChild &&
+            operation.kind != graph_capsule::Operation::Kind::kBoundary)
+          continue;
+        if (ordinal >= node->edge_begin + node->edge_count)
+          return refuse("edge_count");
+        const auto* edge = view->owner->Edge(ordinal++);
+        if (!edge || !edge->contract)
+          return refuse("edge_contract");
+        std::string_view contract = view->owner->atoms()->Get(edge->contract);
+        constexpr std::string_view prefix = "paged-edge-contract-v1";
+        if (contract.substr(0, prefix.size()) != prefix)
+          return refuse("contract_schema");
+        contract.remove_prefix(prefix.size());
+        std::string_view bytes;
+        resolved_graph::ChildQuery query;
+        if (!ConsumeGraphStringView(&contract, &bytes) ||
+            !resolved_graph::ChildQuery::Decode(bytes, &query) ||
+            query.parent != record.producers[i].names[0] ||
+            query.edge != view->owner->atoms()->Get(edge->spelling))
+          return refuse("query");
+        if (operation.kind == graph_capsule::Operation::Kind::kChild) {
+          std::string_view request(operation.request), group;
+          if (operation.index >= record.producers.size() || edge->boundary ||
+              !operation.child_query || !(query == *operation.child_query) ||
+              !ConsumeGraphStringView(&request, &group) ||
+              group != std::to_string(edge->kind) ||
+              query.producer != record.producers[operation.index].names[0])
+            return refuse("child");
+        } else {
+          if (operation.index >= record.boundaries.size())
+            return refuse("boundary_index");
+          const auto& boundary = record.boundaries[operation.index];
+          if (query.raw != boundary.raw || query.query != boundary.query ||
+              query.parent != boundary.parent || query.used != boundary.used ||
+              query.context != boundary.context ||
+              query.edge != boundary.edge ||
+              query.producer != boundary.producer ||
+              query.interface != boundary.interface ||
+              std::to_string(edge->kind) != boundary.kind)
+            return refuse("boundary");
+        }
+        if (!edge->boundary) {
+          const auto target = view->owner->RefAt(edge->target);
+          const auto* child = target ? view->owner->Node(*target) : nullptr;
+          if (!child ||
+              view->owner->atoms()->Get(child->names[0]) != query.producer)
+            return refuse("target");
+        }
+      }
+      if (ordinal != node->edge_begin + node->edge_count)
+        return refuse("edge_count");
+    }
+    return true;
+  }
+
+  void PopulateArenaComponent(
+      const ArenaPacketView& view,
+      const graph_capsule::Producer& producer,
+      size_t index,
+      const std::function<void(bool, size_t)>& consume_edge) {
+    size_t ordinal = view.nodes[index].Get()->edge_begin;
+    for (const auto& operation : producer.operations) {
+      if (operation.kind != graph_capsule::Operation::Kind::kChild &&
+          operation.kind != graph_capsule::Operation::Kind::kBoundary)
+        continue;
+      const auto* edge = view.owner->Edge(ordinal++);
+      CHECK(edge);
+      if (operation.kind == graph_capsule::Operation::Kind::kBoundary) {
+        consume_edge(false, operation.index);
+      } else {
+        const auto ref = view.owner->RefAt(edge->target);
+        CHECK(ref);
+        const auto* node = view.owner->Node(*ref);
+        CHECK(node);
+        const auto found = view.producer_by_name.find(
+            view.owner->atoms()->Get(node->names[0]));
+        CHECK(found != view.producer_by_name.end());
+        consume_edge(true, found->second);
+      }
+      RecordStatCounter("capsule.paged.consumer_edges");
+    }
+    RecordStatCounter("capsule.paged.consumer_nodes");
+  }
+
+  void PopulateCapsule(const DepNode& boundary_root) {
+    ReuseAttribution attribution("capsule.cost.consumer");
+    const auto capsule = boundary_root.capsule;
+    CHECK(capsule && !capsule->invalidated);
+    const auto& record = *capsule->record;
+    ArenaPacketView paged;
+    const bool use_paged = PrepareArenaComponent(*capsule, &paged);
+    const size_t entry = nodes_.size();
+    nodes_.emplace_back().node = &boundary_root;
+    nodes_[entry].capsule = capsule;
+    std::function<void(size_t)> consume = [&](size_t index) {
+      const auto& producer = record.producers[index];
+      const Symbol name = FindSymbol(producer.names[0]);
+      CHECK(name.IsValid());
+      if (done_.exists(name))
+        return;
+      done_.insert(name);
+      active_nodes_.insert(name);
+      ScopedFrame frame(ev_->Enter(
+          FrameType::NINJA, producer.names[1],
+          Loc(producer.file.empty() ? nullptr : producer.file.c_str(),
+              std::stoi(producer.line))));
+      auto edge = [&](bool private_child, size_t child) {
+        if (private_child) {
+          consume(child);
+        } else {
+          size_t family_id = 0;
+          bool leaf = false;
+          if (capsule->family) {
+            family_id = capsule->family->owner->roots[capsule->family_root]
+                            .boundaries[child];
+            leaf = capsule->family->leaf[family_id];
+            if (leaf && capsule->family->ninja_leaf_done[family_id])
+              return;
+          }
+          CHECK(child < capsule->boundaries.size());
+          const auto* boundary = capsule->boundaries[child];
+          CHECK(boundary);
+          if (!leaf) {
+            const Symbol edge = FindSymbol(record.boundaries[child].edge);
+            CHECK(edge.IsValid());
+            MarkCycleEdge(name, edge);
+          }
+          ReuseAttribution live("capsule.cost.live_boundary_preparation");
+          PopulateNinjaNode(*boundary);
+          if (leaf)
+            capsule->family->ninja_leaf_done[family_id] = true;
+        }
+      };
+      if (use_paged) {
+        PopulateArenaComponent(paged, producer, index, edge);
+      } else if (capsule->family) {
+        const auto& family = *capsule->family->owner;
+        const auto span = family.roots[capsule->family_root].producers[index];
+        for (size_t i = span.begin; i < span.end; ++i) {
+          const auto* stored = family.edges.Get(i);
+          CHECK(stored);
+          edge(stored->child, stored->index);
+        }
+        RecordStatCounter("capsule.family_paged_edges_consumed",
+                          span.end - span.begin);
+      } else {
+        for (const auto& operation : producer.operations)
+          if (operation.kind == graph_capsule::Operation::Kind::kChild ||
+              operation.kind == graph_capsule::Operation::Kind::kBoundary)
+            edge(operation.kind == graph_capsule::Operation::Kind::kChild,
+                 operation.index);
+      }
+      if (!producer.preparation.empty()) {
+        ev_->set_current_scope(boundary_root.rule_vars);
+        graph_capsule::ReplayPreparation(
+            capsule->preparations[index], ev_, producer.scope,
+            index < capsule->preparation_authority.size()
+                ? &capsule->preparation_authority[index]
+                : nullptr);
+        ev_->set_current_scope(nullptr);
+      }
+      active_nodes_.erase(name);
+      RecordStatCounter("capsule.consumer_producers");
+      if (index)
+        RecordStatCounter("capsule.interior_without_population");
+    };
+    consume(0);
+    RecordStatCounter("capsule.consumer_entries");
+    if (g_flags.stats_json)
+      RecordStatCounter(
+          ("capsule.consumed_target." + record.producers[0].names[0]).c_str());
+  }
+
+  struct NinjaVisit {
+    size_t index;
+    size_t edge;
+    ScopedFrame frame;
+  };
+
+  void PopulateNinjaNode(const DepNode& root) {
+    ScopedVisitStack<NinjaVisit> stack;
+    StartNinjaNode(root, &stack);
+    while (!stack.empty()) {
+      auto& visit = stack.top();
+      const DepNode& node = *nodes_[visit.index].node;
+      size_t edge = visit.edge++;
+      const NamedDepNode* next = nullptr;
+      for (const auto* edges :
+           {&node.deps, &node.order_onlys, &node.validations}) {
+        if (edge < edges->size()) {
+          next = &(*edges)[edge];
+          break;
+        }
+        edge -= edges->size();
+      }
+      if (next) {
+        MarkCycleEdge(node.output, next->first);
+        StartNinjaNode(*next->second, &stack);
+      } else {
+        FinishNinjaNode(node, visit.index);
+        stack.pop();
+      }
+    }
+  }
+
+  void StartNinjaNode(const DepNode& node,
+                      ScopedVisitStack<NinjaVisit>* stack) {
+    if (node.capsule) {
+      if (done_.exists(node.output))
+        return;
+      auto capsule = node.capsule;
+      if (capsule->invalidated ||
+          (capsule->still_current && !capsule->still_current())) {
+        CHECK(capsule->materialize);
+        capsule->materialize();
+        CHECK(!node.capsule);
+      } else {
+        if (!done_.exists(node.output))
+          PopulateCapsule(*capsule->root);
+        return;
+      }
+    }
     // GNU make does not execute a rule for an existing target when it has no
     // prerequisites. Ninja treats a zero-input edge as always dirty, which
     // would incorrectly run guard recipes such as Kbuild's "missing .config"
@@ -1030,50 +1712,41 @@ class NinjaGenerator {
       return;
     }
     done_.insert(node.output);
-    active_nodes_.insert(node.output.str());
     ScopedFrame frame(ce_.evaluator()->Enter(
         FrameType::NINJA, node.lexical_output.str(), node.loc));
 
-    // A hack to exclude out phony target in Android. If this exists,
-    // "ninja -t clean" tries to remove this directory and fails.
-    if (g_flags.detect_android_echo && node.output.str() == "out")
-      active_nodes_.erase(node.output.str());
-    if (g_flags.detect_android_echo && node.output.str() == "out")
-      return;
-
-    // This node is a leaf node
-    if (!node.has_rule && !node.is_phony) {
-      active_nodes_.erase(node.output.str());
+    // Omit leaves and the Android "out" phony to keep ninja -t clean safe.
+    if ((!node.has_rule && !node.is_phony) ||
+        (g_flags.detect_android_echo && node.output.str() == "out")) {
       return;
     }
 
-    const size_t node_index = nodes_.size();
+    active_nodes_.insert(node.output);
+    stack->push({nodes_.size(), 0, std::move(frame)});
     nodes_.emplace_back().node = &node;
+  }
 
-    for (auto const& [symbol, depnode] : node.deps) {
-      MarkCycleEdge(node.output, symbol);
-      PopulateNinjaNode(*depnode);
-    }
-    for (auto const& [symbol, depnode] : node.order_onlys) {
-      MarkCycleEdge(node.output, symbol);
-      PopulateNinjaNode(*depnode);
-    }
-    for (auto const& [symbol, depnode] : node.validations) {
-      MarkCycleEdge(node.output, symbol);
-      PopulateNinjaNode(*depnode);
-    }
-    const double recipe_start = GetMonotonicTime();
-    ce_.BindAutomaticVariables(node);
-    const bool runtime_recipe = MakeRuntimeRecipe(
-        node, ce_.evaluator(), g_flags.ninja_dir ? g_flags.ninja_dir : ".",
-        &runtime_recipe_profile_, &nodes_[node_index].commands);
-    runtime_recipe_seconds_ += GetMonotonicTime() - recipe_start;
+  void FinishNinjaNode(const DepNode& node, size_t node_index) {
+    const double recipe_start = RuntimeRecipeProfile::Now();
+    if (graph_capsule::Capturing(&node)) {
+      graph_capsule::CapturePreparation(node, &ce_, recipe_directory_,
+                                        &runtime_recipe_profile_,
+                                        &nodes_[node_index].commands);
+    } else if (!ReuseStaticRecipe(node, ce_.evaluator(), recipe_directory_,
+                                  &nodes_[node_index].commands) &&
+               !MakeRuntimeRecipe(node, ce_.evaluator(), recipe_directory_,
+                                  &runtime_recipe_profile_,
+                                  &nodes_[node_index].commands, true))
+      PrepareStaticRecipe(node, &ce_, recipe_directory_,
+                          &runtime_recipe_profile_,
+                          &nodes_[node_index].commands);
+    // The commands and preparation cache now own their consumed bytes. Release
+    // advisory views before emission, avoiding a whole-store lifetime
+    // extension.
+    node.resolved_semantics.reset();
+    node.resolved_context_owner.reset();
+    runtime_recipe_seconds_ += RuntimeRecipeProfile::Now() - recipe_start;
     ++runtime_recipe_count_;
-    if (!runtime_recipe) {
-      const double static_start = GetMonotonicTime();
-      nodes_[node_index].commands = ce_.Eval(node);
-      static_command_seconds_ += GetMonotonicTime() - static_start;
-    }
     for (const Command& command : nodes_[node_index].commands) {
       if (!command.runtime_sidecar.empty())
         MakefileCacheManager::Get().AddGeneratedGraphDep(
@@ -1082,7 +1755,7 @@ class NinjaGenerator {
         MakefileCacheManager::Get().AddGeneratedGraphDep(
             command.runtime_context);
     }
-    active_nodes_.erase(node.output.str());
+    active_nodes_.erase(node.output);
   }
 
   std::string CycleEdgeKey(Symbol from, Symbol to) const {
@@ -1090,12 +1763,13 @@ class NinjaGenerator {
   }
 
   void MarkCycleEdge(Symbol from, Symbol to) {
-    if (active_nodes_.find(to.str()) != active_nodes_.end())
+    if (active_nodes_.exists(to))
       cycle_edges_.insert(CycleEdgeKey(from, to));
   }
 
   bool IsCycleEdge(Symbol from, Symbol to) const {
-    return cycle_edges_.find(CycleEdgeKey(from, to)) != cycle_edges_.end();
+    return !cycle_edges_.empty() &&
+           cycle_edges_.find(CycleEdgeKey(from, to)) != cycle_edges_.end();
   }
 
   std::string_view TranslateCommand(const char* in,
@@ -1288,7 +1962,8 @@ class NinjaGenerator {
                       const std::vector<Command>& commands,
                       std::string* cmd_buf,
                       std::string* description,
-                      bool preserve_newlines = false) {
+                      bool preserve_newlines = false,
+                      bool include_environment = true) {
     bool got_descritpion = false;
     auto command_count = commands.size();
     for (const Command& c : commands) {
@@ -1299,10 +1974,14 @@ class NinjaGenerator {
       }
 
       std::string encoded_script;
+      std::string prefix = include_environment ? c.environment_prefix : "";
+      if (!preserve_newlines && prefix.find('\n') != std::string::npos)
+        prefix = EncodeShellScript(prefix) + "; ";
+      const std::string script = prefix + c.cmd;
       if (preserve_newlines)
-        encoded_script = EncodeShellScript(c.cmd);
+        encoded_script = EncodeShellScript(script);
       const char* in =
-          preserve_newlines ? encoded_script.c_str() : c.cmd.c_str();
+          preserve_newlines ? encoded_script.c_str() : script.c_str();
       while (isspace(*in))
         in++;
 
@@ -1351,20 +2030,490 @@ class NinjaGenerator {
                                  g_flags.GraphOptimizationEnabled("depfiles"));
   }
 
-  void EmitDepfile(const NinjaNode& nn,
-                   std::string* cmd_buf,
-                   std::ostream& out) {
-    const DepNode* node = nn.node;
-    std::string depfile;
-    if (!GetDepfile(node, cmd_buf, &depfile))
+  std::string StableEmissionPath() const {
+    return std::string(g_flags.ninja_dir ? g_flags.ninja_dir : ".") +
+           "/.kati_emission" +
+           (g_flags.ninja_suffix ? g_flags.ninja_suffix : "");
+  }
+  void InitializeEmissionCache() {
+    if (!emission_enabled_)
       return;
-    out << " depfile = " << EscapeNinja(depfile) << "\n";
-    out << " deps = gcc\n";
+    for (const std::string& part :
+         {std::string("canonical-emission-v2"), std::string(kGitVersion),
+          working_dir_, kati_binary_, GetFileIdentity(kati_binary_),
+          g_flags.GraphOptimizationIdentity(), StableEmissionPath(), shell_,
+          shell_flags_, working_prefix_, environment_prefix_,
+          workspace_environment_, env_snapshot_, path_prefix_, path_variable_,
+          std::string(g_flags.default_pool ? "pool-present" : "pool-absent"),
+          std::string(g_flags.default_pool ? g_flags.default_pool : ""),
+          std::string(getenv("OMKTR_WORKSPACE_BUILD") &&
+                              *getenv("OMKTR_WORKSPACE_BUILD")
+                          ? "managed"
+                          : ""),
+          std::string(g_flags.import_gate ? g_flags.import_gate : "")})
+      AppendGraphString(part, &emission_context_);
+    std::string options;
+    for (bool option :
+         {g_flags.detect_android_echo, g_flags.detect_depfiles,
+          g_flags.emit_sandbox_disabled, g_flags.use_ninja_phony_output,
+          use_pinned_recipes_, !intermediate_proof_nodes_.empty()})
+      options += option ? '1' : '0';
+    AppendGraphString(options, &emission_context_);
+    emission_cache_.Load(StableEmissionPath(), emission_context_);
+  }
+
+  void FinishEmissionCache() {
+    if (!emission_enabled_)
+      return;
+    if (!emission_cache_.Save(StableEmissionPath(), emission_context_))
+      ++emission_counters_["save_failure"];
+    emission_counters_["retained_bytes"] = emission_cache_.retained_bytes();
+    if (g_flags.stats_json || g_flags.enable_stat_logs)
+      for (const auto& [name, count] : emission_counters_) {
+        if (g_flags.stats_json)
+          RecordStatCounter(("incremental emission " + name).c_str(), count);
+        LOG_STAT("incremental emission %s: %zu", name.c_str(), count);
+      }
+  }
+
+  Symbol EmissionIntern(std::string_view name) const {
+    if (emission_capture_)
+      emission_capture_->interns.emplace_back(name);
+    return Intern(name);
+  }
+
+  std::string EmissionPublish(const std::string& base,
+                              std::string_view bytes,
+                              bool recipe = false) {
+    const std::string path = recipe ? PublishNinjaRecipeState(base, bytes)
+                                    : PublishGraphObject(base, bytes);
+    if (emission_capture_)
+      emission_capture_->publications.push_back({recipe, base, bytes, path});
+    return path;
+  }
+
+  void EmissionDependency(const std::string& path) {
+    if (emission_capture_)
+      emission_capture_->dependencies.push_back(path);
+    MakefileCacheManager::Get().AddGeneratedGraphDep(path);
+  }
+
+  void EmissionDepfile(const std::string& path) {
+    if (emission_capture_)
+      emission_capture_->depfiles.push_back(path);
+    ninja_depfiles_.insert(path);
+  }
+
+  std::string EmissionKey(const NinjaNode& nn, OutputMetadata& metadata) {
+    const DepNode& node = *nn.node;
+    std::string key;
+    auto add = [&](std::string_view value) { AppendGraphString(value, &key); };
+    auto symbol = [&](Symbol name) { add(name.IsValid() ? name.str() : ""); };
+    symbol(node.output);
+    symbol(node.lexical_output);
+    symbol(node.output_pattern);
+    symbol(node.vpath_provider);
+    const char* workspace = getenv("OMKTR_WORKSPACE_BUILD");
+    const bool delayed = std::any_of(
+        nn.commands.begin(), nn.commands.end(), [](const Command& command) {
+          return !command.runtime_sidecar.empty() ||
+                 !command.runtime_context.empty();
+        });
+    // Preserve source provenance for debug annotations and retained programs.
+    if (!emission_shards_ || g_flags.enable_debug || graph_capsule::Enabled() ||
+        delayed || (workspace && *workspace)) {
+      add(node.loc.filename ? node.loc.filename : "");
+      add(std::to_string(node.loc.lineno));
+      add(node.rule_loc.filename ? node.rule_loc.filename : "");
+      add(std::to_string(node.rule_loc.lineno));
+    }
+    std::string flags;
+    for (bool value :
+         {node.has_rule, node.is_default_target, node.is_notparallel,
+          node.is_phony, node.is_restat, node.low_resolution,
+          node.delete_on_error, node.precious, node.intermediate, node.oneshell,
+          node.ignore_errors, node.silent, node.export_all_variables,
+          metadata.IsDirectory(), metadata.IsRegular()})
+      flags += value ? '1' : '0';
+    add(flags);
+    for (const auto* edges :
+         {&node.deps, &node.order_onlys, &node.validations}) {
+      std::string list;
+      for (const auto& edge : *edges) {
+        std::string entry;
+        const auto group = source_dependency_groups_.find(edge.first);
+        for (Symbol name :
+             {edge.first, edge.second->output, edge.second->lexical_output,
+              group == source_dependency_groups_.end() ? edge.first
+                                                       : group->second})
+          AppendGraphString(name.str(), &entry);
+        std::string flags;
+        for (bool value :
+             {edge.second->is_phony, edge.second->has_rule,
+              edge.second->intermediate, IsCycleEdge(node.output, edge.first),
+              IsExistingDirectoryAlias(edge.first, true)})
+          flags += value ? '1' : '0';
+        AppendGraphString(flags, &entry);
+        AppendGraphString(entry, &list);
+      }
+      add(list);
+    }
+    for (const auto* inputs :
+         {&node.implicit_outputs, &node.implicit_inputs, &node.actual_inputs,
+          &node.actual_order_only_inputs, &node.actual_validations}) {
+      std::string list;
+      for (Symbol name : *inputs)
+        AppendGraphString(name.str(), &list);
+      add(list);
+    }
+    symbol(recursive_source_group_);
+    std::string commands;
+    for (const Command& command : nn.commands) {
+      std::string record;
+      for (const std::string& value :
+           {std::string(command.output.str()), command.cmd,
+            command.environment_prefix, command.display_cmd,
+            command.runtime_sidecar, command.runtime_context,
+            command.runtime_identity, command.shell, command.shellflag,
+            std::to_string(command.double_colon_group)})
+        AppendGraphString(value, &record);
+      std::string flags;
+      for (bool value :
+           {command.echo, command.verbose, command.force_run,
+            command.ignore_error, command.force_no_subshell,
+            command.runtime_freshness_only, command.runtime_may_recurse})
+        flags += value ? '1' : '0';
+      AppendGraphString(flags, &record);
+      for (const auto* values :
+           {&command.environment, &command.unset_environment}) {
+        std::string list;
+        for (const auto& value : *values)
+          AppendGraphString(value, &list);
+        AppendGraphString(list, &record);
+      }
+      AppendGraphString(record, &commands);
+    }
+    add(commands);
+    return key;
+  }
+
+  static bool IsSilentColon(const std::vector<Command>& commands) {
+    return commands.size() == 1 && !commands.front().echo &&
+           commands.front().cmd == ":";
+  }
+
+  static bool IsSourceNoop(const DepNode& node,
+                           const std::vector<Command>& commands,
+                           OutputMetadata& metadata) {
+    return !node.is_phony && node.deps.empty() && node.order_onlys.empty() &&
+           node.validations.empty() && IsSilentColon(commands) &&
+           metadata.IsRegular();
+  }
+
+  const char* EmissionRefusal(const NinjaNode& nn, OutputMetadata& metadata) {
+    const DepNode& node = *nn.node;
+    if (g_flags.enable_debug)
+      return "debug";
+    if (g_flags.import_root || imported_proxy_outputs_.count(node.output) ||
+        (prepared_imports_.count(node.output) &&
+         !prepared_imports_.at(node.output).empty()))
+      return "import";
+    if (node.depfile_var || node.ninja_pool_var || node.tags_var)
+      return "live_metadata";
+    if (node.intermediate || intermediate_proofs_.count(&node) ||
+        intermediate_consumer_proofs_.count(&node) ||
+        intermediate_proof_nodes_.count(&node))
+      return "intermediate";
+    if (node.vpath_provider.IsValid())
+      return "vpath_output";
+    if (node.precious || node.output.str() == "." ||
+        (!node.output.str().empty() && node.output.str().back() == '/') ||
+        metadata.IsDirectory())
+      return "special_output";
+    if (!node.DoubleColon().for_cmd.empty() || !node.wait_groups.empty() ||
+        node.runtime_inputs)
+      return "grouped_resolution";
+    if (IsSpecialTarget(node.output))
+      return "special_target";
+    if (IsSourceNoop(node, nn.commands, metadata))
+      return "source_noop";
+    if (use_pinned_recipes_ && (pinned_recipe_count_ >= 32768 ||
+                                pinned_recipes_.size() > 30 * 1024 * 1024))
+      return "pinned_capacity";
+    return nullptr;
+  }
+
+  std::string ExpectedEmissionOwner(const DepNode& node) const {
+    const char* workspace = getenv("OMKTR_WORKSPACE_BUILD");
+    const std::string directory =
+        workspace_recipe_dir_.empty()
+            ? GetFilename(workspace && *workspace ? ".recipes%s"
+                                                  : ".kati_recipes%s")
+            : workspace_recipe_dir_;
+    return NextRecipeOwner(node.output.str(), directory, [&](const auto& path) {
+      return recipe_state_paths_.count(path);
+    });
+  }
+
+  bool ValidateEmission(const NinjaNode& nn, const EmissionRecord& record) {
+    if (!record.recipe_owner.empty() &&
+        record.recipe_owner != ExpectedEmissionOwner(*nn.node))
+      return false;
+    if (!record.rule_key.empty() &&
+        emission_rule_names_.Name(record.rule_key) != record.rule_name)
+      return false;
+    const auto definition = rule_definitions_.find(record.rule_name);
+    if (definition != rule_definitions_.end() &&
+        definition->second != std::string_view(record.rule))
+      return false;
+    for (const auto& object : record.publications) {
+      if (object.recipe && IsPackedRecipeState(object.path)) {
+        // A cached edge can carry a launcher-only command from a sharded
+        // run. The ordinary inline route can re-render this live producer.
+        if (g_flags.emission_shards && !emission_shards_)
+          return false;
+        std::string actual;
+        bool sealed = false;
+        const bool read = emission_shards_
+                              ? ReadPackedRecipeStateFresh(object.path, &actual,
+                                                           nullptr, &sealed) &&
+                                    sealed
+                              : ReadPackedRecipeState(object.path, &actual);
+        if (!read || actual != std::string_view(object.bytes))
+          return false;
+      } else if (!GraphCacheReader(object.path.c_str())
+                      .MatchesFile(object.bytes, object.recipe)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void WriteEmission(const EmissionRecord& record,
+                     bool emit_rule,
+                     std::ostream& out) {
+    if (emission_shards_) {
+      CHECK(record.replacements.empty());
+      CHECK(emission_inline_ == &out);
+      const auto declaration =
+          emit_rule ? std::string_view(record.rule) : std::string_view();
+      if (emission_inline_->tellp() == 0) {
+        emission_shards_->Add(record.target, declaration, record.edge);
+      } else {
+        // Keep an aggregate's inline root before its retained action.
+        auto prefix = emission_inline_->str();
+        emission_inline_->str({});
+        prefix.append(declaration);
+        emission_shards_->Add(record.target, prefix, record.edge);
+      }
+      return;
+    }
+    if (emit_rule)
+      out << record.rule;
+    if (!record.replacements.empty()) {
+      const auto offset = out.tellp();
+      if (offset < 0)
+        ERROR("cannot record canonical emission offset");
+      for (const auto& range : record.replacements)
+        pinned_replacements_.push_back(
+            {static_cast<size_t>(offset) + range.offset, range.length,
+             range.text});
+    }
+    out << record.edge;
+  }
+
+  bool LinkRetainedRule(const EmissionRecord& record) {
+    if (record.rule_key.empty())
+      return false;
+    if (!emission_rule_names_.Reserve(record.rule_name, record.rule_key))
+      ERROR("conflicting Ninja rule identity: %s", record.rule_name.c_str());
+    const auto [definition, inserted] =
+        rule_definitions_.try_emplace(record.rule_name, record.rule);
+    if (!inserted && definition->second != std::string_view(record.rule))
+      ERROR("conflicting Ninja rule definition: %s", record.rule_name.c_str());
+    rules_.insert_or_assign(record.rule_key, record.rule_name);
+    return inserted;
   }
 
   void EmitNode(const NinjaNode& nn, std::ostream& out) {
+    if (nn.capsule || nn.aggregate) {
+      ReuseAttribution attribution("capsule.cost.fragment_attachment");
+      const auto& fragments =
+          nn.capsule ? nn.capsule->fragments : nn.aggregate->fragments;
+      if (nn.aggregate) {
+        std::string_view root_name =
+            capsule_arena::NodeView(nn.aggregate->root).name(0);
+        std::string_view action_name =
+            capsule_arena::NodeView(nn.aggregate->action).name(0);
+        if (nn.aggregate->snapshot) {
+          const auto& snapshot = nn.aggregate->snapshot.root;
+          capsule_arena::NodeView root_view(capsule_arena::SnapshotHandle{
+              snapshot.page.get(), snapshot.ordinal});
+          capsule_arena::SnapshotHandle action;
+          size_t edges = 0;
+          CHECK(root_view.VisitEdges(
+              [&](const capsule_arena::NodeEdgeView& edge) {
+                ++edges;
+                action = edge.snapshot_target;
+                return !edge.boundary && action.owner;
+              }));
+          CHECK(edges == 1);
+          root_name = root_view.name(0);
+          action_name = capsule_arena::NodeView(action).name(0);
+          RecordStatCounter("capsule.snapshot.aggregate_emitted");
+        }
+        const Symbol root = FindSymbol(root_name);
+        const Symbol action = FindSymbol(action_name);
+        CHECK(root.IsValid() && action.IsValid());
+        out << "build " << EscapeBuildTarget(root) << ": phony "
+            << EscapeBuildTarget(Intern("_kati_always_build_")) << ' '
+            << EscapeBuildTarget(action) << "\n\n";
+      }
+      for (const auto& owned : fragments) {
+        const auto& fragment = *owned;
+        if (nn.aggregate) {
+          // The retained request has passed its pure publication preflight.
+          // Publication is one-way at this point: a changed collision slot or
+          // failed write must abort rather than rerun recipe evaluation.
+          for (const auto& object : fragment.publications)
+            if ((object.recipe
+                     ? PublishNinjaRecipeStateFresh(object.base, object.bytes)
+                     : PublishGraphObject(object.base, object.bytes)) !=
+                object.path)
+              ERROR("retained emission object changed during publication");
+        } else if (g_flags.emission_shards) {
+          for (const auto& object : fragment.publications)
+            if (object.recipe && PublishNinjaRecipeStateFresh(
+                                     object.base, object.bytes) != object.path)
+              ERROR("retained emission object changed during publication");
+        }
+        if (g_flags.emission_shards && !emission_shards_)
+          for (const auto& object : fragment.publications)
+            inline_recipe_authority_ |=
+                object.recipe && IsPackedRecipeState(object.path);
+        if (!fragment.recipe_owner.empty()) {
+          if (workspace_recipe_dir_.empty())
+            workspace_recipe_dir_ = std::string(Dirname(fragment.recipe_owner));
+          recipe_state_paths_.insert(fragment.recipe_owner);
+        }
+        for (const auto& name : fragment.interns) {
+          if (nn.aggregate) {
+            CHECK(FindSymbol(name).IsValid() || nn.aggregate->value_only_names);
+          } else {
+            Intern(name);
+          }
+        }
+        for (const auto& path : fragment.dependencies)
+          EmissionDependency(path);
+        for (const auto& path : fragment.depfiles)
+          EmissionDepfile(path);
+        CHECK(fragment.pinned.empty() && fragment.replacements.empty());
+        WriteEmission(fragment, LinkRetainedRule(fragment), out);
+        RecordStatCounter("capsule.fragments_attached");
+      }
+      if (nn.node && nn.node->is_default_target)
+        default_target_ = nn.node;
+      return;
+    }
+    OutputMetadata metadata(nn.node->output);
+    const bool capsule_capture = graph_capsule::Capturing(nn.node);
+    if (!emission_enabled_ && !capsule_capture) {
+      RenderNode(nn, out, metadata);
+      return;
+    }
+    ++emission_counters_["considered"];
+    if (const char* reason = EmissionRefusal(nn, metadata)) {
+      ++emission_counters_[std::string("refused_") + reason];
+      RenderNode(nn, out, metadata);
+      return;
+    }
+    EmissionRecord record;
+    record.target = nn.node->output.str();
+    if (emission_enabled_)
+      record.key = EmissionKey(nn, metadata);
+    record.launch_environment_id = launch_environment_id_;
+    if (record.key.size() > EmissionCache::kRecordLimit / 2) {
+      ++emission_counters_["refused_key_limit"];
+      RenderNode(nn, out, metadata);
+      return;
+    }
+    ++emission_counters_["eligible"];
+    const EmissionRecord* previous =
+        emission_enabled_ ? emission_cache_.Find(record.target, record.key)
+                          : nullptr;
+    if (previous &&
+        g_flags.incremental_emission == Flags::IncrementalEmission::kReuse &&
+        ValidateEmission(nn, *previous)) {
+      // Publication remains on the ordinary durability path. Validation above
+      // happens before any bookkeeping; disappearing/corrupt objects fall back.
+      for (const auto& object : previous->publications)
+        if (EmissionPublish(object.base, object.bytes, object.recipe) !=
+            object.path)
+          ERROR("immutable emission object changed during publication");
+      if (!previous->recipe_owner.empty()) {
+        if (workspace_recipe_dir_.empty())
+          workspace_recipe_dir_ = std::string(Dirname(previous->recipe_owner));
+        recipe_state_paths_.insert(previous->recipe_owner);
+      }
+      for (const auto& name : previous->interns)
+        Intern(name);
+      for (const auto& path : previous->dependencies)
+        EmissionDependency(path);
+      for (const auto& path : previous->depfiles)
+        EmissionDepfile(path);
+      if (nn.node->is_default_target)
+        default_target_ = nn.node;
+      pinned_recipes_ += previous->pinned;
+      if (!previous->pinned.empty())
+        ++pinned_recipe_count_;
+      WriteEmission(*previous, LinkRetainedRule(*previous), out);
+      if (!emission_cache_.Retain(*previous))
+        ++emission_counters_["refused_record_limit"];
+      ++emission_counters_["hits"];
+      emission_counters_["reused_edge_bytes"] += previous->edge.size();
+      return;
+    }
+    ++emission_counters_[previous ? "validation_miss" : "key_miss"];
+    const size_t pinned_before = pinned_recipes_.size();
+    std::ostringstream rendered;
+    bool new_rule = false;
+    emission_capture_ = &record;
+    RenderNode(nn, rendered, metadata, &new_rule);
+    emission_capture_ = nullptr;
+    record.edge = rendered.str();
+    if (!record.rule_name.empty()) {
+      record.rule = rule_definitions_.at(record.rule_name);
+      if (new_rule) {
+        CHECK(HasPrefix(record.edge, record.rule));
+        record.edge.erase(0, record.rule.size());
+        for (auto& range : record.replacements) {
+          CHECK(range.offset >= record.rule.size());
+          range.offset -= record.rule.size();
+        }
+      }
+    }
+    record.pinned = pinned_recipes_.substr(pinned_before);
+    WriteEmission(record, new_rule, out);
+    if (emission_enabled_) {
+      const bool shadow = previous && g_flags.incremental_emission ==
+                                          Flags::IncrementalEmission::kShadow;
+      bool matches;
+      if (!emission_cache_.Retain(record, shadow ? &matches : nullptr))
+        ++emission_counters_["refused_record_limit"];
+      if (shadow)
+        ++emission_counters_[matches ? "shadow_match" : "shadow_mismatch"];
+    }
+    if (capsule_capture)
+      graph_capsule::Current().emissions.insert_or_assign(nn.node,
+                                                          std::move(record));
+    ++emission_counters_["rendered"];
+  }
+
+  void RenderNode(const NinjaNode& nn,
+                  std::ostream& out,
+                  OutputMetadata& output_metadata,
+                  bool* declared_rule = nullptr) {
     const DepNode* node = nn.node;
-    OutputMetadata output_metadata(node->output);
     if (node->is_default_target) {
       std::unique_lock<std::mutex> lock(mu_);
       default_target_ = node;
@@ -1379,16 +2528,20 @@ class NinjaGenerator {
             << EscapeNinja(proxy->second.first) << ' '
             << EscapeBuildTarget(proxy->second.second);
         if (node->is_phony)
-          out << ' ' << EscapeBuildTarget(Intern("_kati_always_build_"));
+          out << ' '
+              << EscapeBuildTarget(EmissionIntern("_kati_always_build_"));
         out << '\n';
         if (node->is_phony && g_flags.use_ninja_phony_output)
           out << " phony_output = true\n";
       }
       return;
     }
-    if (TryImport(nn, out))
+    if (const auto imported = prepared_imports_.find(node->output);
+        imported != prepared_imports_.end()) {
+      out << imported->second;
       return;
-    std::string edge_command, edge_depfile, script_path;
+    }
+    std::string edge_command, edge_depfile, script_path, pinned_command;
     auto proof = intermediate_proofs_.find(node);
     const std::string intermediate_proof =
         proof == intermediate_proofs_.end() ? "" : proof->second;
@@ -1397,28 +2550,23 @@ class NinjaGenerator {
         consumer == intermediate_consumer_proofs_.end() ? "" : consumer->second;
     const std::string proof_dependency =
         intermediate_proof.empty() ? consumer_proof : intermediate_proof;
-    // Ninja needs a concrete local output for a rule-bearing VPATH target.
-    // Materialize a local link to the source only while its ordinary
-    // prerequisites are older. This keeps the rule's edges reachable and
-    // gives parent recipes a usable logical filename. The link follows later
-    // source updates without copying stale contents into the build tree.
-    std::vector<Command> commands = nn.commands;
+    bool silent_noop = false;
     // A silent ':' in the default shell has no observable recipe effect.
     // Keep its phony dependency edge (including the always-dirty input), but
     // avoid starting a shell. Deferred evaluation, exports, explicit recursive
     // recipes, custom interpreters and visible commands still execute. Explicit
     // Ninja metadata can require an actual command (for example, depfile
     // discovery or restat), even when its shell body is a no-op.
-    if (node->is_phony && commands.size() == 1 && !node->is_restat &&
+    if (node->is_phony && nn.commands.size() == 1 && !node->is_restat &&
         !node->depfile_var && !node->ninja_pool_var && !node->tags_var &&
         node->implicit_outputs.empty() && !node->is_notparallel &&
         !g_flags.default_pool && !g_flags.use_ninja_phony_output) {
-      const Command& command = commands.front();
+      const Command& command = nn.commands.front();
       if (!command.echo && !command.force_run && command.cmd == ":" &&
           command.shell == "/bin/sh" && command.shellflag == "-c" &&
           command.environment.empty() && command.unset_environment.empty() &&
           command.runtime_sidecar.empty())
-        commands.clear();
+        silent_noop = true;
     }
     // A no-recipe VPATH target is an alias for an existing source file, not
     // a request to copy that file into the build tree.  Materializing a local
@@ -1427,20 +2575,14 @@ class NinjaGenerator {
     // phony edge to the provider preserves VPATH lookup without changing the
     // filesystem view seen by compiler commands.
     const bool source_only_rule =
-        commands.empty() || (commands.size() == 1 && !commands.front().echo &&
-                             commands.front().cmd == ":");
+        nn.commands.empty() || IsSilentColon(nn.commands);
     const bool vpath_source_alias =
         node->vpath_provider.IsValid() && !node->is_phony && source_only_rule;
-    if (vpath_source_alias)
-      commands.clear();
+    const std::vector<Command> empty;
+    const auto& commands =
+        silent_noop || vpath_source_alias ? empty : nn.commands;
     const bool vpath_output = node->vpath_provider.IsValid() &&
                               !node->is_phony && !vpath_source_alias;
-    if (vpath_output && commands.empty()) {
-      Command materialize(node->output);
-      materialize.cmd = ":";
-      materialize.echo = false;
-      commands.push_back(std::move(materialize));
-    }
 
     // Make distinguishes "doc" from "doc/", but Ninja normalizes both to
     // the same path.  If the directory already exists and "doc" is another
@@ -1453,12 +2595,9 @@ class NinjaGenerator {
     // "%.h:; @:". It is an input, not a generated output: declaring it as an
     // output would make "ninja -t clean" delete the source file.
     const bool elided_source_recipe =
-        !node->is_phony && node->deps.empty() && node->order_onlys.empty() &&
-        node->validations.empty() && commands.size() == 1 &&
-        !commands.front().echo && commands.front().cmd == ":" &&
-        output_metadata.IsRegular();
+        IsSourceNoop(*node, commands, output_metadata);
     const bool directory_output =
-        node->output == Intern(".") ||
+        node->output == EmissionIntern(".") ||
         (!node->output.str().empty() && node->output.str().back() == '/') ||
         output_metadata.IsDirectory();
     std::string directory_marker;
@@ -1544,9 +2683,15 @@ class NinjaGenerator {
           }
         }
       }
+      const bool common_environment = std::all_of(
+          commands.begin(), commands.end(), [&](const Command& command) {
+            return command.environment_prefix ==
+                   commands.front().environment_prefix;
+          });
       GenShellScript(node->output.c_str(),
                      inferred_depfile_from_recipe ? depfile_commands : commands,
-                     &cmd_buf, &description, node->oneshell);
+                     &cmd_buf, &description, node->oneshell,
+                     !common_environment);
       std::string depfile;
       bool has_depfile;
       if (inferred_depfile_from_recipe) {
@@ -1561,17 +2706,17 @@ class NinjaGenerator {
         has_depfile = GetDepfile(node, &cmd_buf, &depfile);
       }
       if (has_depfile) {
-        ninja_depfiles_.insert(depfile);
+        EmissionDepfile(depfile);
         if (HasSuffix(depfile, ".d.tmp")) {
           const std::string original = depfile.substr(0, depfile.size() - 4);
-          ninja_depfiles_.insert(original);
+          EmissionDepfile(original);
           std::string original_absolute;
           AbsPath(original, &original_absolute);
-          ninja_depfiles_.insert(std::move(original_absolute));
+          EmissionDepfile(original_absolute);
         }
         std::string absolute;
         AbsPath(depfile, &absolute);
-        ninja_depfiles_.insert(std::move(absolute));
+        EmissionDepfile(absolute);
       }
       if (has_depfile && g_flags.import_root) {
         std::string absolute;
@@ -1582,13 +2727,20 @@ class NinjaGenerator {
       // valid shell no-op, including when the leaf-output guard is added.
       if (cmd_buf.empty())
         cmd_buf = ":";
+      // The shared target environment is evaluated once, then installed only
+      // after literal compiler inference has inspected the recipe syntax.
+      if (common_environment) {
+        cmd_buf =
+            EscapeCommandEnvironment(commands.front().environment_prefix) +
+            cmd_buf;
+      }
       // env.sh alone is invisible to Ninja's command hash. Repeat its stable
       // global exports here so an environment change schedules this edge and
       // makes its full recipe identity differ. Keep this after depfile
       // inference, which expects a literal compiler command, and before the
       // target-specific export prefixes already present in cmd_buf.
       if (managed_workspace)
-        cmd_buf = EscapeNinja(workspace_environment_) + cmd_buf;
+        cmd_buf = EscapeCommandEnvironment(workspace_environment_) + cmd_buf;
       if (!intermediate_proof_nodes_.empty())
         cmd_buf = "unset KATI_NINJA_GOALS KATI_NINJA_DEFAULT_GOALS; " + cmd_buf;
       std::string recipe_state;
@@ -1600,17 +2752,12 @@ class NinjaGenerator {
             ERROR("cannot create workspace recipe directory: %s",
                   workspace_recipe_dir_.c_str());
         }
-        uint64_t key = UINT64_C(14695981039346656037);
-        for (unsigned char c : node->output.str()) {
-          key ^= c;
-          key *= UINT64_C(1099511628211);
-        }
-        std::ostringstream name;
-        name << workspace_recipe_dir_ << '/' << std::hex << key;
-        recipe_state = name.str();
-        size_t collision = 0;
-        while (!recipe_state_paths_.insert(recipe_state).second)
-          recipe_state = name.str() + "." + std::to_string(++collision);
+        recipe_state = NextRecipeOwner(
+            node->output.str(), workspace_recipe_dir_, [&](const auto& path) {
+              return !recipe_state_paths_.insert(path).second;
+            });
+        if (emission_capture_)
+          emission_capture_->recipe_owner = recipe_state;
         if (recipe_state.front() != '/')
           recipe_state = working_dir_ + "/" + recipe_state;
         // Full bytes, including the output name, are compared at execution.
@@ -1631,7 +2778,7 @@ class NinjaGenerator {
           identity += '\0';
           identity += part;
         }
-        recipe_state = PublishNinjaRecipeState(recipe_state, identity);
+        recipe_state = EmissionPublish(recipe_state, identity, true);
         if (intermediate_proof_nodes_.count(node))
           intermediate_recipe_states_[node->output.str()] = recipe_state;
         if (elided_source_recipe) {
@@ -1682,7 +2829,7 @@ class NinjaGenerator {
               ERROR("cannot create Ninja input manifest directory");
             input_manifest_dir_ready_ = true;
           }
-          const std::string manifest = PublishGraphObject(
+          const std::string manifest = EmissionPublish(
               GetFilename(".kati-inputs%s") + "/" + GraphDigest(inputs),
               inputs);
           condition =
@@ -1724,6 +2871,8 @@ class NinjaGenerator {
         if (cleanup_output.front() != '/')
           cleanup_output = working_dir_ + "/" + cleanup_output;
       }
+      // A current VPATH provider needs a local link so Ninja can track the
+      // rule's output without copying the source into the build tree.
       if (vpath_output) {
         const std::string output = ShellQuote(node->output.str());
         const std::string provider = ShellQuote(node->vpath_provider.str());
@@ -1863,13 +3012,72 @@ class NinjaGenerator {
               : " " + ShellQuote(cleanup_output) + " " +
                     ShellQuote(recipe_state);
       const std::string admission_prefix =
-          g_flags.graph_optimizations ==
-                      Flags::GraphOptimizations::kAggressive &&
-                  (use_local_pool ||
-                   (!commands.front().runtime_sidecar.empty() &&
-                    commands.front().runtime_may_recurse))
-              ? "KATI_NINJA_RECURSION_STATE=$omktr_recursion_lock "
-              : "";
+          std::string(emission_shards_ && IsPackedRecipeState(recipe_state)
+                          ? "OMKTR_REQUIRE_RECIPE_AUTHORITY=1 "
+                          : "") +
+          (g_flags.graph_optimizations ==
+                       Flags::GraphOptimizations::kAggressive &&
+                   (use_local_pool ||
+                    (!commands.front().runtime_sidecar.empty() &&
+                     commands.front().runtime_may_recurse))
+               ? "KATI_NINJA_RECURSION_STATE=$omktr_recursion_lock "
+               : "");
+      // Included compiler depfiles can grow the freshness guard and runtime
+      // prerequisite context without changing the semantic recipe. Keep those
+      // bytes in the exact generation's sealed launch snapshot instead of
+      // scheduling thousands of unchanged outputs through Ninja command hashes.
+      // Legacy/raw graphs retain their self-contained immutable command text.
+      // Only pin ordinary canonical capsule recipes whose raw commands
+      // would already skip evaluation when their exact identity is current.
+      const bool pin_canonical = commands.front().runtime_identity_proven &&
+                                 make_freshness_guard && !vpath_output &&
+                                 !has_phony_input && node->validations.empty();
+      bool pinned_recipe =
+          use_pinned_recipes_ && (!pin_canonical_recipes_ || pin_canonical) &&
+          !commands.front().runtime_sidecar.empty() && !node->is_phony &&
+          !node->precious && !directory_output && intermediate_proof.empty() &&
+          consumer_proof.empty() && node->DoubleColon().for_cmd.empty() &&
+          !recipe_state.empty() && !has_depfile && !recipe_in_rsp &&
+          pinned_recipe_count_ < 32768 && cmd_buf.size() <= 4096;
+      if (pinned_recipe) {
+        auto shell_bytes = [](const std::string& value) {
+          std::string result;
+          for (size_t i = 0; i < value.size(); ++i) {
+            if (value[i] == '$' && i + 1 < value.size() && value[i + 1] == '$')
+              ++i;
+            result += value[i];
+          }
+          return result;
+        };
+        std::string arguments;
+        for (const std::string& argument : std::vector<std::string>{
+                 admitted_recipe ? "--internal-run-admitted-recipe"
+                 : token_recipe  ? "--internal-run-recipe"
+                                 : "--internal-run-recursive-recipe",
+                 shell_bytes(command_shell), shell_bytes(command_shellflag),
+                 shell_bytes(cmd_buf), cleanup_output, recipe_state})
+          AppendGraphString(argument, &arguments);
+        std::string record;
+        AppendGraphString("recipe:" + cleanup_output, &record);
+        AppendGraphString(recipe_state, &record);
+        AppendGraphString(arguments, &record);
+        // Bound mandatory snapshot work independently of the optional shared
+        // variable cache. Remaining edges keep their ordinary inline emitter.
+        pinned_recipe =
+            record.size() <= 32 * 1024 * 1024 &&
+            pinned_recipes_.size() <= 32 * 1024 * 1024 - record.size();
+        if (pinned_recipe) {
+          pinned_recipes_ += record;
+          ++pinned_recipe_count_;
+          pinned_command =
+              ShellQuote("@omktr-pinned-recipe") + EscapeNinja(cleanup_arg);
+          if (pin_canonical_recipes_) {
+            // Preserve Ninja's invalidation on launch environment changes.
+            // The helper still reads the full immutable script and context.
+            pinned_command += " && : " + EscapeNinja(ShellQuote(env_snapshot_));
+          }
+        }
+      }
       if (cmd_buf.size() > 4096 && helper_recipe) {
         // Store the unexpanded script once, outside Ninja's in-memory graph.
         // cmd_buf contains Ninja escaping; the interpreter consumes shell
@@ -1881,9 +3089,9 @@ class NinjaGenerator {
             ++i;
           script += cmd_buf[i];
         }
-        script_path = PublishGraphObject(
+        script_path = EmissionPublish(
             GetFilename(".kati_script-") + GraphDigest(script), script);
-        MakefileCacheManager::Get().AddGeneratedGraphDep(script_path);
+        EmissionDependency(script_path);
         cmd_buf = admission_prefix + ninja_binary_ +
                   (admitted_recipe ? " --internal-run-admitted-recipe-file "
                    : token_recipe  ? " --internal-run-recipe-file "
@@ -1924,7 +3132,26 @@ class NinjaGenerator {
         if (has_depfile)
           depfile = "$omktr_depfile";
       }
-      std::string rule_key = description;
+      // A custom interpreter can inspect its environment before evaluating the
+      // recipe script. Install the target's exports in Ninja's outer shell as
+      // well, so interpreter startup agrees with direct execution.
+      std::string startup_environment;
+      if (command_shell != "/bin/sh" || command_shellflag != "-c") {
+        for (const Command& command : commands) {
+          if (!command.shell.empty()) {
+            startup_environment =
+                EscapeCommandEnvironment(command.environment_prefix);
+            break;
+          }
+        }
+      }
+      std::string rule_key;
+      rule_key.reserve(description.size() + startup_environment.size() +
+                       cmd_buf.size() + command_shell.size() +
+                       command_shellflag.size() +
+                       (has_depfile ? depfile.size() : 0) + 9);
+      rule_key += description;
+      rule_key += startup_environment;
       rule_key += '\0';
       rule_key += cmd_buf;
       rule_key += '\0';
@@ -1932,7 +3159,8 @@ class NinjaGenerator {
       rule_key += '\0';
       rule_key += command_shellflag;
       rule_key += '\0';
-      rule_key += has_depfile ? depfile : "";
+      if (has_depfile)
+        rule_key += depfile;
       rule_key += '\0';
       const bool effective_restat =
           node->is_restat ||
@@ -1954,11 +3182,28 @@ class NinjaGenerator {
       }
 
       auto existing_rule = rules_.find(rule_key);
-      if (existing_rule != rules_.end()) {
+      const bool stable_rule =
+          emission_enabled_ || emission_capture_ || emission_shards_;
+      const bool new_rule =
+          existing_rule == rules_.end() ||
+          (stable_rule && !HasPrefix(existing_rule->second, "omktr_rule_"));
+      if (!new_rule) {
         rule_name = existing_rule->second;
       } else {
-        rule_name = StringPrintf("rule%d", rule_id_++);
-        rules_.emplace(std::move(rule_key), rule_name);
+        // A later captured producer can share an earlier ordinary rule. Emit
+        // a stable alias once; already emitted ordinary edges retain theirs.
+        rule_name = stable_rule ? emission_rule_names_.Name(rule_key)
+                                : StringPrintf("rule%d", rule_id_++);
+        rules_.insert_or_assign(rule_key, rule_name);
+      }
+      if (emission_capture_) {
+        emission_capture_->rule_key = rule_key;
+        emission_capture_->rule_name = rule_name;
+      }
+      if (new_rule) {
+        std::ostringstream definition;
+        std::ostream& destination = out;
+        std::ostream& out = stable_rule ? definition : destination;
         out << "rule " << rule_name << "\n";
         out << " description = " << description << "\n";
         if (has_depfile)
@@ -1981,14 +3226,15 @@ class NinjaGenerator {
             rspfile = "./" + rspfile;
           const std::string source_rspfile = ". " + ShellQuote(rspfile);
           if (helper_recipe && recipe_in_rsp) {
-            out << " command = " << admission_prefix << ninja_binary_
-                << recipe_helper << ShellQuote(command_shell) << ' '
-                << ShellQuote(command_shellflag) << ' '
+            out << " command = " << startup_environment << admission_prefix
+                << ninja_binary_ << recipe_helper << ShellQuote(command_shell)
+                << ' ' << ShellQuote(command_shellflag) << ' '
                 << ShellQuote(source_rspfile) << EscapeNinja(cleanup_arg)
                 << "\n";
           } else {
-            out << " command = " << (helper_recipe ? "/bin/sh" : command_shell)
-                << ' ' << (helper_recipe ? "-c" : command_shellflag) << ' '
+            out << " command = " << startup_environment
+                << (helper_recipe ? "/bin/sh" : command_shell) << ' '
+                << (helper_recipe ? "-c" : command_shellflag) << ' '
                 << ShellQuote(source_rspfile) << "\n";
           }
         } else if (compact || helper_recipe ||
@@ -1997,26 +3243,37 @@ class NinjaGenerator {
           // A second identical shell adds a process launch to every recipe.
           // cmd_buf is already escaped for Ninja; let its shell parse the
           // complete recipe once, including assignments and nested shells.
-          out << " command = " << cmd_buf << "\n";
+          out << " command = " << startup_environment << cmd_buf << "\n";
         } else {
           // Keep the recipe opaque to the shell that Ninja uses to launch the
           // command. The recipe itself may contain another shell invocation
           // and shell variables assigned earlier in that recipe (for example,
           // r=...; export r; ...). ShellQuote preserves the command until the
           // requested shell parses it.
-          out << " command = " << command_shell << ' ' << command_shellflag
-              << ' ' << ShellQuote(cmd_buf) << "\n";
+          out << " command = " << startup_environment << command_shell << ' '
+              << command_shellflag << ' ' << ShellQuote(cmd_buf) << "\n";
         }
         if (effective_restat)
           out << " restat = 1\n";
         if (g_flags.emit_sandbox_disabled)
           out << " sandbox_disabled = true\n";
+        if (stable_rule) {
+          const std::string bytes = definition.str();
+          rule_definitions_[rule_name] = bytes;
+          destination << bytes;
+          // Replacing a numeric alias does not grow rules_. Capture the
+          // actual stable declaration so only build bytes enter the edge.
+          if (declared_rule)
+            *declared_rule = true;
+        }
       }
     }
 
     EmitBuild(nn, rule_name, use_local_pool || node->is_notparallel, out,
               edge_command, edge_depfile, script_path, proof_dependency,
-              output_metadata);
+              output_metadata, pinned_command);
+    if (emission_capture_)
+      emission_capture_->pinned_command = std::move(pinned_command);
   }
 
   std::string EscapeNinja(std::string_view s) const {
@@ -2038,11 +3295,18 @@ class NinjaGenerator {
   }
 
   const std::string& EscapeBuildTarget(Symbol s) const {
+    // Most graph paths need no rewriting. Their interned spelling already
+    // has the lifetime of this generator.
+    const auto& spelling = s.str();
+    if (!g_flags.import_root &&
+        (path_prefix_.empty() || !HasPrefix(spelling, path_prefix_)) &&
+        spelling.find_first_of("$: ") == std::string::npos)
+      return spelling;
     auto cached = escaped_targets_.find(s);
     if (cached != escaped_targets_.end())
       return cached->second;
     std::string absolute;
-    std::string_view path = s.str();
+    std::string_view path = spelling;
     if (g_flags.import_root) {
       if (imported_phony_aliases_.exists(s))
         absolute = ImportedPhonyAliasPath(s);
@@ -2071,7 +3335,7 @@ class NinjaGenerator {
            GraphDigest(target.str());
   }
 
-  std::string ImportSourceIdentity(const std::string& path) {
+  const std::string& ImportSourceIdentity(const std::string& path) {
     auto found = import_source_identities_.find(path);
     if (found != import_source_identities_.end())
       return found->second;
@@ -2082,23 +3346,11 @@ class NinjaGenerator {
   bool TryImport(const NinjaNode& nn, std::ostream& out) {
     COLLECT_STATS("recursive import preflight");
     const DepNode& node = *nn.node;
-    if (!preparing_imports_) {
-      auto found = prepared_imports_.find(node.output);
-      if (found == prepared_imports_.end() || found->second.empty())
-        return false;
-      out << found->second;
-      return true;
-    }
-    const bool allow_nested_import =
-        !g_flags.import_root ||
-        (g_flags.use_ninja_phony_output && g_flags.make_level < 32);
-    if (!g_flags.GraphOptimizationEnabled("recursive") ||
-        !allow_nested_import || g_flags.is_dry_run || nn.commands.size() != 1 ||
-        g_flags.is_touch || g_flags.is_question || g_flags.keep_going ||
-        g_flags.load_limit_set || g_flags.detect_depfiles || node.depfile_var ||
-        node.ninja_pool_var || node.is_notparallel || node.precious ||
-        !node.validations.empty() || !node.wait_groups.empty() ||
-        !node.DoubleColon().for_cmd.empty()) {
+    if (g_flags.is_dry_run || nn.commands.size() != 1 || g_flags.is_touch ||
+        g_flags.is_question || g_flags.keep_going || g_flags.load_limit_set ||
+        g_flags.detect_depfiles || node.depfile_var || node.ninja_pool_var ||
+        node.is_notparallel || node.precious || !node.validations.empty() ||
+        !node.wait_groups.empty() || !node.DoubleColon().for_cmd.empty()) {
       return false;
     }
     Command import_command = nn.commands.front();
@@ -2107,7 +3359,6 @@ class NinjaGenerator {
     // original recipe, so inspect that strict form for graph import instead
     // of the helper invocation.
     import_command.cmd = import_command.display_cmd;
-    import_command.runtime_sidecar.clear();
     if (!ResolveImportedCommandEnvironment(&import_command))
       return false;
     std::vector<std::string> arguments;
@@ -2115,48 +3366,39 @@ class NinjaGenerator {
       return false;
     if (getenv("KATI_IMPORT_SOURCE_DIRTY"))
       return false;
-    if (g_flags.import_root) {
+    auto object = [](const auto& values) -> std::string {
+      for (std::string_view value : values)
+        if (HasPrefix(value, "obj="))
+          return std::string(value.substr(4));
+      return {};
+    };
+    const std::string source_scope = object(arguments);
+    if (g_flags.import_root && g_flags.make_level >= 2 &&
+        source_scope == object(g_flags.cl_vars)) {
       std::string child_makefile;
       for (size_t i = 1; i + 1 < arguments.size(); ++i)
         if (arguments[i] == "-f") {
           AbsPath(arguments[i + 1], &child_makefile);
           break;
         }
-      std::string child_object;
-      for (const std::string& argument : arguments)
-        if (HasPrefix(argument, "obj=")) {
-          child_object = argument.substr(4);
-          break;
-        }
-      std::string current_object;
-      for (std::string_view variable : g_flags.cl_vars)
-        if (HasPrefix(variable, "obj=")) {
-          current_object = std::string(variable.substr(4));
-          break;
-        }
-      bool same_makefile = false;
+      // Same-file, same-obj recursion would duplicate the parent outputs.
       for (const char* makefile : g_flags.makefiles) {
         std::string current_makefile;
         AbsPath(makefile, &current_makefile);
-        same_makefile |=
-            !child_makefile.empty() && child_makefile == current_makefile;
+        if (!child_makefile.empty() && child_makefile == current_makefile)
+          return false;
       }
-      // Kbuild's top-level all target can recursively invoke the same
-      // Makefile and target. Importing that alias creates two Ninja rules for
-      // all and recursively repeats the same graph. Same-file recursion with
-      // a different obj= directory remains eligible for flattening.
-      if (same_makefile && child_object == current_object &&
-          g_flags.make_level >= 2)
-        return false;
     }
     std::string import_identity;
     // Imported Ninja files are immutable and may outlive the generator binary.
     // Keep their cache namespace versioned when output naming semantics change.
-    AppendGraphString("directory-marker-v5-kbuild-frontier", &import_identity);
+    AppendGraphString("directory-marker-v6-runtime-environment",
+                      &import_identity);
     AppendGraphString(GetFileIdentity(kati_binary_), &import_identity);
     AppendGraphString(node.output.str(), &import_identity);
     AppendGraphString(nn.commands.front().cmd, &import_identity);
     AppendGraphString(nn.commands.front().display_cmd, &import_identity);
+    AppendGraphString(nn.commands.front().runtime_identity, &import_identity);
     AppendGraphString(working_dir_, &import_identity);
     AppendGraphString(std::to_string(g_flags.num_jobs), &import_identity);
     AppendGraphString(std::to_string(g_flags.make_level), &import_identity);
@@ -2199,118 +3441,111 @@ class NinjaGenerator {
     if (!EnsureDirectory(directory))
       return false;
     const std::string gate = directory + "/entry";
-    std::string bytes;
     const std::string graph_path = directory + "/build.ninja";
-    std::string source_scope;
-    for (const std::string& argument : arguments) {
-      if (HasPrefix(argument, "obj=")) {
-        source_scope = argument.substr(4);
-        break;
-      }
-    }
-    std::string source_prefix = recursive_source_root_;
-    if (!source_scope.empty() && source_scope != ".") {
-      source_prefix += "/" + source_scope;
-      while (source_prefix.size() > recursive_source_root_.size() &&
-             source_prefix.back() == '/')
-        source_prefix.pop_back();
-      source_prefix.push_back('/');
-    }
+    const bool scoped = !source_scope.empty() && source_scope != ".";
     std::vector<std::string> scoped_sources;
-    if (!recursive_source_root_.empty()) {
-      for (Symbol input : recursive_source_inputs_) {
-        const std::string path(input.str());
-        if (source_scope.empty() || source_scope == "." ||
-            HasPrefix(path, source_prefix))
-          scoped_sources.push_back(path);
-      }
-    }
     if (kbuild_dependencies_.complete) {
       std::string scope = working_dir_;
-      if (!source_scope.empty() && source_scope != ".") {
+      if (scoped) {
         scope = source_scope.front() == '/' ? source_scope
                                             : scope + "/" + source_scope;
         NormalizePath(&scope);
       }
       scoped_sources = kbuild_dependencies_.Inputs(scope);
+    } else if (!recursive_source_root_.empty()) {
+      std::string prefix = recursive_source_root_ + "/" + source_scope;
+      while (prefix.size() > recursive_source_root_.size() &&
+             prefix.back() == '/')
+        prefix.pop_back();
+      prefix.push_back('/');
+      for (Symbol input : recursive_source_inputs_)
+        if (!scoped || HasPrefix(input.str(), prefix))
+          scoped_sources.emplace_back(input.str());
     }
-    bool cache_fresh = false;
     bool dynamic_import = false;
+    std::vector<std::string> outputs, sources, goals, phony_goals;
     const char* index_path = getenv("KATI_IMPORT_DEPENDENCY_INDEX");
     const std::string dependency_index = index_path ? index_path : "";
-    if (access(graph_path.c_str(), R_OK) == 0 &&
+    const std::string validation_path = directory + "/cache-validation";
+    auto load_manifest = [&](bool generated) {
+      std::string bytes;
+      if (!ReadGraphCache(directory + "/manifest", &bytes))
+        return false;
+      std::string validation;
+      const bool available =
+          generated || ReadGraphCache(validation_path, &validation);
+      outputs.clear();
+      sources.clear();
+      goals.clear();
+      phony_goals.clear();
+      std::string_view view(bytes);
+      bool matching_budget = false, valid = true;
+      while (!view.empty()) {
+        std::string_view kind, path;
+        if (!ConsumeGraphStringView(&view, &kind) ||
+            !ConsumeGraphStringView(&view, &path))
+          return false;
+        if (kind == "dynamic" && path == "1")
+          dynamic_import = true;
+        else if (kind == "jobs") {
+          if (matching_budget || path != std::to_string(g_flags.num_jobs))
+            valid = false;
+          matching_budget = true;
+        } else if (kind == "source")
+          sources.emplace_back(path);
+        else if (kind == "output")
+          outputs.emplace_back(path);
+        else if (kind == "goal" || kind == "phony-goal") {
+          goals.emplace_back(path);
+          if (kind == "phony-goal")
+            phony_goals.emplace_back(path);
+        } else
+          valid = false;
+      }
+      if (!matching_budget || !valid || !available)
+        return false;
+      std::string expected;
+      AppendGraphString("import-validation-v5", &expected);
+      AppendGraphString(dependency_index, &expected);
+      // Dynamic workers revalidate frontend inputs through their sealed stamp.
+      // Still require readable sources and the exact dependency index.
+      const bool stamp_only = !generated && dynamic_import;
+      std::unordered_set<std::string_view> validated;
+      auto add = [&](const std::string& path) {
+        const auto& identity = ImportSourceIdentity(path);
+        if (identity == "unreadable")
+          return false;
+        if (!stamp_only) {
+          AppendGraphString(path, &expected);
+          AppendGraphString(identity, &expected);
+        }
+        return true;
+      };
+      // Keep cached source order for the parent's dependency list.
+      std::vector<std::string> ordered;
+      if (!generated && !stamp_only)
+        ordered = sources;
+      auto& paths = generated || stamp_only ? sources : ordered;
+      if (!stamp_only)
+        std::sort(paths.begin(), paths.end());
+      for (const auto& path : paths) {
+        if (!add(path))
+          return false;
+        validated.insert(path);
+      }
+      for (const auto& path : scoped_sources)
+        if (validated.insert(path).second && !add(path))
+          return false;
+      if (generated)
+        return WriteGraphCache(validation_path, expected);
+      return stamp_only ? HasPrefix(validation, expected)
+                        : validation == expected;
+    };
+    const bool cache_fresh =
+        access(graph_path.c_str(), R_OK) == 0 &&
         access((directory + "/env.sh").c_str(), R_OK) == 0 &&
         access((directory + "/ninja.sh").c_str(), R_OK) == 0 &&
-        ReadGraphCache(directory + "/manifest", &bytes)) {
-      std::string validation;
-      const bool has_validation =
-          ReadGraphCache(directory + "/cache-validation", &validation);
-      std::string_view validation_view(validation);
-      std::string validation_version, validation_index;
-      const bool compatible_validation =
-          has_validation &&
-          ConsumeGraphString(&validation_view, &validation_version) &&
-          validation_version == "import-validation-v5" &&
-          ConsumeGraphString(&validation_view, &validation_index) &&
-          validation_index == dependency_index;
-      std::string_view cached_view(bytes);
-      bool valid_manifest = true;
-      bool matching_budget = false;
-      std::vector<std::string> cached_sources;
-      while (!cached_view.empty()) {
-        std::string kind, path;
-        if (!ConsumeGraphString(&cached_view, &kind) ||
-            !ConsumeGraphString(&cached_view, &path)) {
-          valid_manifest = false;
-          break;
-        }
-        if (kind == "dynamic" && path == "1") {
-          dynamic_import = true;
-        } else if (kind == "jobs") {
-          if (matching_budget || path != std::to_string(g_flags.num_jobs))
-            valid_manifest = false;
-          matching_budget = true;
-        } else if (kind == "source") {
-          cached_sources.push_back(path);
-        } else if (kind != "output" && kind != "goal" && kind != "phony-goal") {
-          valid_manifest = false;
-        }
-      }
-      std::sort(cached_sources.begin(), cached_sources.end());
-      std::string expected_validation;
-      AppendGraphString("import-validation-v5", &expected_validation);
-      AppendGraphString(dependency_index, &expected_validation);
-      std::unordered_set<std::string> validated_sources;
-      for (const std::string& path : cached_sources) {
-        const std::string identity = ImportSourceIdentity(path);
-        if (identity == "unreadable") {
-          valid_manifest = false;
-          break;
-        }
-        AppendGraphString(path, &expected_validation);
-        AppendGraphString(identity, &expected_validation);
-        validated_sources.insert(path);
-      }
-      for (const std::string& path : scoped_sources) {
-        if (!validated_sources.insert(path).second)
-          continue;
-        const std::string identity = ImportSourceIdentity(path);
-        if (identity == "unreadable") {
-          valid_manifest = false;
-          break;
-        }
-        AppendGraphString(path, &expected_validation);
-        AppendGraphString(identity, &expected_validation);
-      }
-      // Dynamic workers revalidate all frontend observations through their
-      // sealed stamp before reuse. Compiler input timestamps are Ninja work,
-      // not a reason to parse the child again. Bind reuse to the exact
-      // immutable ownership index so a changed dependency frontier still
-      // regenerates it.
-      cache_fresh = valid_manifest && matching_budget &&
-                    compatible_validation &&
-                    (dynamic_import || validation == expected_validation);
-    }
+        load_manifest(false);
     const bool generated_graph =
         !cache_fresh ||
         (dynamic_import &&
@@ -2318,31 +3553,55 @@ class NinjaGenerator {
     // Dynamic evaluation belongs after its parent's prerequisite recipes.
     // FORCE/no-op nodes remain eligible; generated-header producers retain
     // their ordinary recursive evaluation boundary.
-    bool allow_dynamic = kbuild_dependencies_.complete;
+    const bool runtime_environment = !import_command.runtime_sidecar.empty();
+    bool prerequisites_ready = true;
+    // The ownership check below needs the entire closure even when one
+    // prerequisite rules out dynamic evaluation.
     std::vector<const DepNode*> prerequisite_nodes;
-    for (const auto& dependency : node.deps)
-      prerequisite_nodes.push_back(dependency.second);
-    for (const auto& dependency : node.order_onlys)
-      prerequisite_nodes.push_back(dependency.second);
+    auto enqueue_inputs = [&](const DepNode& parent) {
+      for (const auto* inputs : {&parent.deps, &parent.order_onlys})
+        for (const auto& input : *inputs)
+          prerequisite_nodes.push_back(input.second);
+    };
+    enqueue_inputs(node);
     std::unordered_set<const DepNode*> checked_prerequisites;
-    while (allow_dynamic && !prerequisite_nodes.empty()) {
+    while (!prerequisite_nodes.empty()) {
       const DepNode* dependency = prerequisite_nodes.back();
       prerequisite_nodes.pop_back();
       if (!checked_prerequisites.insert(dependency).second)
         continue;
+      enqueue_inputs(*dependency);
+      if (!prerequisites_ready)
+        continue;
+      // A native build validates these identities before starting Ninja.
+      // An existing regular target with no inputs cannot run its recipe;
+      // certify its continued presence instead of treating a deferred export
+      // on that recipe as an unconditional prerequisite effect. Legacy raw
+      // graphs retain their ordinary recursive boundary without this check.
+      struct stat prerequisite_metadata;
+      if (g_flags.pinned_recipe_dispatch && !dependency->is_phony &&
+          !dependency->vpath_provider.IsValid() && dependency->deps.empty() &&
+          dependency->order_onlys.empty() && dependency->validations.empty() &&
+          dependency->implicit_outputs.empty() &&
+          dependency->DoubleColon().inputs.empty() &&
+          g_flags.what_if_files.empty() && g_flags.old_files.empty() &&
+          ObserveFile(dependency->output.c_str(), &prerequisite_metadata) &&
+          S_ISREG(prerequisite_metadata.st_mode)) {
+        MakefileCacheManager::Get().AddExtraFileDep(dependency->output.str());
+        continue;
+      }
       for (const auto& candidate : nodes_)
         if (candidate.node == dependency && !candidate.commands.empty())
           for (const auto& command : candidate.commands)
             if (command.cmd != ":" || !command.runtime_sidecar.empty() ||
                 command.echo || !command.environment.empty() ||
                 !command.unset_environment.empty())
-              allow_dynamic = false;
-      for (const auto& input : dependency->deps)
-        prerequisite_nodes.push_back(input.second);
-      for (const auto& input : dependency->order_onlys)
-        prerequisite_nodes.push_back(input.second);
+              prerequisites_ready = false;
     }
-    if (dynamic_import && !allow_dynamic)
+    const bool allow_dynamic =
+        kbuild_dependencies_.complete && prerequisites_ready;
+    if ((runtime_environment && !prerequisites_ready) ||
+        (dynamic_import && !allow_dynamic && !runtime_environment))
       return false;
     if (generated_graph) {
       const int import_status =
@@ -2351,75 +3610,17 @@ class NinjaGenerator {
       if (import_status != 0)
         return false;
       import_source_identities_.clear();
-      bytes.clear();
-      if (!ReadGraphCache(directory + "/manifest", &bytes))
+      if (!load_manifest(true))
         return false;
     }
-    if (bytes.empty()) {
+    if (goals.empty())
       return false;
-    }
-    std::string_view view(bytes);
-    std::vector<std::string> outputs, sources, goals, phony_goals;
-    bool matching_budget = false;
-    while (!view.empty()) {
-      std::string kind, path;
-      if (!ConsumeGraphString(&view, &kind) ||
-          !ConsumeGraphString(&view, &path))
-        return false;
-      if (kind == "dynamic" && path == "1") {
-        dynamic_import = true;
-        continue;
-      }
-      if (kind == "output")
-        outputs.push_back(path);
-      else if (kind == "source")
-        sources.push_back(path);
-      else if (kind == "goal")
-        goals.push_back(path);
-      else if (kind == "phony-goal") {
-        goals.push_back(path);
-        phony_goals.push_back(path);
-      } else if (kind == "jobs") {
-        if (matching_budget || path != std::to_string(g_flags.num_jobs))
-          return false;
-        matching_budget = true;
-      } else
-        return false;
-    }
-    if (generated_graph) {
-      std::sort(sources.begin(), sources.end());
-      std::string validation;
-      AppendGraphString("import-validation-v5", &validation);
-      AppendGraphString(dependency_index, &validation);
-      std::unordered_set<std::string> validated_sources;
-      for (const std::string& path : sources) {
-        const std::string identity = ImportSourceIdentity(path);
-        if (identity == "unreadable")
-          return false;
-        AppendGraphString(path, &validation);
-        AppendGraphString(identity, &validation);
-        validated_sources.insert(path);
-      }
-      for (const std::string& path : scoped_sources) {
-        if (!validated_sources.insert(path).second)
-          continue;
-        const std::string identity = ImportSourceIdentity(path);
-        if (identity == "unreadable")
-          return false;
-        AppendGraphString(path, &validation);
-        AppendGraphString(identity, &validation);
-      }
-      if (!WriteGraphCache(directory + "/cache-validation", validation))
-        return false;
-    }
-    if (goals.empty() || !matching_budget) {
-      return false;
-    }
     const std::string parent_alias = g_flags.import_root
                                          ? ImportedTargetPath(node.output)
                                          : std::string(node.output.str());
-    if (std::find(outputs.begin(), outputs.end(), parent_alias) !=
-            outputs.end() &&
+    const std::unordered_set<std::string_view> produced(outputs.begin(),
+                                                        outputs.end());
+    if (produced.count(parent_alias) &&
         (node.is_phony || goals.size() != 1 || goals.front() != parent_alias)) {
       // One spelling cannot be both a real child producer and a parent
       // completion alias for additional child goals. Preserve that boundary.
@@ -2430,7 +3631,6 @@ class NinjaGenerator {
     // aliases. Otherwise importing it creates a Ninja edge with an unknown
     // input (Kbuild has targets whose Make VPATH resolution happens only in
     // the recursive frontend).
-    std::unordered_set<std::string> produced(outputs.begin(), outputs.end());
     const std::string phony_prefix = directory + "/.phony/";
     for (const std::string& goal : goals) {
       std::string absolute_goal;
@@ -2514,7 +3714,7 @@ class NinjaGenerator {
         continue;
       std::string absolute;
       AbsPath(candidate.output.str(), &absolute);
-      if (std::find(outputs.begin(), outputs.end(), absolute) == outputs.end())
+      if (!produced.count(absolute))
         continue;
       const std::string alias = g_flags.import_root
                                     ? ImportedTargetPath(candidate.output)
@@ -2558,79 +3758,57 @@ class NinjaGenerator {
       }
       std::string canonical = std::string(resolved) + suffix;
       NormalizePath(&canonical);
+      const bool transfer = path == transferred_output;
+      auto claim = [&](const std::string& key) {
+        if (!reject_duplicate) {
+          ++parent_output_claim_counts_[key];
+          return true;
+        }
+        return claimed.insert(key).second &&
+               parent_output_claim_counts_[key] <=
+                   proxy_claims[key] + (transfer ? 1 : 0) &&
+               !imported_output_claims_.count(key);
+      };
       const std::string path_key = "path:" + canonical;
-      bool unique = claimed.insert(path_key).second;
-      const bool transfer = reject_duplicate && path == transferred_output;
-      if (!reject_duplicate)
-        ++parent_output_claim_counts_[path_key];
-      if (reject_duplicate)
-        unique &= (parent_output_claim_counts_[path_key] <=
-                   proxy_claims[path_key] + (transfer ? 1 : 0)) &&
-                  !imported_output_claims_.count(path_key);
+      bool unique = claim(path_key);
       struct stat metadata;
-      if (stat(path.c_str(), &metadata) == 0 && S_ISREG(metadata.st_mode)) {
-        const std::string inode_key =
-            "inode:" + std::to_string(metadata.st_dev) + ":" +
-            std::to_string(metadata.st_ino);
-        unique &= claimed.insert(inode_key).second;
-        if (!reject_duplicate)
-          ++parent_output_claim_counts_[inode_key];
-        if (reject_duplicate)
-          unique &= (parent_output_claim_counts_[inode_key] <=
-                     proxy_claims[inode_key] + (transfer ? 1 : 0)) &&
-                    !imported_output_claims_.count(inode_key);
-      }
-      if (!unique && reject_duplicate)
+      if (stat(path.c_str(), &metadata) == 0 && S_ISREG(metadata.st_mode))
+        unique &= claim("inode:" + std::to_string(metadata.st_dev) + ":" +
+                        std::to_string(metadata.st_ino));
+      if (!unique)
         LOG_STAT(
             "import ownership collision: %s (parents=%zu proxies=%zu "
             "imported=%zu)",
             path.c_str(), parent_output_claim_counts_[path_key],
             proxy_claims[path_key], imported_output_claims_.count(path_key));
-      return unique || !reject_duplicate;
+      return unique;
     };
     const bool allow_filesystem_aliases = g_flags.use_ninja_phony_output;
     if (!parent_output_claims_ready_) {
-      for (const NinjaNode& other : nodes_) {
+      auto parent = [&](Symbol output) {
         std::string absolute;
-        AbsPath(other.node->output.str(), &absolute);
-        if (!allow_filesystem_aliases && !unambiguous_output(absolute))
+        AbsPath(output.str(), &absolute);
+        return (allow_filesystem_aliases || unambiguous_output(absolute)) &&
+               claim_output(absolute, false);
+      };
+      for (const NinjaNode& other : nodes_) {
+        if (!parent(other.node->output))
           return false;
-        if (!claim_output(absolute, false))
-          return false;
-        for (Symbol output : other.node->implicit_outputs) {
-          AbsPath(output.str(), &absolute);
-          if (!allow_filesystem_aliases && !unambiguous_output(absolute))
+        for (Symbol output : other.node->implicit_outputs)
+          if (!parent(output))
             return false;
-          if (!claim_output(absolute, false))
-            return false;
-        }
       }
-      claimed.clear();
       parent_output_claims_ready_ = true;
     }
     for (const auto& output : outputs)
       if ((!allow_filesystem_aliases && !unambiguous_output(output)) ||
           !claim_output(output, true))
         return false;
-    std::vector<const DepNode*> pending;
-    for (const auto& input : node.deps)
-      pending.push_back(input.second);
-    for (const auto& input : node.order_onlys)
-      pending.push_back(input.second);
-    std::unordered_set<const DepNode*> visited;
-    while (!pending.empty()) {
-      const DepNode* input = pending.back();
-      pending.pop_back();
-      if (!visited.insert(input).second)
-        continue;
+    for (const DepNode* input : checked_prerequisites) {
       std::string absolute;
       AbsPath(input->output.str(), &absolute);
-      if (std::find(outputs.begin(), outputs.end(), absolute) != outputs.end())
+      if (produced.count(absolute))
         return false;
-      for (const auto& dependency : input->deps)
-        pending.push_back(dependency.second);
-      for (const auto& dependency : input->order_onlys)
-        pending.push_back(dependency.second);
     }
     for (const auto& output : outputs)
       imported_outputs_.insert(output);
@@ -2646,11 +3824,8 @@ class NinjaGenerator {
         out << ' ' << EscapeBuildTarget(input.first);
     }
     out << "\nsubninja " << EscapeNinja(directory + "/build.ninja") << "\n";
-    const std::string node_output = g_flags.import_root
-                                        ? ImportedTargetPath(node.output)
-                                        : std::string(node.output.str());
     const bool goal_is_node_output =
-        std::find(goals.begin(), goals.end(), node_output) != goals.end();
+        std::find(goals.begin(), goals.end(), parent_alias) != goals.end();
     // The imported graph already defines its requested root goal. Re-emitting
     // that goal as an alias creates duplicate Ninja outputs (common for
     // recursive Kbuild invocations whose goal is literally `all`).
@@ -2664,8 +3839,8 @@ class NinjaGenerator {
       if (node.is_phony && g_flags.use_ninja_phony_output)
         out << " phony_output = true\n";
     }
-    for (const auto& source : sources)
-      import_inputs_.push_back(source);
+    for (auto& source : sources)
+      import_inputs_.push_back(std::move(source));
     import_artifacts_.push_back(directory + "/build.ninja");
     import_artifacts_.push_back(directory + "/env.sh");
     import_artifacts_.push_back(directory + "/ninja.sh");
@@ -2681,25 +3856,21 @@ class NinjaGenerator {
   }
 
   void PrepareImports() {
-    const bool aggressive_recursive_import =
-        g_flags.use_ninja_phony_output &&
-        g_flags.GraphOptimizationEnabled("recursive") &&
-        g_flags.make_level < 32;
-    if (!g_flags.GraphOptimizationEnabled("recursive") ||
-        (g_flags.import_root && !aggressive_recursive_import) ||
-        (!cycle_edges_.empty() && !aggressive_recursive_import) ||
-        (MakefileCacheManager::Get().has_observable_evaluation() &&
-         !aggressive_recursive_import))
+    // Terminal packets retain ordinary recursive recipe execution. Import
+    // graph rewriting cannot inspect an omitted interior pointer graph.
+    if (graph_capsule::Enabled())
       return;
-    for (const CommandResult* command : GetShellCommandResults())
-      if (command->op == CommandOp::SHELL || command->op == CommandOp::WRITE ||
-          command->op == CommandOp::APPEND) {
-        if (aggressive_recursive_import)
-          continue;
+    if (!g_flags.GraphOptimizationEnabled("recursive"))
+      return;
+    if (!g_flags.use_ninja_phony_output || g_flags.make_level >= 32) {
+      if (g_flags.import_root || !cycle_edges_.empty() ||
+          MakefileCacheManager::Get().has_observable_evaluation())
         return;
-      }
-    preparing_imports_ = true;
-    bool valid = true;
+      for (const CommandResult* command : GetShellCommandResults())
+        if (command->op == CommandOp::SHELL ||
+            command->op == CommandOp::WRITE || command->op == CommandOp::APPEND)
+          return;
+    }
     for (const NinjaNode& nn : nodes_) {
       bool recursive = false;
       for (const Command& command : nn.commands)
@@ -2707,28 +3878,18 @@ class NinjaGenerator {
       if (!recursive)
         continue;
       std::ostringstream fragment;
-      if (!TryImport(nn, fragment)) {
-        if (!g_flags.import_root) {
-          valid = false;
-          break;
-        }
-        // Preserve this command as an ordinary recipe while retaining
-        // independent imports. Output ownership is checked against the full
-        // parent graph before an import is committed, so partial import is
-        // safe and avoids a single unusual recursive target disabling all
-        // other imports.
-        continue;
+      if (TryImport(nn, fragment)) {
+        prepared_imports_[nn.node->output] = fragment.str();
+      } else if (!g_flags.import_root) {
+        // Nested graphs may retain independent imports. The top-level
+        // graph must fall back as a unit.
+        prepared_imports_.clear();
+        imported_outputs_.clear();
+        imported_output_claims_.clear();
+        imported_proxy_outputs_.clear();
+        LOG_STAT("recursive import: conservative graph-wide fallback");
+        return;
       }
-      prepared_imports_[nn.node->output] = fragment.str();
-    }
-    preparing_imports_ = false;
-    if (!valid) {
-      prepared_imports_.clear();
-      imported_outputs_.clear();
-      imported_output_claims_.clear();
-      imported_proxy_outputs_.clear();
-      LOG_STAT("recursive import: conservative graph-wide fallback");
-      return;
     }
     for (const auto& child : prepared_imports_)
       LOG_STAT("imported child graph: %s", child.first.c_str());
@@ -2741,7 +3902,8 @@ class NinjaGenerator {
       MakefileCacheManager::Get().AddGeneratedGraphDep(artifact);
   }
 
-  bool IsExistingDirectoryAlias(Symbol dependency) const {
+  bool IsExistingDirectoryAlias(Symbol dependency,
+                                bool preflight = false) const {
     std::string_view path = dependency.str();
     if (path.empty() || path.back() != '/')
       return false;
@@ -2752,9 +3914,13 @@ class NinjaGenerator {
     // ".", still retain their timestamp and producer dependencies.
     while (!path.empty() && path.back() == '/')
       path.remove_suffix(1);
+    if (path.empty())
+      return false;
+    // Preflight must not intern names before the ordinary emitter would.
+    const Symbol target = preflight ? FindSymbol(path) : EmissionIntern(path);
     struct stat st;
-    return !path.empty() && done_.exists(Intern(path)) &&
-           stat(dependency.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    return done_.exists(target) && stat(dependency.c_str(), &st) == 0 &&
+           S_ISDIR(st.st_mode);
   }
 
   std::string KbuildDependencyScope() const {
@@ -2965,10 +4131,11 @@ class NinjaGenerator {
                  const std::string& edge_depfile,
                  const std::string& script_path,
                  const std::string& intermediate_proof,
-                 OutputMetadata& output_metadata) {
+                 OutputMetadata& output_metadata,
+                 const std::string& pinned_command) {
     const DepNode* node = nn.node;
     const bool directory_output =
-        node->output == Intern(".") ||
+        node->output == EmissionIntern(".") ||
         (!node->output.str().empty() && node->output.str().back() == '/') ||
         output_metadata.IsDirectory();
     std::string directory_marker;
@@ -2996,9 +4163,9 @@ class NinjaGenerator {
         directory_marker += "0123456789abcdef"[c & 15];
       }
     }
-    std::string target = EscapeBuildTarget(directory_output || precious_output
-                                               ? Intern(directory_marker)
-                                               : node->output);
+    const std::string& target = EscapeBuildTarget(
+        directory_output || precious_output ? EmissionIntern(directory_marker)
+                                            : node->output);
     out << "build " << target;
     if (!node->implicit_outputs.empty()) {
       out << " |";
@@ -3007,21 +4174,16 @@ class NinjaGenerator {
       }
     }
     out << ": " << rule_name;
-    std::vector<Symbol> order_onlys;
     if (node->is_phony) {
-      out << ' ' << EscapeBuildTarget(Intern("_kati_always_build_"));
+      out << ' ' << EscapeBuildTarget(EmissionIntern("_kati_always_build_"));
     }
     // Normal phony prerequisites must continue to invalidate their consumers.
     // Explicit order-only edges and .KATI_RESTAT express the cases that can
     // safely prune work; the spelling of a target does not establish that.
     out << NormalDependencyFragment(node);
-    const std::string_view output_name = node->output.str();
-    const size_t output_slash = output_name.rfind('/');
-    const std::string_view output_base = output_name.substr(
-        output_slash == std::string_view::npos ? 0 : output_slash + 1);
-    const bool recursive_archive = HasSuffix(output_base, ".a");
     if (recursive_source_group_.IsValid() && !nn.commands.empty() &&
-        (node->output == Intern(".") || recursive_archive))
+        (node->output == EmissionIntern(".") ||
+         HasSuffix(node->output.str(), ".a")))
       out << ' ' << EscapeBuildTarget(recursive_source_group_);
     if (node->vpath_provider.IsValid() && !node->is_phony)
       out << " " << EscapeBuildTarget(node->vpath_provider);
@@ -3031,7 +4193,7 @@ class NinjaGenerator {
       if (!has_implicit_inputs)
         out << " |";
       has_implicit_inputs = true;
-      out << " " << EscapeBuildTarget(Intern(path));
+      out << " " << EscapeBuildTarget(EmissionIntern(path));
     };
     if (!nn.commands.empty() &&
         std::find(node->DoubleColon().has_prerequisites.begin(),
@@ -3063,14 +4225,14 @@ class NinjaGenerator {
       if (!has_order_only)
         out << " ||";
       has_order_only = true;
-      out << " " << EscapeBuildTarget(Intern(command.runtime_sidecar)) << " "
-          << EscapeBuildTarget(Intern(command.runtime_context));
+      out << " " << EscapeBuildTarget(EmissionIntern(command.runtime_sidecar))
+          << " " << EscapeBuildTarget(EmissionIntern(command.runtime_context));
     }
     if (!nn.commands.empty() && !env_snapshot_.empty()) {
       if (!has_order_only)
         out << " ||";
       has_order_only = true;
-      out << " " << EscapeBuildTarget(Intern(env_snapshot_));
+      out << " " << EscapeBuildTarget(EmissionIntern(env_snapshot_));
     }
     if (g_flags.import_gate && rule_name != "phony") {
       if (!has_order_only)
@@ -3096,7 +4258,7 @@ class NinjaGenerator {
     // directory as a phony alias.
     if (directory_output || precious_output) {
       out << "build " << EscapeBuildTarget(node->output) << ": phony "
-          << EscapeBuildTarget(Intern(directory_marker)) << "\n";
+          << EscapeBuildTarget(EmissionIntern(directory_marker)) << "\n";
     }
 
     std::string pool;
@@ -3124,7 +4286,17 @@ class NinjaGenerator {
       }
     }
     if (!edge_command.empty()) {
-      out << " omktr_command = " << edge_command << "\n";
+      const std::string binding = " omktr_command = " + edge_command + "\n";
+      if (!pinned_command.empty()) {
+        const auto position = out.tellp();
+        if (position < 0)
+          ERROR("cannot record pinned recipe binding");
+        auto& replacements = emission_capture_ ? emission_capture_->replacements
+                                               : pinned_replacements_;
+        replacements.push_back({static_cast<size_t>(position), binding.size(),
+                                " omktr_command = " + pinned_command + "\n"});
+      }
+      out << binding;
 
       if (!edge_depfile.empty())
         out << " omktr_depfile = " << EscapeNinja(edge_depfile) << "\n";
@@ -3132,9 +4304,17 @@ class NinjaGenerator {
   }
 
   const std::string& NormalDependencyFragment(const DepNode* node) {
+    if (node->deps.empty()) {
+      uncached_fragment_.clear();
+      return uncached_fragment_;
+    }
     size_t hash = node->deps.size();
-    bool cacheable = cycle_edges_.empty();
+    // Formatting one prerequisite uses the existing escaped target and a
+    // short prefix. A second cache would retain an entry for each unique leaf.
+    bool cacheable = node->deps.size() > 1 && cycle_edges_.empty();
     for (const auto& edge : node->deps) {
+      if (!cacheable)
+        break;
       hash ^= std::hash<Symbol>()(edge.first) + size_t(0x9e3779b9) +
               (hash << 6) + (hash >> 2);
       const std::string_view path = edge.first.str();
@@ -3197,6 +4377,35 @@ class NinjaGenerator {
 
   static std::string GetEnvScriptFilename() { return GetFilename("env%s.sh"); }
 
+  static std::string PinnedGraphFilename() {
+    return GetFilename("build%s.pinned.ninja");
+  }
+
+  void GeneratePinnedGraph() {
+    std::ifstream input(GetNinjaFilename(), std::ios::binary | std::ios::ate);
+    const auto length = input.tellg();
+    if (length < 0 || !input.seekg(0))
+      ERROR("cannot read public graph for pinned recipes");
+    std::string bytes(static_cast<size_t>(length), '\0');
+    if (!input.read(bytes.data(), length) || input.peek() != EOF || input.bad())
+      ERROR("cannot read public graph for pinned recipes");
+    std::ofstream output(PinnedGraphFilename(), std::ios::binary);
+    size_t copied = 0;
+    for (const auto& replacement : pinned_replacements_) {
+      if (replacement.offset < copied || replacement.offset > bytes.size() ||
+          replacement.length > bytes.size() - replacement.offset)
+        ERROR("invalid pinned recipe binding range");
+      output.write(bytes.data() + copied, replacement.offset - copied);
+      output << replacement.text;
+      copied = replacement.offset + replacement.length;
+    }
+    output.write(bytes.data() + copied, bytes.size() - copied);
+    output.close();
+    if (!output)
+      ERROR("cannot publish private pinned recipe graph");
+    MakefileCacheManager::Get().AddGeneratedGraphDep(PinnedGraphFilename());
+  }
+
   void PrintStats() const {
     size_t dependency_edges = 0;
     size_t recipe_nodes = 0;
@@ -3220,12 +4429,10 @@ class NinjaGenerator {
       if (!visiting.insert(node->output).second)
         return 0;
       size_t depth = 1;
-      for (const auto& dependency : node->deps)
-        depth = std::max(depth, 1 + self(self, dependency.second));
-      for (const auto& dependency : node->order_onlys)
-        depth = std::max(depth, 1 + self(self, dependency.second));
-      for (const auto& dependency : node->validations)
-        depth = std::max(depth, 1 + self(self, dependency.second));
+      for (const auto* edges :
+           {&node->deps, &node->order_onlys, &node->validations})
+        for (const auto& dependency : *edges)
+          depth = std::max(depth, 1 + self(self, dependency.second));
       visiting.erase(node->output);
       depths.emplace(node->output, depth);
       return depth;
@@ -3233,6 +4440,8 @@ class NinjaGenerator {
 
     for (const NinjaNode& ninja_node : nodes_) {
       const DepNode* node = ninja_node.node;
+      if (!node)
+        continue;
       const size_t dependencies = node->deps.size() + node->order_onlys.size() +
                                   node->validations.size();
       dependency_edges += dependencies;
@@ -3270,9 +4479,19 @@ class NinjaGenerator {
   }
 
   void EmitSourceDependencyGroups(std::ostream& out) {
+    // Consumer-dependent groups would rename unchanged packet inputs when an
+    // unrelated target is inserted. Packets keep the explicit source edges.
+    if (graph_capsule::Enabled())
+      return;
     // Factor headers with exactly the same consumers. This preserves every
     // dependency without relying on textual order in compiler depfiles.
-    std::unordered_map<Symbol, std::vector<size_t>> consumers;
+    // Single-consumer sources never form a group. Allocate the list only
+    // on the second distinct consumer.
+    struct Consumers {
+      size_t first;
+      std::vector<size_t> shared;
+    };
+    std::unordered_map<Symbol, Consumers> consumers;
     for (size_t i = 0; i < nodes_.size(); ++i) {
       const DepNode* node = nodes_[i].node;
       for (const auto& edge : node->deps) {
@@ -3282,15 +4501,20 @@ class NinjaGenerator {
             IsCycleEdge(node->output, edge.first) ||
             IsExistingDirectoryAlias(edge.first))
           continue;
-        auto& parents = consumers[edge.first];
-        if (parents.empty() || parents.back() != i)
-          parents.push_back(i);
+        auto& parents =
+            consumers.try_emplace(edge.first, Consumers{i, {}}).first->second;
+        if (parents.first == i)
+          continue;
+        if (parents.shared.empty())
+          parents.shared.push_back(parents.first);
+        if (parents.shared.back() != i)
+          parents.shared.push_back(i);
       }
     }
     std::map<std::vector<size_t>, std::vector<Symbol>> groups;
-    for (auto& entry : consumers)
-      if (entry.second.size() > 1)
-        groups[std::move(entry.second)].push_back(entry.first);
+    for (auto& [source, parents] : consumers)
+      if (!parents.shared.empty())
+        groups[std::move(parents.shared)].push_back(source);
     std::unordered_set<Symbol> group_names;
     for (auto& group : groups) {
       auto& inputs = group.second;
@@ -3299,8 +4523,10 @@ class NinjaGenerator {
       std::sort(inputs.begin(), inputs.end(),
                 [](Symbol a, Symbol b) { return a.str() < b.str(); });
       std::string key;
-      for (Symbol input : inputs)
-        key += " " + EscapeBuildTarget(input);
+      for (Symbol input : inputs) {
+        key += ' ';
+        key += EscapeBuildTarget(input);
+      }
       std::string name = GetFilename(".kati_deps-") + GraphDigest(key);
       while (done_.exists(Intern(name)) || group_names.count(Intern(name)))
         name += "_";
@@ -3364,8 +4590,12 @@ class NinjaGenerator {
 
       if (!g_flags.use_ninja_phony_output ||
           std::any_of(nodes_.begin(), nodes_.end(),
-                      [](const NinjaNode& nn) { return nn.node->is_phony; }) ||
+                      [](const NinjaNode& nn) {
+                        return nn.node && nn.node->is_phony;
+                      }) ||
           std::any_of(nodes_.begin(), nodes_.end(), [](const NinjaNode& node) {
+            if (!node.node)
+              return false;
             const auto& groups = node.node->DoubleColon().has_prerequisites;
             return std::find(groups.begin(), groups.end(), false) !=
                    groups.end();
@@ -3378,21 +4608,39 @@ class NinjaGenerator {
     if (!g_flags.generate_empty_ninja) {
       SymbolSet outputs;
       for (const auto& node : nodes_) {
-        outputs.insert(node.node->output);
-        for (Symbol output : node.node->implicit_outputs)
-          outputs.insert(output);
+        if (node.node) {
+          outputs.insert(node.node->output);
+          for (Symbol output : node.node->implicit_outputs)
+            outputs.insert(output);
+        }
+        const auto* record =
+            node.capsule ? node.capsule->record.get() : nullptr;
+        if (record)
+          for (const auto& producer : record->producers)
+            if (producer.flags[0] == '1') {
+              const Symbol output = FindSymbol(producer.names[0]);
+              CHECK(output.IsValid());
+              outputs.insert(output);
+            }
       }
       SymbolSet providers;
-      for (const auto& node : nodes_) {
-        Symbol provider = node.node->vpath_provider;
-        if (!provider.IsValid() || node.node->is_phony ||
-            outputs.exists(provider) || providers.exists(provider))
-          continue;
+      auto emit_provider = [&](Symbol provider, bool phony) {
+        if (!provider.IsValid() || phony || outputs.exists(provider) ||
+            providers.exists(provider))
+          return;
         providers.insert(provider);
-        // A provider is optional once a recipe has produced a local file.
-        // A phony leaf preserves its real timestamp while it exists and
-        // lets the output's runtime guard handle disappearance safely.
         out << "build " << EscapeBuildTarget(provider) << ": phony\n\n";
+      };
+      for (const auto& node : nodes_) {
+        if (node.node)
+          emit_provider(node.node->vpath_provider, node.node->is_phony);
+        const auto* record =
+            node.capsule ? node.capsule->record.get() : nullptr;
+        if (record)
+          for (const auto& producer : record->producers)
+            if (!producer.names[2].empty())
+              emit_provider(FindSymbol(producer.names[2]),
+                            producer.flags[3] == '1');
       }
       EmitSourceDependencyGroups(out);
       if (recursive_source_group_.IsValid()) {
@@ -3403,8 +4651,54 @@ class NinjaGenerator {
             out << ' ' << EscapeBuildTarget(input);
         out << "\n\n";
       }
-      for (const auto& node : nodes_) {
-        EmitNode(node, out);
+      for (const auto& node : nodes_)
+        if (node.capsule || node.aggregate)
+          for (const auto& fragment : node.capsule ? node.capsule->fragments
+                                                   : node.aggregate->fragments)
+            if (!fragment->rule_key.empty())
+              CHECK(emission_rule_names_.Reserve(fragment->rule_name,
+                                                 fragment->rule_key));
+      const auto shard_directory = GenerationStagingDirectory();
+      const bool shard_candidate =
+          g_flags.emission_shards && OwnedEmissionGraphSupported() &&
+          !g_flags.import_root && !use_pinned_recipes_ &&
+          !shard_directory.empty() &&
+          shard_directory.find_first_of("\r\n") == std::string::npos;
+      auto shard_charge =
+          shard_candidate ? ReserveGenerationEmissionStaging() : nullptr;
+      // Import preflight and runtime context collection have consumed the
+      // commands. Each emitted node can give up its command storage once the
+      // graph statistics no longer need it.
+      auto emit = [&](NinjaNode& node, std::ostream& output) {
+        EmitNode(node, output);
+        if (!g_flags.ninja_stats)
+          std::vector<Command>().swap(node.commands);
+      };
+      if (shard_charge) {
+        EmissionShards shards(out, EscapeNinja(shard_directory),
+                              std::move(shard_charge));
+        emission_shards_ = &shards;
+        for (auto& node : nodes_) {
+          std::ostringstream ordinary;
+          emission_inline_ = &ordinary;
+          emit(node, ordinary);
+          const auto bytes = ordinary.str();
+          if (!bytes.empty()) {
+            const std::string_view producer =
+                node.node ? node.node->output.str()
+                : node.aggregate && node.aggregate->snapshot
+                    ? capsule_arena::NodeView(node.aggregate->snapshot_root)
+                          .name(0)
+                    : capsule_arena::NodeView(node.graph).name(0);
+            shards.Add(producer, {}, bytes);
+          }
+        }
+        emission_inline_ = nullptr;
+        emission_shards_ = nullptr;
+        shards.Finish();
+      } else {
+        for (auto& node : nodes_)
+          emit(node, out);
       }
       if (!intermediate_proof_nodes_.empty()) {
         std::string states, previous;
@@ -3435,6 +4729,8 @@ class NinjaGenerator {
       std::unordered_set<Symbol> seen_intermediates;
       for (const NinjaNode& ninja_node : nodes_) {
         const DepNode* node = ninja_node.node;
+        if (!node)
+          continue;
         if (node->intermediate &&
             seen_intermediates.insert(node->output).second)
           intermediate_outputs.push_back(node->output);
@@ -3460,6 +4756,9 @@ class NinjaGenerator {
 
     if (g_flags.ninja_stats)
       PrintStats();
+    if (g_flags.ninja_stats || g_flags.generate_empty_ninja)
+      for (auto& node : nodes_)
+        std::vector<Command>().swap(node.commands);
 
     SymbolSet used_env_vars(Vars::used_env_vars());
     // PATH changes $(shell).
@@ -3522,6 +4821,9 @@ class NinjaGenerator {
           symbol.str() == "KATI_NINJA_LOAD_STATE" ||
           symbol.str() == "KATI_NINJA_RECURSION_STATE")
         continue;
+      if (symbol.str() == "OMKTR_RECIPE_AUTHORITY_PATH" ||
+          symbol.str() == "OMKTR_RECIPE_AUTHORITY_ID")
+        continue;
       if (symbol.str() == "KATI_RECIPE_ADMISSION_FD")
         continue;
       if (!IsShellIdentifier(symbol.str())) {
@@ -3531,6 +4833,8 @@ class NinjaGenerator {
       emitted_exports.insert(symbol.str());
 
       if (is_exported) {
+        if (DeferMakeExport(ev_, symbol))
+          continue;
         std::string val = ev_->EvalVar(symbol);
         launch.exports.emplace_back(symbol.str(), val);
         const std::string quoted_symbol = ShellQuote(symbol.str());
@@ -3595,6 +4899,7 @@ class NinjaGenerator {
       ERROR("cannot create environment object directory");
     const std::string snapshot = PublishGraphObject(
         object_directory + "/env-" + GraphDigest(env_bytes), env_bytes, true);
+    env_bytes_ = std::move(env_bytes);
     AbsPath(snapshot, &env_snapshot_);
     // Every recipe changes to working_dir_ before loading this object, even
     // when a saved/raw graph is invoked from elsewhere. Keep absolute paths
@@ -3619,7 +4924,8 @@ class NinjaGenerator {
     launch.load = g_flags.load_limit < 0 ? std::string()
                                          : g_flags.LoadLimitOption().substr(2);
     launch.ninja = OMKTR_NINJA_EXECUTABLE;
-    launch.graph = std::string(Basename(GetNinjaFilename()));
+    launch.graph = std::string(Basename(
+        use_pinned_recipes_ ? PinnedGraphFilename() : GetNinjaFilename()));
     launch.public_graph =
         std::string(g_flags.ninja_dir ? g_flags.ninja_dir : ".") + "/build" +
         (g_flags.ninja_suffix ? g_flags.ninja_suffix : "") + ".ninja";
@@ -3657,14 +4963,12 @@ class NinjaGenerator {
   }
 
   void GenerateStamp(const std::string& orig_args) {
+    PublishVpathRegenProof();
     std::unordered_set<std::string> makefiles;
     MakefileCacheManager::Get().GetAllFilenames(&makefiles);
     const std::vector<std::string> metadata_paths(makefiles.begin(),
                                                   makefiles.end());
     const auto metadata = StatFiles(metadata_paths);
-    std::unordered_map<std::string, std::string> metadata_identities;
-    for (size_t i = 0; i < metadata_paths.size(); ++i)
-      metadata_identities.emplace(metadata_paths[i], metadata[i].Identity());
     std::unordered_set<std::string> generated_directories;
     auto add_generated_directory = [&](std::string directory) {
       if (directory.empty())
@@ -3678,18 +4982,22 @@ class NinjaGenerator {
       generated_directories.insert(std::move(absolute));
     };
     for (const NinjaNode& nn : nodes_) {
-      const std::string output = nn.node->output.str();
+      const std::string_view output =
+          nn.node ? std::string_view(nn.node->output.str())
+          : nn.aggregate && nn.aggregate->snapshot
+              ? capsule_arena::NodeView(nn.aggregate->snapshot_root).name(0)
+              : capsule_arena::NodeView(nn.graph).name(0);
       if (!output.empty() && output.back() == '/')
-        add_generated_directory(output);
+        add_generated_directory(std::string(output));
       const size_t marker = output.find("/.kati-directory-marker");
-      if (marker != std::string::npos)
-        add_generated_directory(output.substr(0, marker + 1));
+      if (marker != std::string_view::npos)
+        add_generated_directory(std::string(output.substr(0, marker + 1)));
     }
     auto is_generated_directory_dep = [&](const std::string& path) {
-      std::string directory = path;
-      if (directory.empty() || directory.back() != '/')
-        directory += '/';
-      return generated_directories.count(directory) != 0;
+      if (generated_directories.empty())
+        return false;
+      return generated_directories.count(
+                 !path.empty() && path.back() == '/' ? path : path + "/") != 0;
     };
     int evaluation = (MakefileCacheManager::Get().requires_evaluation() ||
                       HasInconsistentGlobObservations())
@@ -3701,38 +5009,48 @@ class NinjaGenerator {
     for (const CommandResult* command : GetShellCommandResults())
       if (command->op == CommandOp::WRITE || command->op == CommandOp::APPEND)
         evaluation = 1;
-    if (!evaluation && MakefileCacheManager::Get().includes_certified()) {
+    // Ninja owns compiler depfiles unless also parsed as makefiles. Generated
+    // directory mtimes change during the build. Keep the same ordered inputs
+    // for both records, with independent content reads in each pass.
+    struct StampInput {
+      const std::string& path;
+      std::string identity;
+      bool generated, content, include_content;
+    };
+    std::vector<StampInput> inputs;
+    inputs.reserve(metadata_paths.size());
+    const auto& cache = MakefileCacheManager::Get();
+    for (size_t i = 0; i < metadata_paths.size(); ++i) {
+      const auto& path = metadata_paths[i];
+      const bool parsed = cache.IsParsedMakefile(path);
+      if ((ninja_depfiles_.count(path) && !parsed) ||
+          is_generated_directory_dep(path))
+        continue;
+      const bool generated = cache.IsGeneratedGraphDep(path);
+      const bool content = parsed || cache.IsContentFileDep(path);
+      inputs.push_back({path, metadata[i].Identity(), generated,
+                        content && !generated,
+                        content && !cache.IsIncludeFreshnessDep(path)});
+    }
+    auto content_pass = [&](bool StampInput::* select) {
+      std::vector<std::string> results(inputs.size());
+      VisitFileBatches(inputs.size(), [&](size_t start, size_t end) {
+        for (size_t i = start; i < end; ++i)
+          if (inputs[i].*select)
+            results[i] = GetFileContentIdentity(inputs[i].path);
+      });
+      return results;
+    };
+    if (!evaluation && cache.includes_certified()) {
+      const auto contents = content_pass(&StampInput::include_content);
       std::string proof;
       AppendGraphString(g_flags.GraphOptimizationIdentity(), &proof);
       AppendGraphString(orig_args, &proof);
-      // Generation artifacts are validated independently by the main stamp.
-      // Including them here makes the include proof self-invalidating whenever
-      // graph publication replaces build.ninja or its environment script.
-      auto record = [&](const std::string& path, bool parsed_makefile) {
-        AppendGraphString(path, &proof);
-        AppendGraphString(
-            parsed_makefile &&
-                    !MakefileCacheManager::Get().IsIncludeFreshnessDep(path)
-                ? GetFileContentIdentity(path)
-                : metadata_identities.at(path),
-            &proof);
-      };
-      for (const auto& path : makefiles) {
-        // Compiler depfiles are consumed by Ninja's depfile loader and can
-        // also be parsed as makefiles when the source Makefile includes them.
-        // Their contents are updated by the build itself, after this graph is
-        // published. Tracking them in the include proof makes every clean
-        // build force one redundant full Makefile evaluation on the next
-        // invocation. Ninja already validates their prerequisite contents.
-        // Directories that are also generated Ninja targets gain object
-        // files during the build. Their mtime is therefore not a useful
-        // Makefile input signal; actual included files and depfiles are
-        // tracked separately.
-        if ((!ninja_depfiles_.count(path) ||
-             MakefileCacheManager::Get().IsParsedMakefile(path)) &&
-            !is_generated_directory_dep(path))
-          record(path, MakefileCacheManager::Get().IsParsedMakefile(path) ||
-                           MakefileCacheManager::Get().IsContentFileDep(path));
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& input = inputs[i];
+        AppendGraphString(input.path, &proof);
+        AppendGraphString(input.include_content ? contents[i] : input.identity,
+                          &proof);
       }
       evaluation =
           WriteGraphCache(GetNinjaStampFilename() + ".includes", proof) ? 2 : 1;
@@ -3753,7 +5071,7 @@ class NinjaGenerator {
 
     size_t r = fwrite(&start_time_, sizeof(start_time_), 1, fp);
     CHECK(r == 1);
-    CHECK(fwrite("KAT6", 1, 4, fp) == 4);
+    CHECK(fwrite("KAT9", 1, 4, fp) == 4);
     DumpInt(fp, evaluation);
     // Generation artifacts certify acceptance, but are not Makefile inputs.
     // Keep their records separate so stamp inspection retains that contract.
@@ -3764,33 +5082,17 @@ class NinjaGenerator {
       DumpString(fp, artifact);
       DumpString(fp, GetFileIdentity(artifact));
     }
-    size_t stamp_file_count = 1;  // The Openmktr executable.
-    for (const std::string& makefile : makefiles)
-      if ((!ninja_depfiles_.count(makefile) ||
-           MakefileCacheManager::Get().IsParsedMakefile(makefile)) &&
-          !is_generated_directory_dep(makefile))
-        ++stamp_file_count;
-    DumpInt(fp, stamp_file_count);
+    DumpInt(fp, inputs.size() + 1);  // Include the Openmktr executable.
     DumpString(fp, kati_binary_);
     DumpString(fp, GetFileIdentity(kati_binary_));
-    for (const std::string& makefile : makefiles) {
-      // Ninja owns and validates compiler depfiles through its native depfile
-      // loader. They are outputs of the clean build and must not invalidate
-      // the Makefile regeneration stamp when first created.
-      if ((ninja_depfiles_.count(makefile) &&
-           !MakefileCacheManager::Get().IsParsedMakefile(makefile)) ||
-          is_generated_directory_dep(makefile))
-        continue;
-      DumpString(fp, makefile);
-      const bool generated =
-          MakefileCacheManager::Get().IsGeneratedGraphDep(makefile);
-      const bool parsed =
-          MakefileCacheManager::Get().IsParsedMakefile(makefile) ||
-          MakefileCacheManager::Get().IsContentFileDep(makefile);
-      const std::string identity =
-          generated ? "generated:" + metadata_identities.at(makefile)
-          : parsed  ? "content:" + GetFileContentIdentity(makefile)
-                    : metadata_identities.at(makefile);
+    const auto contents = content_pass(&StampInput::content);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const auto& input = inputs[i];
+      DumpString(fp, input.path);
+      const std::string identity = input.generated
+                                       ? "generated:" + input.identity
+                                   : input.content ? "content:" + contents[i]
+                                                   : input.identity;
       DumpString(fp, identity);
     }
 
@@ -3832,14 +5134,6 @@ class NinjaGenerator {
     DumpInt(fp, globs.size());
     for (const auto& [key, files] : globs) {
       DumpString(fp, key);
-#if 0
-      std::unordered_set<std::string> dirs;
-      GetReadDirs(p.first, files, &dirs);
-      DumpInt(fp, dirs.size());
-      for (const std::string& dir : dirs) {
-        DumpString(fp, dir);
-      }
-#endif
       DumpInt(fp, files.size());
       for (const std::string& file : files) {
         DumpString(fp, file);
@@ -3853,6 +5147,12 @@ class NinjaGenerator {
       DumpString(fp, cr->shell);
       DumpString(fp, cr->shellflag);
       DumpString(fp, cr->cmd);
+      for (const auto* entries : {&cr->environment, &cr->unset_environment}) {
+        DumpInt(fp, entries->size());
+        for (const std::string& value : *entries)
+          DumpString(fp, value);
+      }
+      DumpString(fp, cr->environment_observations);
       DumpString(fp, cr->result);
       DumpInt(fp, cr->status);
       DumpString(fp, cr->loc.filename ? cr->loc.filename : "");
@@ -3922,23 +5222,37 @@ class NinjaGenerator {
   std::string recursive_source_fingerprint_;
   bool recursive_sources_changed_ = false;
   Symbol recursive_source_group_;
-  bool preparing_imports_ = false;
   std::unordered_map<Symbol, std::string> prepared_imports_;
   std::vector<std::string> import_inputs_;
   std::vector<std::string> import_artifacts_;
   std::string workspace_recipe_dir_;
   std::string workspace_environment_;
-  std::string env_snapshot_;
+  std::string env_snapshot_, env_bytes_, launch_environment_id_;
   std::string generation_id_;
-  std::unordered_set<std::string> active_nodes_;
+  std::string pinned_recipes_;
+  size_t pinned_recipe_count_ = 0;
+  bool use_pinned_recipes_ = false;
+  bool pin_canonical_recipes_ = false;
+  std::vector<EmissionReplacement> pinned_replacements_;
+  SymbolSet active_nodes_;
   std::unordered_set<std::string> cycle_edges_;
+  bool emission_enabled_ = false;
+  EmissionRecord* emission_capture_ = nullptr;
+  EmissionShards* emission_shards_ = nullptr;
+  bool inline_recipe_authority_ = false;
+  std::ostringstream* emission_inline_ = nullptr;
+  EmissionCache emission_cache_;
+  EmissionRuleNames emission_rule_names_;
+  std::string emission_context_;
+  std::map<std::string, size_t> emission_counters_;
+  std::unordered_map<std::string, std::string> rule_definitions_;
   int rule_id_;
   bool input_manifest_dir_ready_ = false;
   std::unordered_map<std::string, std::string> rules_;
   const std::string shell_;
   const std::string shell_flags_;
   std::map<std::string, std::string> used_envs_;
-  const std::string kati_binary_;
+  const std::string kati_binary_, recipe_directory_;
   std::string working_dir_;
   std::string working_prefix_, environment_prefix_, quoted_binary_,
       ninja_binary_;
@@ -3971,7 +5285,6 @@ class NinjaGenerator {
   std::string intermediate_states_path_;
   std::vector<NinjaNode> nodes_;
   double runtime_recipe_seconds_ = 0;
-  double static_command_seconds_ = 0;
   size_t runtime_recipe_count_ = 0;
   RuntimeRecipeProfile runtime_recipe_profile_;
 
@@ -4001,4 +5314,482 @@ void GenerateNinja(const std::vector<NamedDepNode>& nodes,
                    double start_time) {
   NinjaGenerator ng(ev, start_time);
   ng.Generate(nodes, orig_args);
+}
+
+bool RetainedAggregatePlanCurrent(const AggregateResolvedRoot& root,
+                                  Evaluator* ev) {
+  return NinjaGenerator::ValidateAggregatePlan(root, ev);
+}
+
+static bool RetainedEmissionRecordCurrent(
+    const EmissionRecord& fragment,
+    std::string_view target,
+    const graph_capsule::ArenaGeneration& generation,
+    Evaluator* evaluator,
+    const EmissionPublication& recipe) {
+  if (fragment.target != target)
+    return false;
+  char cwd[PATH_MAX];
+  if (!getcwd(cwd, sizeof(cwd)))
+    return false;
+  graph_capsule::StaticLaunchEnvironment environment;
+  if (!graph_capsule::CurrentStaticLaunchEnvironment(
+          evaluator, NinjaGenerator::GetFilename(".omktr-objects"), cwd,
+          &environment) ||
+      !RetainedEnvironmentMatches(fragment, generation, environment.bytes,
+                                  environment.snapshot, environment.prefix,
+                                  environment.workspace_prefix))
+    return false;
+  if (fragment.publications.empty() && fragment.recipe_owner.empty())
+    return true;
+  const char* workspace = getenv("OMKTR_WORKSPACE_BUILD");
+  const std::string directory = NinjaGenerator::GetFilename(
+      workspace && *workspace ? ".recipes%s" : ".kati_recipes%s");
+  const std::unordered_set<std::string> occupied;
+  const std::string owner =
+      graph_capsule::ExpectedRetainedEmissionOwner(target, directory, occupied);
+  return graph_capsule::RetainedEmissionPublicationCurrent(fragment, recipe,
+                                                           owner, cwd);
+}
+
+static bool TakeEmissionBytes(std::string_view* actual,
+                              std::string_view expected) {
+  if (!HasPrefix(*actual, expected))
+    return false;
+  actual->remove_prefix(expected.size());
+  return true;
+}
+
+bool AggregateEmissionHeaderMatches(
+    const EmissionRecord& fragment,
+    std::string_view target,
+    const std::pmr::vector<capsule_arena::NodeView>& sources,
+    std::string_view snapshot_token) {
+  auto safe_name = [](std::string_view name) {
+    return !name.empty() && name != "." &&
+           name.find_first_not_of(
+               "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+               ".-") == name.npos;
+  };
+  if (!safe_name(target) || fragment.target != target ||
+      !safe_name(fragment.rule_name) || sources.empty() ||
+      snapshot_token.empty() || target.size() >= PATH_MAX ||
+      fragment.rule_name.size() >= PATH_MAX ||
+      snapshot_token.size() > EmissionCache::kRecordLimit - 5 ||
+      fragment.edge.size() > EmissionCache::kRecordLimit ||
+      fragment.rule.size() > EmissionCache::kRecordLimit)
+    return false;
+  std::string_view edge(fragment.edge), rule(fragment.rule);
+  if (!TakeEmissionBytes(&edge, "build ") ||
+      !TakeEmissionBytes(&edge, target) || !TakeEmissionBytes(&edge, ": ") ||
+      !TakeEmissionBytes(&edge, fragment.rule_name))
+    return false;
+  for (const auto& source : sources) {
+    const auto name = source.valid() ? source.name(0) : std::string_view();
+    if (!safe_name(name) || name.size() >= PATH_MAX ||
+        !TakeEmissionBytes(&edge, " ") || !TakeEmissionBytes(&edge, name))
+      return false;
+  }
+  return TakeEmissionBytes(&edge, " || ") &&
+         TakeEmissionBytes(&edge, snapshot_token) &&
+         TakeEmissionBytes(&edge, "\n") && TakeEmissionBytes(&rule, "rule ") &&
+         TakeEmissionBytes(&rule, fragment.rule_name) &&
+         TakeEmissionBytes(&rule, "\n");
+}
+
+bool RetainedAggregateEmissionCurrent(
+    const std::pmr::vector<std::shared_ptr<const EmissionRecord>>& fragments,
+    std::string_view target,
+    const std::pmr::vector<capsule_arena::NodeView>& sources,
+    const graph_capsule::ArenaGeneration& generation,
+    Evaluator* evaluator) {
+  if (fragments.size() != 1 || !fragments[0] || sources.empty())
+    return false;
+  const EmissionRecord& fragment = *fragments[0];
+  if (!fragment.depfiles.empty())
+    return false;
+  graph_capsule::StaticLaunchEnvironment launch;
+  if (!graph_capsule::DecodeStaticLaunchEnvironment(
+          generation.LaunchEnvironment(fragment.launch_environment_id),
+          &launch))
+    return false;
+  auto escape = [](std::string_view value) {
+    std::string result;
+    for (char c : value) {
+      if (c == '$' || c == ':' || c == ' ')
+        result += '$';
+      result += c;
+    }
+    return result;
+  };
+  char cwd[PATH_MAX];
+  if (!getcwd(cwd, sizeof(cwd)))
+    return false;
+  std::string snapshot = escape(launch.snapshot);
+  if (g_flags.GraphOptimizationEnabled("compact")) {
+    const std::string directory(cwd);
+    const auto slash = directory.rfind('/');
+    const std::string prefix = directory.substr(0, slash + 1);
+    if (prefix.size() > 32 &&
+        prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+                                 "RSTUVWXYZ0123456789/_.-") ==
+            std::string::npos &&
+        HasPrefix(launch.snapshot, prefix))
+      snapshot =
+          "${omktr_path_" + GraphDigest(prefix) + "}" +
+          escape(std::string_view(launch.snapshot).substr(prefix.size()));
+  }
+  if (!AggregateEmissionHeaderMatches(fragment, target, sources, snapshot))
+    return false;
+  const size_t edge_header = fragment.edge.find('\n') + 1;
+  std::string_view edge_command, rule_command;
+  auto bindings = [&](std::string_view text, bool rule) {
+    size_t lines = 0;
+    size_t command = 0, description = 0, pool = 0, restat = 0, sandbox = 0;
+    while (!text.empty()) {
+      const auto newline = text.find('\n');
+      if (newline == text.npos || ++lines > 64)
+        return false;
+      const auto line = text.substr(0, newline);
+      bool accepted = false;
+      if (rule) {
+        if (HasPrefix(line, " description = "))
+          accepted = ++description == 1;
+        else if (HasPrefix(line, " command = ")) {
+          rule_command = line.substr(sizeof(" command = ") - 1);
+          accepted = ++command == 1;
+        } else if (line == " restat = 1")
+          accepted = ++restat == 1;
+        else if (line == " sandbox_disabled = true")
+          accepted = ++sandbox == 1 && g_flags.emit_sandbox_disabled;
+      } else if (HasPrefix(line, " omktr_command = ")) {
+        edge_command = line.substr(sizeof(" omktr_command = ") - 1);
+        accepted = ++command == 1;
+      } else if (g_flags.default_pool &&
+                 line == std::string(" pool = ") + g_flags.default_pool) {
+        accepted = ++pool == 1;
+      }
+      if (!accepted || line.find('\r') != line.npos)
+        return false;
+      text.remove_prefix(newline + 1);
+    }
+    return command == 1 &&
+           (rule ? description == 1 : pool == (g_flags.default_pool ? 1u : 0u));
+  };
+  if (!bindings(std::string_view(fragment.edge).substr(edge_header), false) ||
+      !bindings(
+          std::string_view(fragment.rule).substr(fragment.rule_name.size() + 6),
+          true))
+    return false;
+  const EmissionPublication* recipe = nullptr;
+  size_t manifest_count = 0;
+  std::string manifest_path;
+  for (const auto& object : fragment.publications) {
+    if (object.recipe) {
+      if (recipe)
+        return false;
+      recipe = &object;
+      continue;
+    }
+    if (++manifest_count != 1 || sources.size() <= 8)
+      return false;
+    std::string_view manifest(object.bytes), fields = manifest, value;
+    if (!ConsumeGraphStringView(&fields, &value) ||
+        value != "ninja-inputs-v1" ||
+        !ConsumeGraphStringView(&fields, &value) || value != target)
+      return false;
+    for (const auto& source : sources)
+      if (!ConsumeGraphStringView(&fields, &value) || value != source.name(0))
+        return false;
+    if (!fields.empty())
+      return false;
+    const std::string base = NinjaGenerator::GetFilename(".kati-inputs%s") +
+                             "/" + GraphDigest(manifest);
+    if (object.base != base)
+      return false;
+    bool found = false;
+    size_t remaining = 16 * 1024 * 1024;
+    for (size_t collision = 0; collision < 1024; ++collision) {
+      const std::string path =
+          base + (collision ? "." + std::to_string(collision) : "");
+      struct stat metadata;
+      if (lstat(path.c_str(), &metadata) != 0 || metadata.st_size < 0 ||
+          static_cast<uint64_t>(metadata.st_size) > remaining)
+        return false;
+      remaining -= static_cast<size_t>(metadata.st_size);
+      std::string actual;
+      GraphCacheIo io;
+      if (ReadGraphCache(path, &actual, nullptr, &io, manifest.size()) &&
+          !io.file_identity.empty() && actual == manifest) {
+        struct stat after;
+        if (lstat(path.c_str(), &after) != 0 ||
+            io.file_identity != GetFileIdentityFromStat(metadata) ||
+            io.file_identity != GetFileIdentityFromStat(after))
+          return false;
+        found = path == object.path;
+        break;
+      }
+    }
+    if (!found)
+      return false;
+    manifest_path = object.path;
+  }
+  if (manifest_count != (sources.size() > 8 ? 1u : 0u) || !recipe ||
+      fragment.recipe_owner.empty())
+    return false;
+  if (!RetainedEmissionRecordCurrent(fragment, target, generation, evaluator,
+                                     *recipe))
+    return false;
+  const auto& object = *recipe;
+  std::string_view identity(object.bytes);
+  const std::string marker = "OMKTR_RECIPE1\n" + std::string(target) + '\0';
+  if (!HasPrefix(identity, marker))
+    return false;
+  identity.remove_prefix(marker.size());
+  auto field = [&](std::string_view* out) {
+    const size_t end = identity.find('\0');
+    if (end == identity.npos)
+      return false;
+    *out = identity.substr(0, end);
+    identity.remove_prefix(end + 1);
+    return true;
+  };
+  std::string_view shell, shellflag, depfile;
+  if (!field(&shell) || !field(&shellflag) || !field(&depfile) ||
+      shell != "/bin/sh" || shellflag != "-c" || !depfile.empty() ||
+      identity.find('\0') != identity.npos)
+    return false;
+  std::string working_prefix;
+  for (char c : "cd " + ShellQuote(cwd) + " && ") {
+    if (c == '$')
+      working_prefix += '$';
+    working_prefix += c;
+  }
+  const std::string executable = GetExecutablePath();
+  if (executable.find('$') != std::string::npos ||
+      manifest_path.find('$') != std::string::npos ||
+      launch.prefix.find('$') != std::string::npos)
+    return false;
+  const std::string binary = ShellQuote(executable);
+  std::string current = binary;
+  if (sources.size() > 8) {
+    current += " --internal-low-resolution-manifest-current " +
+               ShellQuote(target) + " 0 " + ShellQuote(manifest_path);
+  } else {
+    current += " --internal-low-resolution-up-to-date " + ShellQuote(target) +
+               " " + std::to_string(sources.size()) + " 0";
+    for (const auto& source : sources)
+      current += " " + ShellQuote(source.name(0));
+  }
+  const std::string prefix =
+      working_prefix + launch.prefix +
+      "if [ \"$${KATI_RECIPE_CHANGED:-0}\" != 1 ] && [ -e " +
+      ShellQuote(target) + " ] && " + current + "; then :; else ";
+  // The stored command is already immutable. Compare shell-quoted pieces in
+  // order instead of allocating two copies of the potentially long recipe.
+  const auto quoted = [&](std::string_view piece) {
+    size_t quote;
+    while ((quote = piece.find('\'')) != piece.npos) {
+      if (!TakeEmissionBytes(&edge_command, piece.substr(0, quote)) ||
+          !TakeEmissionBytes(&edge_command, "'\\''"))
+        return false;
+      piece.remove_prefix(quote + 1);
+    }
+    return TakeEmissionBytes(&edge_command, piece);
+  };
+  const std::string cleanup = std::string(cwd) + "/" + std::string(target);
+  if (!TakeEmissionBytes(&edge_command, "'") || !quoted(prefix) ||
+      !quoted(identity) || !quoted("; fi") ||
+      !TakeEmissionBytes(&edge_command, "'") ||
+      !TakeEmissionBytes(&edge_command, escape(" " + ShellQuote(cleanup) + " " +
+                                               ShellQuote(object.path))) ||
+      !edge_command.empty())
+    return false;
+  const std::string expected_rule_command =
+      working_prefix +
+      (g_flags.emission_shards && IsPackedRecipeState(object.path)
+           ? "OMKTR_REQUIRE_RECIPE_AUTHORITY=1 "
+           : "") +
+      escape(binary) + " --internal-run-recipe " + ShellQuote(shell) + " " +
+      ShellQuote(shellflag) + " $omktr_command";
+  return rule_command == expected_rule_command;
+}
+
+void GenerateNinja(const std::vector<ResolvedRoot>& nodes,
+                   Evaluator* ev,
+                   const std::string& orig_args,
+                   double start_time) {
+  const auto aggregate_root = [](const ResolvedRoot& node) {
+    return std::holds_alternative<AggregateResolvedRoot>(node);
+  };
+  const size_t aggregate_count =
+      graph_capsule::Current().mixed_selection_demand
+          ? std::count_if(nodes.begin(), nodes.end(), aggregate_root)
+      : !nodes.empty() && aggregate_root(nodes.front()) ? nodes.size()
+                                                        : 0;
+  if (aggregate_count) {
+    auto& admission = graph_capsule::Current().admission;
+    if (admission.active())
+      admission.BeginMaterialization();
+    if (nodes.size() != g_flags.targets.size())
+      ERROR("aggregate demand changed after dependency analysis");
+    const bool mixed = aggregate_count != nodes.size();
+    if (mixed && (nodes.size() != 2 || aggregate_count != 1 ||
+                  !graph_capsule::Current().mixed_selection_demand))
+      ERROR("mixed aggregate demand changed after dependency analysis");
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      const auto* aggregate = std::get_if<AggregateResolvedRoot>(&nodes[i]);
+      if (aggregate) {
+        const bool expected = aggregate->requested == g_flags.targets[i].str();
+        if (expected) {
+          if (NinjaGenerator::ValidateAggregatePlan(*aggregate, ev))
+            continue;
+          if (!mixed && nodes.size() == 1 && aggregate->request &&
+              aggregate->request->materialize_scoped &&
+              !graph_capsule::PreparedReplayWasApplied(
+                  aggregate->request->replay_plan)) {
+            std::vector<ResolvedRoot> ordinary = nodes;
+            ordinary[i] = NamedDepNode{
+                g_flags.targets[i], aggregate->request->materialize_scoped()};
+            GenerateNinja(ordinary, ev, orig_args, start_time);
+            return;
+          }
+          if (mixed && aggregate->request &&
+              aggregate->request->materialize_selection_companion) {
+            std::vector<ResolvedRoot> ordinary = nodes;
+            ordinary[i] = NamedDepNode{
+                g_flags.targets[i],
+                aggregate->request->materialize_selection_companion()};
+            if (admission.active())
+              admission.EndMaterialization();
+            GenerateNinja(ordinary, ev, orig_args, start_time);
+            return;
+          }
+        }
+      } else if (mixed) {
+        const auto* live = std::get_if<NamedDepNode>(&nodes[i]);
+        if (live && live->first == g_flags.targets[i] && live->second)
+          continue;
+      }
+      ERROR("aggregate graph changed after dependency analysis");
+    }
+    NinjaGenerator generator(ev, start_time);
+    if (mixed) {
+      if (admission.active())
+        admission.EndMaterialization();
+      generator.GenerateAggregate(nodes, orig_args);
+      return;
+    }
+    struct ClearPrelude {
+      const std::vector<ResolvedRoot>& nodes;
+      ~ClearPrelude() {
+        for (const auto& node : nodes)
+          if (const auto* root = std::get_if<AggregateResolvedRoot>(&node))
+            root->request->prelude_transition(nullptr);
+      }
+    } clear{nodes};
+    for (const auto& node : nodes) {
+      if (!std::holds_alternative<AggregateResolvedRoot>(node))
+        continue;
+      const auto& aggregate = std::get<AggregateResolvedRoot>(node);
+      aggregate.request->prelude_transition(generator.PreludeEvaluator());
+      const char* test_refusal = getenv("OMKTR_TEST_SCOPED_PRELUDE");
+      const bool refuse_scoped = aggregate.request->materialize_scoped &&
+                                 test_refusal &&
+                                 std::string_view(test_refusal) == "refuse";
+      if (refuse_scoped || (aggregate.request->value_only_names &&
+                            !graph_capsule::ValidateValueOnlyNames(
+                                aggregate.request->value_only_names, ev))) {
+        if (nodes.size() == 1 && aggregate.request->materialize_scoped &&
+            !graph_capsule::PreparedReplayWasApplied(
+                aggregate.request->replay_plan)) {
+          generator.GenerateScopedFallback(aggregate, orig_args);
+          return;
+        }
+        ERROR("aggregate name authority changed after Ninja initialization");
+      }
+      if (aggregate.request->materialize_scoped &&
+          !graph_capsule::PreparedReplayWasApplied(
+              aggregate.request->replay_plan) &&
+          !aggregate.request->preflight()) {
+        generator.GenerateScopedFallback(aggregate, orig_args);
+        return;
+      }
+    }
+    for (const auto& node : nodes) {
+      if (!std::holds_alternative<AggregateResolvedRoot>(node))
+        continue;
+      const auto& aggregate = std::get<AggregateResolvedRoot>(node);
+      const auto& request = *aggregate.request;
+      if (!graph_capsule::ApplyPreparedReplay(request.replay_plan,
+                                              request.DemandOwner(),
+                                              request.DemandGeneration(), ev)) {
+        if (nodes.size() == 1 && request.materialize_scoped &&
+            !graph_capsule::PreparedReplayWasApplied(request.replay_plan)) {
+          generator.GenerateScopedFallback(aggregate, orig_args);
+          return;
+        }
+        ERROR("aggregate graph authority changed after Ninja initialization");
+      }
+    }
+    for (const auto& node : nodes) {
+      if (!std::holds_alternative<AggregateResolvedRoot>(node))
+        continue;
+      const auto& aggregate = std::get<AggregateResolvedRoot>(node);
+      const auto& request = *aggregate.request;
+      // Replay has already applied its ordered bookkeeping. A later failure
+      // cannot safely run the component again; abort before publication.
+      if (!request.preflight())
+        ERROR("aggregate graph changed after preparation replay");
+      auto& state = graph_capsule::Current();
+      if (request.snapshot && state.store) {
+        if (state.store->RetainDirectComponent(request.snapshot,
+                                               aggregate.requested))
+          RecordStatCounter("capsule.paged.aggregate_restage_roots");
+        else
+          RecordStatCounter("capsule.paged.aggregate_restage_refused");
+      } else if (state.store && state.values && request.fragments.size() == 1) {
+        const auto& launch_id = request.fragments[0]->launch_environment_id;
+        if (request.root.owner->node_count() > 3) {
+          if (state.store->RetainBoundedAggregate(request.lease, request.root,
+                                                  launch_id))
+            RecordStatCounter("capsule.paged.aggregate_restage_roots");
+          else
+            RecordStatCounter("capsule.paged.aggregate_restage_refused");
+        } else {
+          const auto launch = request.lease->LaunchEnvironment(launch_id);
+          const auto name = request.root.Get()->names[0];
+          const uint32_t ordinal =
+              request.root.ref.page * capsule_arena::GraphPages::kPageNodes +
+              request.root.ref.slot;
+          if (!launch.empty() &&
+              state.values->Bind(std::string(launch)) == launch_id) {
+            state.store->StagePagedGraph(request.root.owner, launch_id,
+                                         {{name, ordinal}});
+            RecordStatCounter("capsule.paged.aggregate_restage_roots");
+          } else {
+            RecordStatCounter("capsule.paged.aggregate_restage_refused");
+          }
+        }
+      }
+      RecordStatCounter("capsule.paged.aggregate_consumed_roots");
+      RecordStatCounter("capsule.paged.aggregate_consumed_nodes",
+                        request.source_views.size() + 2);
+    }
+    if (admission.active())
+      admission.EndMaterialization();
+    generator.GenerateAggregate(nodes, orig_args);
+    return;
+  }
+  std::vector<NamedDepNode> live;
+  live.reserve(nodes.size());
+  for (const auto& root : nodes) {
+    if (const auto* node = std::get_if<NamedDepNode>(&root)) {
+      live.push_back(*node);
+      continue;
+    }
+    // The dependency frame is gone. Rebuilding here could repeat effects.
+    ERROR("retained graph changed after dependency analysis");
+  }
+  GenerateNinja(live, ev, orig_args, start_time);
 }

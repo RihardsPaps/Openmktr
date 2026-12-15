@@ -22,6 +22,203 @@ BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1]
 
 
 class GraphOptimizations(unittest.TestCase):
+    def test_unimplemented_capsule_controls_refuse_active_use(self):
+        self.makefile('.PHONY: all\nall:\n\t@:\n')
+        for option in ('--capsule_validation=closed-world',
+                       '--capsule_refresh=delta'):
+            with self.subTest(option=option):
+                result = self.run_tool('--graph_capsules=reuse',
+                                       '--capsule_engine=arena', option,
+                                       'all', check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('not implemented yet', result.stdout)
+
+    def test_journal_without_monitor_falls_back(self):
+        self.makefile('.PHONY: all\nall:\n\t@printf ok > result\n')
+        self.run_tool('--graph_capsules=reuse', '--capsule_engine=arena',
+                      '--capsule_validation=journal', '-j1', 'all')
+        self.assertEqual((self.root / 'result').read_text(), 'ok')
+
+    def test_arena_controls_fall_back_in_direct_and_ninja_modes(self):
+        self.makefile('.PHONY: all\nall:\n\t@printf ok > result\n')
+        options = ('--graph_capsules=reuse', '--capsule_engine=arena')
+        for mode in ((), ('build',)):
+            for snapshot in ((), ('--capsule_snapshot=arena',)):
+                with self.subTest(mode=mode, snapshot=snapshot):
+                    (self.root / 'result').unlink(missing_ok=True)
+                    self.run_tool(*mode, *options, *snapshot, 'all')
+                    self.assertEqual((self.root / 'result').read_text(), 'ok')
+
+    def test_arena_control_validation_and_recursive_transport(self):
+        child = self.root / 'sub'
+        child.mkdir()
+        (child / 'Makefile').write_text(
+            '.PHONY: all\nall:\n\t@printf "%s" "$$KATI_GRAPH_SETTINGS" > settings\n')
+        self.makefile('.PHONY: all\nall:\n\t@$(MAKE) -C sub all\n')
+        self.run_tool('--graph_capsules=reuse', '--capsule_engine=arena', 'all')
+        settings = (child / 'settings').read_text()
+        self.assertIn(':capsule_engine=arena', settings)
+        self.assertIn(':capsule=reuse', settings)
+        self.run_tool('--graph_capsules=reuse', '--capsule_engine=arena',
+                      '--capsule_engine=legacy', 'all')
+        self.assertNotIn(':capsule_engine=arena', (child / 'settings').read_text())
+        self.run_tool('--graph_capsules=reuse', '--capsule_engine=arena',
+                      '--disable_graph_optimization=graph_capsules', 'all')
+        self.assertIn(':graph_capsules', (child / 'settings').read_text())
+        for option in ('--capsule_engine=bad', '--capsule_validation=bad',
+                       '--capsule_refresh=bad', '--capsule_admission=bad',
+                       '--capsule_snapshot=bad'):
+            with self.subTest(option=option):
+                self.assertNotEqual(self.run_tool(option, 'all', check=False).returncode, 0)
+        for options in (('--graph_capsules=shadow', '--capsule_engine=arena'),
+                        ('--graph_capsules=reuse', '--capsule_engine=legacy',
+                         '--capsule_refresh=delta')):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.run_tool(*options, 'all', check=False).returncode, 0)
+
+    def test_stat_logs_separates_text_from_json_collection_in_either_order(self):
+        (self.root / "source").mkdir()
+        (self.root / "source/input").write_text("input")
+        source = (".SUFFIXES:\nVPATH = source\n.PHONY: all\nall: output\n"
+                  "output: input\n\t@cp $< $@\n")
+        cases = (
+            (("--stats_json=TRACE", "--stat_logs=off"), False),
+            (("--stat_logs=off", "--stats_json", "TRACE"), False),
+            (("--stat_logs=off", "--stats_json=TRACE", "--kati_stats"), False),
+            (("--kati_stats", "--stats_json", "TRACE", "--stat_logs=off"), False),
+            (("--stat_logs=on", "--stats_json=TRACE"), True),
+            (("--stats_json", "TRACE", "--stat_logs=on"), True),
+            (("--stat_logs=off", "--stats_json=TRACE", "--stat_logs=on"), True),
+            (("--stat_logs=on", "--stats_json=TRACE", "--stat_logs=off"), False),
+            (("--stats_json=TRACE",), True),
+        )
+        for mode, frontend in (("direct", ()), ("build", ("build",))):
+            expected = None
+            for index, (arguments, text) in enumerate(cases):
+                with self.subTest(mode=mode, arguments=arguments):
+                    # Require actual frontend work in every case; changing a
+                    # diagnostic destination alone intentionally does not regen.
+                    self.makefile(source + f"UNREAD_CASE := {mode}{index}\n")
+                    (self.root / "output").unlink(missing_ok=True)
+                    trace = self.root / f"{mode}-{index}.jsonl"
+                    options = tuple(value.replace("TRACE", str(trace)) for value in arguments)
+                    output = self.run_tool(*frontend, "--graph_optimizations=off",
+                                           *options, "all").stdout
+                    self.assertEqual("*kati*:" in output, text, output)
+                    self.assertEqual((self.root / "output").read_text(), "input")
+                    records = [json.loads(line) for line in trace.read_text().splitlines()]
+                    self.assertTrue(any("make dep time" in row["phases"] for row in records))
+                    probes = sum(row["counters"].get("vpath_resolution_queries", 0)
+                                 for row in records)
+                    merges = sum(stat["count"] for row in records
+                                 for stat in row["statistics"]
+                                 if stat["name"] == "pattern variable merge")
+                    self.assertGreater(probes, 0)
+                    self.assertGreater(merges, 0)
+                    for row in records:
+                        self.assertTrue(all(value >= 0 for value in row["phases"].values()))
+                        self.assertTrue(all(stat["seconds"] >= 0 for stat in row["statistics"]))
+                    if expected is None:
+                        expected = (probes, merges)
+                    self.assertEqual((probes, merges), expected)
+
+        for arguments, text in (((), False), (("--kati_stats",), True),
+                                (("--stat_logs=on",), True), (("--stat_logs=off",), False)):
+            with self.subTest(legacy=arguments):
+                self.assertEqual("*kati*:" in self.run_tool(*arguments, "all").stdout, text)
+        for value in ("invalid", ""):
+            result = self.run_tool("--stat_logs=" + value, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Invalid statistics log mode", result.stdout)
+
+    def test_stat_logs_is_nonpropagated_and_does_not_invalidate_graph(self):
+        self.makefile(".PHONY: all\nall:\n\t@printf '%s' '$(MAKE)' > make-command\n")
+        self.run_tool("build", "--graph_optimizations=off", "all")
+        graph = self.root / ".openmktr/build.ninja"
+        before = graph.stat().st_mtime_ns
+        for mode in ("off", "on", "off"):
+            output = self.run_tool("build", "--graph_optimizations=off",
+                                   "--stat_logs=" + mode,
+                                   "--stats_json=" + str(self.root / "trace.jsonl"), "all").stdout
+            self.assertEqual("*kati*:" in output, mode == "on", output)
+            self.assertEqual(graph.stat().st_mtime_ns, before)
+            self.assertNotIn("--stat_logs", (self.root / "make-command").read_text())
+        # Verify the direct recursive-command representation independently of
+        # generated Ninja launcher handling.
+        self.run_tool("--stat_logs=on", "all")
+        self.assertNotIn("--stat_logs", (self.root / "make-command").read_text())
+
+    def test_deferred_recursive_import_retains_exported_environment(self):
+        child = self.root / "child"
+        child.mkdir()
+        (child / "Makefile").write_text(
+            "all: output\noutput: input\n"
+            "\t@printf '%s' '$(LABEL):$(PROBE)' > $@\n")
+        (child / "input").write_text("input")
+        self.makefile("export LABEL := inherited\n"
+                      "export PROBE = $(shell printf marker)\n"
+                      ".PHONY: all FORCE child\nall: child\nFORCE:\n"
+                      "child: FORCE\n\t@$(MAKE) -C child all\n")
+        result = self.run_tool("build", "--graph_optimizations=aggressive", "-j4")
+        self.assertEqual((child / "output").read_text(), "inherited:marker", result.stdout)
+        self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
+
+    def test_import_revalidates_file_backed_export_and_inherited_reassignment(self):
+        child = self.root / "child"
+        child.mkdir()
+        (self.root / "mode").write_text("one")
+        (child / "input").touch()
+        (child / "Makefile").write_text(
+            "all: output\noutput: input\n"
+            "\t@printf '%s' '$(LABEL):$(PROBE)' > $@\n")
+        self.makefile("LABEL := reassigned\nexport PROBE = $(file <mode)\n"
+                      ".PHONY: all child FORCE\nall: child\nFORCE:\n"
+                      "child: FORCE\n\t@$(MAKE) -C child all\n")
+        env = dict(os.environ, LABEL="inherited")
+        command = ("build", "--graph_optimizations=aggressive", "-j4")
+        self.run_tool(*command, env=env)
+        self.assertEqual((child / "output").read_text(), "reassigned:one")
+        self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
+        (self.root / "mode").write_text("two")
+        (child / "output").unlink()
+        self.run_tool(*command, env=env)
+        self.assertEqual((child / "output").read_text(), "reassigned:two")
+
+    def test_import_export_effect_runs_only_at_the_original_boundary(self):
+        child = self.root / "child"
+        child.mkdir()
+        (child / "input").touch()
+        (child / "Makefile").write_text(
+            "all: output\noutput: input\n\t@printf '%s' '$(PROBE)' > $@\n")
+        self.makefile("export PROBE = $(shell printf once >> effects; printf token)\n"
+                      ".PHONY: all child FORCE\nall: child\nFORCE:\n"
+                      "child: FORCE\n\t@$(MAKE) -C child all\n")
+        self.run_tool("build", "--graph_optimizations=aggressive", "-j4")
+        self.assertEqual((self.root / "effects").read_text(), "once")
+        self.assertEqual((child / "output").read_text(), "token")
+        self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
+
+    def test_current_prerequisite_import_proof_expires_when_output_disappears(self):
+        child = self.root / "child"
+        child.mkdir()
+        (child / "input").touch()
+        (child / "Makefile").write_text(
+            "all: output\noutput: input\n\t@printf '%s' '$(PROBE)' > $@\n")
+        (self.root / "mode").write_text("one")
+        (self.root / "first").touch()
+        self.makefile("export PROBE = $(file <mode)\n.PHONY: all child FORCE\n"
+                      "all: child\nFORCE:\nfirst:\n\t@printf two > mode\n"
+                      "child: first FORCE\n\t@$(MAKE) -C child all\n")
+        command = ("build", "--graph_optimizations=aggressive", "-j4")
+        self.run_tool(*command)
+        self.assertEqual((child / "output").read_text(), "one")
+        self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
+        (self.root / "first").unlink()
+        (child / "output").unlink()
+        self.run_tool(*command)
+        self.assertEqual((child / "output").read_text(), "two")
+        self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
+
     @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64",
                          "requires the native Kbuild import observer")
     def test_kbuild_probe_preserves_path_utility_overrides(self):
@@ -255,6 +452,21 @@ class GraphOptimizations(unittest.TestCase):
         self.run_tool(*command)
         self.assertEqual((self.root / "remakes").read_text(), "xx")
         self.assertEqual((self.root / "result").read_text(), "generated")
+
+    def test_shared_include_input_keeps_producer_freshness(self):
+        (self.root / "shared.mk").write_text("# shared\n")
+        (self.root / "plain.mk").write_text("# plain\n")
+        self.makefile("include config.mk plain.mk\nplain.mk: shared.mk\n"
+                      "config.mk: shared.mk\n\t@cp $< $@; printf x >> remakes\n"
+                      ".PHONY: all\nall:\n\t@:\n")
+        command = ("build", "--graph_optimizations=aggressive", "all")
+        self.run_tool(*command)
+        self.run_tool(*command)
+        self.assertIn("No need to regenerate", self.run_tool(*command).stdout)
+        time.sleep(.02)
+        (self.root / "shared.mk").touch()
+        self.run_tool(*command)
+        self.assertEqual((self.root / "remakes").read_text(), "xx")
 
     def test_include_producer_freshness_tracks_timestamp_only_makefile_edits(self):
         for grouped in (False, True):
@@ -495,8 +707,8 @@ class GraphOptimizations(unittest.TestCase):
         (self.root / "child.mk").write_text(
             "MODE := $(shell printf ready)\n"
             ".PHONY: all\nall: $(obj)/result\n"
-            "$(obj)/result: init/main.c\n\t@printf '%s' '$(obj):$(MODE)' > $@\n")
-        self.makefile("export PROBE = $(shell :)\n"
+            "$(obj)/result: init/main.c\n\t@printf '%s' '$(obj):$(MODE):$(LABEL)' > $@\n")
+        self.makefile("export PROBE = $(shell :)\nexport LABEL := inherited\n"
                       ".PHONY: all FORCE\nall: init\nFORCE:\n"
                       "first:\n\t@:\ninit: first FORCE\n"
                       "\t@$(MAKE) -f child.mk obj=$@ all\n")
@@ -504,7 +716,7 @@ class GraphOptimizations(unittest.TestCase):
         for _ in range(2):
             outputs.append(self.run_tool("build", "-j4", "--graph_optimizations=aggressive",
                           "--use_ninja_phony_output", "--kati_stats", "all").stdout)
-        self.assertEqual((self.root / "init/result").read_text(), "init:ready")
+        self.assertEqual((self.root / "init/result").read_text(), "init:ready:inherited")
         self.assertFalse((self.root / "first/result").exists())
         self.assertTrue(any("init/result" in path.read_text()
                             for path in (self.root / ".openmktr/.imports").rglob("build.ninja")),
@@ -1821,6 +2033,56 @@ print(sys.argv[1])
             self.run_tool("build")
             self.assertEqual((self.root / "result").read_text(), content)
 
+    def test_content_replay_separates_payload_and_freshness(self):
+        value = self.root / "value"
+        freshness = self.root / "fresh.in"
+        value.write_text("one\n")
+        freshness.write_text("input")
+        self.makefile("include config.mk\n"
+                      "VALUE := $(file <value)\n"
+                      ".PHONY: all show\nall: show fresh.out\n"
+                      "show:\n\t@printf '%s' '$(VALUE)' > result\n"
+                      "fresh.out: fresh.in\n"
+                      "\t@printf '%s\\n' '$?' >> actions; cp $< $@\n")
+        observations = self.root / "content-statistics.jsonl"
+        options = ("--graph_optimizations=aggressive", "--regen_debug",
+                   f"--stats_json={observations}", "-j1", "all")
+
+        def build(step):
+            observations.unlink(missing_ok=True)
+            (self.root / "config.mk").write_text(f"UNUSED := {step}\n")
+            self.run_tool("build", *options)
+            rows = [json.loads(line)["counters"]
+                    for line in observations.read_text().splitlines()]
+            return {key: sum(row.get(key, 0) for row in rows)
+                    for key in {key for row in rows for key in row}}
+
+        for step in range(3):
+            current = build(step)
+        self.assertGreater(current.get("capsule.content.external_reads", 0), 0,
+                           current)
+        self.assertEqual((self.root / "actions").read_text(), "fresh.in\n")
+        before = value.stat()
+        os.utime(value, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+        target = (self.root / "fresh.out").stat().st_mtime_ns
+        os.utime(freshness, ns=(target + 1_000_000, target + 1_000_000))
+        build(3)
+        self.assertEqual((self.root / "result").read_text(), "one")
+        self.assertEqual((self.root / "actions").read_text(), "fresh.in\n" * 2)
+
+        before = value.stat()
+        value.write_text("two\n")
+        os.utime(value, ns=(before.st_atime_ns, before.st_mtime_ns))
+        # Move the prerequisite into the past before the content-only step.
+        os.utime(freshness, ns=(target - 1_000_000, target - 1_000_000))
+        build(4)
+        self.assertEqual((self.root / "result").read_text(), "two")
+        self.assertEqual((self.root / "actions").read_text(), "fresh.in\n" * 2)
+        (self.root / "result").unlink()
+        self.run_tool("--graph_optimizations=off", "-j1", "all")
+        self.assertEqual((self.root / "result").read_text(), "two")
+        self.assertEqual((self.root / "actions").read_text(), "fresh.in\n" * 2)
+
     def test_explicit_generated_include_certificate_invalidates(self):
         (self.root / "seed").write_text("MODE := one\n")
         self.makefile("include config.mk\n.PHONY: all\nall: result\n"
@@ -2314,7 +2576,7 @@ print(sys.argv[1])
                         observations = [line for line in output.splitlines()
                                         if "graph optimization settings:" in line]
                         self.assertEqual(len(observations), 3, output)
-                        self.assertTrue(all(line.endswith(settings) for line in observations), output)
+                        self.assertTrue(all(line.endswith(settings + " emission=off recipe_preparation=off") for line in observations), output)
                         self.assertEqual((self.root / "child/grand/result").read_text().splitlines(),
                                          [transport, "undefined", str(BINARY)])
 

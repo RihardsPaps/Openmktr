@@ -65,14 +65,10 @@ def package(version, revision, repository, output):
     source = output / f'{prefix}-source.zip'
     files = {'bin/omktr': (ROOT / 'omktr').read_bytes()}
     with zipfile.ZipFile(source) as archive:
-        for name in LICENSE_FILES:
-            data = archive.read(f'{prefix}/{name}')
-            if data != (ROOT / name).read_bytes():
-                raise ValueError(f'Source archive differs from build tree: {name}')
-            files[name] = data
         if archive.read(f'{prefix}/src/main.cc') != (ROOT / 'src/main.cc').read_bytes():
             raise ValueError('Source archive differs from build tree: src/main.cc')
-        for destination, source_name in SUPPORT_FILES.items():
+        sources = {name: name for name in LICENSE_FILES} | SUPPORT_FILES
+        for destination, source_name in sources.items():
             data = archive.read(f'{prefix}/{source_name}')
             if data != (ROOT / source_name).read_bytes():
                 raise ValueError(f'Source archive differs from build tree: {source_name}')

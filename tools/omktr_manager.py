@@ -3,6 +3,7 @@
 """Manage optional Openmktr Portage configuration. Installation activates nothing."""
 import argparse
 import difflib
+from functools import cache
 import hashlib
 import json
 import math
@@ -38,22 +39,22 @@ def settings(values):
     result = {k: v[0] for k, v in OPTIONS.items()}
     result.update(values)
     excluded = result['disabled_graph_optimizations']
-    if not isinstance(excluded, str) or (excluded and any(not x for x in excluded.split(','))) or any(x not in ('evaluation', 'includes', 'recursive', 'compact', 'monitor') for x in excluded.split(',') if x):
+    if not isinstance(excluded, str):
         raise ValueError('invalid disabled_graph_optimizations')
-    result['disabled_graph_optimizations'] = ','.join(sorted(set(filter(None, excluded.split(',')))))
+    features = set(excluded.split(',')) if excluded else set()
+    if features - {'evaluation', 'includes', 'recursive', 'compact', 'monitor'}:
+        raise ValueError('invalid disabled_graph_optimizations')
+    result['disabled_graph_optimizations'] = ','.join(sorted(features))
     if result['mode'] not in ('direct', 'ninja') or result['graph'] not in ('off', 'safe', 'aggressive'):
         raise ValueError('invalid mode or graph profile')
-    for key in ('recursive_cache', 'strict', 'workspace', 'build_stats', 'regen_debug'):
-        if type(result[key]) is not bool:
-            raise ValueError(key + ' must be boolean')
-    for key in ('jobs', 'load', 'root', 'mode', 'graph'):
-        if not isinstance(result[key], str):
-            raise ValueError(key + ' must be text')
-    if result['jobs'] and not re.fullmatch(r'[1-9][0-9]*', str(result['jobs'])):
+    for key, (default, kind, _) in OPTIONS.items():
+        if not isinstance(result[key], type(default)):
+            raise ValueError(key + ' must be ' + ('boolean' if kind == 'boolean' else 'text'))
+    if result['jobs'] and not re.fullmatch(r'[1-9][0-9]*', result['jobs']):
         raise ValueError('jobs must be a positive integer')
-    if result['load'] and (not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', result['load']) or not math.isfinite(float(result['load'])) or float(result['load']) < 0):
+    if result['load'] and (not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', result['load']) or not math.isfinite(float(result['load']))):
         raise ValueError('load must be finite and nonnegative')
-    root = str(result['root'])
+    root = result['root']
     if not root.startswith('/var/cache/openmktr/') or '..' in Path(root).parts or any(c in root for c in '\n\r\x00'):
         raise ValueError('workspace root must be below /var/cache/openmktr')
     if result['workspace'] and result['mode'] != 'ninja':
@@ -88,6 +89,11 @@ def environment(values, legacy=False):
     return '# SPDX-License-Identifier: MPL-2.0\n# settings: ' + json.dumps(v, sort_keys=True) + '\n' + '\n'.join(lines) + '\n'
 
 
+def managed_settings(text):
+    values = settings(json.loads(text.split('# settings: ', 1)[1].splitlines()[0]))
+    return values, text == environment(values) or text == environment(values, legacy=True)
+
+
 class Portage:
     def __init__(self):
         try:
@@ -103,9 +109,9 @@ class Portage:
             raise ValueError('blockers and USE dependencies are not package selections')
         return atom
 
-    def matches(self, atom, package):
-        return any(self.db[t].dbapi.match(atom) for t in ('vartree', 'porttree')) if str(atom) == package else bool(
-            self.module.match_from_list(atom, self.db['vartree'].dbapi.match(package) + self.db['porttree'].dbapi.match(package)))
+    def matcher(self, package):
+        candidates = self.db['vartree'].dbapi.match(package) + self.db['porttree'].dbapi.match(package)
+        return lambda atom: self.module.match_from_list(atom, candidates)
 
     def packages(self):
         installed = set(self.db['vartree'].dbapi.cp_all())
@@ -125,20 +131,20 @@ class Backend:
 
     def snapshot(self):
         view = Backend(self.root, self.portage)
-        cache = {}
+        files = {}
         def read(relative):
             key = str(relative)
-            if key not in cache:
-                try: cache[key] = self.read(relative)
-                except (ValueError, RuntimeError, OSError) as exc: cache[key] = exc
-            if isinstance(cache[key], Exception): raise cache[key]
-            return cache[key]
+            if key not in files:
+                try: files[key] = self.read(relative)
+                except (ValueError, RuntimeError, OSError) as exc: files[key] = exc
+            if isinstance(files[key], Exception): raise files[key].with_traceback(None)
+            return files[key]
         view.read = read
-        entries = self.entries()
+        view.classify = cache(view.classify)
+        entries = view.entries()
         for name in {name for entry in entries for name in entry[3]}:
             try: read(Path('env') / name)
             except (ValueError, RuntimeError, OSError): pass
-        view.entries = lambda: entries
         indexed, broad = {}, []
         for entry in entries:
             atom = self.portage.atom(entry[2])
@@ -146,7 +152,13 @@ class Backend:
             if key is None and re.fullmatch(r'[A-Za-z0-9_+.-]+/[A-Za-z0-9_+.-]+', entry[2]): key = entry[2]
             if key and '*' not in key: indexed.setdefault(key, []).append(entry)
             else: broad.append(entry)
-        view.entries_for = lambda package: [e for e in indexed.get(package, []) + broad if e[2] == package or self.portage.matches(e[2], package)]
+        def candidates(package):
+            # Versioned selections need the full match, and broad entries keep file order.
+            if not re.fullmatch(r'[A-Za-z0-9_+.-]+/[A-Za-z0-9_+.-]+', package):
+                return entries
+            exact = indexed.get(package, [])
+            return sorted(exact + broad) if broad and exact else exact or broad
+        view.candidates = candidates
         return view
 
     def read(self, relative):
@@ -172,11 +184,16 @@ class Backend:
                     result.append((path, number, words[0], words[1:]))
         return result
 
+    def discover(self):
+        snapshot = self.snapshot()
+        return {row['package']: {**row, **snapshot.catalog_info(row['package'])}
+                for row in self.portage.packages()}
+
     def catalog_info(self, package):
         try:
             info = self.show(package)
-            if info['state'] not in ('conflicting', 'indeterminate'):
-                try: info['effective'] = self.effective_settings(package)
+            if info['state'] == 'manual':
+                try: info['settings'] = settings(self.adoption_settings(package, info['entries']))
                 except (ValueError, RuntimeError, OSError) as exc:
                     info['effective_error'] = str(exc).strip() or type(exc).__name__ + ': settings unavailable'
             return info
@@ -184,44 +201,58 @@ class Backend:
             return dict(package=package, state='indeterminate', settings=None, entries=[],
                         effective_error=str(exc).strip() or type(exc).__name__ + ': settings unavailable')
 
-    def entries_for(self, package):
-        return [e for e in self.entries() if e[2] == package or self.portage.matches(e[2], package)]
+    def candidates(self, package):
+        return self.entries()
+
+    def classify(self, name):
+        """Return activation and uncertainty once per environment in a snapshot."""
+        if name.startswith(PREFIX) or name in ('openmktr-direct', 'openmktr-ninja'):
+            return True, False
+        text = self.read(Path('env') / name)
+        active = name.startswith('openmktr-') or '/omktr-portage' in text
+        uncertain = (not text or re.search(r'\b(?:MAKE|MAKEOPTS|OMKTR_[A-Z_]+|EXTRA_ECONF)\s*=', text)
+                     or any(x in text for x in ('$(', '`', 'source ', '. ', 'eval '))
+                     or any(not re.match(r'\s*(?:#|$|(?:export\s+)?[A-Za-z_][A-Za-z_0-9]*=)', line)
+                            for line in text.splitlines()))
+        return active, bool(uncertain)
 
     def show(self, package):
         self.portage.atom(package)
-        entries = self.entries_for(package)
-        managed = [e for e in entries if any(x.startswith(PREFIX) for x in e[3])]
-        activations = [(e, name) for e in entries for name in e[3]
-                       if self.activates(name)]
+        entries, activations = [], []
+        match = managed = values = None
+        uncertain = False
+        for path, number, atom, names in self.candidates(package):
+            if atom != package:
+                if match is None:
+                    match = self.portage.matcher(package)
+                if not match(atom):
+                    continue
+            entries.append(dict(file=str(path), line=number+1, atom=atom, environments=names))
+            for name in names:
+                active, unknown = self.classify(name)
+                uncertain |= unknown
+                if active:
+                    activations.append(atom)
+                if managed is None and name.startswith(PREFIX):
+                    managed = [x for x in names if x.startswith(PREFIX)]
         state = 'manual' if activations else 'disabled'
-        values = None
         if managed:
-            state = 'managed' if len(activations) == 1 and activations[0][0][2] == package else 'conflicting'
-            names = [x for x in managed[0][3] if x.startswith(PREFIX)]
-            if len(names) == 1:
-                text = self.read(Path('env') / names[0])
+            state = 'managed' if activations == [package] else 'conflicting'
+            if len(managed) == 1:
+                text = self.read(Path('env') / managed[0])
                 try:
-                    values = settings(json.loads(text.split('# settings: ', 1)[1].splitlines()[0]))
-                    if text not in (environment(values), environment(values, legacy=True)):
-                        state = 'indeterminate'
+                    values, valid = managed_settings(text)
+                    uncertain |= not valid
                 except (ValueError, IndexError):
-                    state = 'indeterminate'
-        for entry in entries:
-            for name in entry[3]:
-                if name.startswith(PREFIX) or name in ('openmktr-direct', 'openmktr-ninja'): continue
-                text = self.read(Path('env') / name)
-                if not text or re.search(r'\b(?:MAKE|MAKEOPTS|OMKTR_[A-Z_]+|EXTRA_ECONF)\s*=', text) or any(x in text for x in ('$(', '`', 'source ', '. ', 'eval ')) or any(not re.match(r'\s*(?:#|$|(?:export\s+)?[A-Za-z_][A-Za-z_0-9]*=)', line) for line in text.splitlines()):
-                    state = 'indeterminate'
-        return dict(package=package, state=state, settings=values, entries=[dict(file=str(e[0]), line=e[1]+1, atom=e[2], environments=e[3]) for e in entries])
-
-    def activates(self, name):
-        return name.startswith('openmktr-') or '/omktr-portage' in self.read(Path('env') / name)
+                    uncertain = True
+        return dict(package=package, state='indeterminate' if uncertain else state,
+                    settings=values, entries=entries)
 
     def adoption_settings(self, package, entries):
         modes = set()
         for entry in entries:
             for name in entry['environments']:
-                if not self.activates(name):
+                if not self.classify(name)[0]:
                     continue
                 if entry['atom'] != package:
                     raise RuntimeError('overlapping activation atoms require manual resolution')
@@ -238,61 +269,55 @@ class Backend:
             raise RuntimeError('conflicting activation modes require manual resolution')
         return {'mode': modes.pop()} if modes else {}
 
-    def effective_settings(self, package):
-        info = self.show(package)
-        if info['state'] in ('conflicting', 'indeterminate'):
-            raise RuntimeError(package + ': resolve conflicting/custom entries manually')
-        if info['settings'] is not None:
-            return info['settings']
-        return settings(self.adoption_settings(package, info['entries'])
-                        if info['state'] == 'manual' else {})
-
     def plan(self, action, packages, values):
-        updates = {}
-        def content(path):
-            return updates.get(str(path), self.read(path))
-        def replace(path, value):
-            updates[str(path)] = value
+        view = self.snapshot()
+        edits, environments, additions = {}, {}, []
         for package in sorted(set(packages)):
-            self.portage.atom(package)
-            info = self.show(package)
+            info = view.show(package)
             if info['state'] in ('conflicting', 'indeterminate'):
                 raise RuntimeError(package + ': resolve conflicting/custom entries manually')
             if info['state'] == 'manual' and action != 'adopt':
                 raise RuntimeError(package + ': explicit adopt is required')
-            adopted_values = self.adoption_settings(package, info['entries']) if action == 'adopt' else {}
-            for path in self.files():
-                lines = content(path).splitlines(keepends=True)
-                for i, line in enumerate(lines):
-                    words = line.split()
-                    if words and words[0] == package:
-                        keep = [x for x in words[1:] if not x.startswith(PREFIX) and not (action == 'adopt' and x in ('openmktr-direct', 'openmktr-ninja'))]
-                        lines[i] = package + ' ' + ' '.join(keep) + '\n' if keep else ''
-                replace(path, ''.join(lines))
-            if action != 'disable':
-                v = settings({**adopted_values, **(info['settings'] or {}), **values})
-                if v['workspace'] and BEGIN not in self.read('bashrc'):
-                    raise RuntimeError('run setup-workspaces before enabling persistent workspaces')
-                name = PREFIX + hashlib.sha256(package.encode()).hexdigest()[:24]
-                previous = self.read(Path('env') / name)
-                if previous:
-                    try:
-                        old = settings(json.loads(previous.split('# settings: ', 1)[1].splitlines()[0]))
-                        if previous not in (environment(old), environment(old, legacy=True)): raise ValueError('custom environment')
-                    except (ValueError, IndexError) as error:
-                        raise RuntimeError('reserved environment file contains custom settings') from error
-                replace(Path('env') / name, environment(v))
-                path = Path('package.env/openmktr-manager') if (self.root / 'package.env').is_dir() else Path('package.env')
-                text = content(path)
-                if BEGIN not in text:
-                    text += ('\n' if text and not text.endswith('\n') else '') + BEGIN + END
-                if text.count(BEGIN) != 1 or text.count(END) != 1:
-                    raise RuntimeError('invalid manager block')
-                text = text.replace(END, package + ' ' + name + '\n' + END)
-                head, block = text.split(BEGIN)
-                body, tail = block.split(END)
-                replace(path, head + BEGIN + ''.join(sorted(body.splitlines(True))) + END + tail)
-        changes = {p: dict(before=self.read(p), after=v) for p, v in updates.items() if self.read(p) != v}
+            adopted = view.adoption_settings(package, info['entries']) if action == 'adopt' else {}
+            for entry in info['entries']:
+                if entry['atom'] != package:
+                    continue
+                path = entry['file']
+                if path not in edits:
+                    edits[path] = view.read(path).splitlines(keepends=True)
+                keep = [x for x in entry['environments'] if not x.startswith(PREFIX)
+                        and not (action == 'adopt' and x in ('openmktr-direct', 'openmktr-ninja'))]
+                edits[path][entry['line'] - 1] = package + ' ' + ' '.join(keep) + '\n' if keep else ''
+            if action == 'disable':
+                continue
+            v = settings({**adopted, **(info['settings'] or {}), **values})
+            if v['workspace'] and BEGIN not in view.read('bashrc'):
+                raise RuntimeError('run setup-workspaces before enabling persistent workspaces')
+            name = PREFIX + hashlib.sha256(package.encode()).hexdigest()[:24]
+            path = Path('env') / name
+            previous = view.read(path)
+            if previous:
+                try:
+                    _, valid = managed_settings(previous)
+                    if not valid:
+                        raise ValueError('custom environment')
+                except (ValueError, IndexError) as error:
+                    raise RuntimeError('reserved environment file contains custom settings') from error
+            environments[str(path)] = environment(v)
+            additions.append(package + ' ' + name + '\n')
+        updates = {path: ''.join(lines) for path, lines in edits.items()}
+        if additions:
+            path = 'package.env/openmktr-manager' if (self.root / 'package.env').is_dir() else 'package.env'
+            text = updates[path] if path in updates else view.read(path)
+            if BEGIN not in text:
+                text += ('\n' if text and not text.endswith('\n') else '') + BEGIN + END
+            if text.count(BEGIN) != 1 or text.count(END) != 1:
+                raise RuntimeError('invalid manager block')
+            head, block = text.split(BEGIN)
+            body, tail = block.split(END)
+            updates[path] = head + BEGIN + ''.join(sorted(body.splitlines(True) + additions)) + END + tail
+        updates.update(environments)
+        changes = {p: dict(before=before, after=v) for p, v in updates.items() if (before := view.read(p)) != v}
         return dict(action=action, packages=packages, values=values, changes=changes)
 
     def setup(self, values=None):
@@ -347,16 +372,13 @@ class Backend:
                 os.chown(cache, owner.pw_uid, owner.pw_gid)
                 cache.chmod(0o700)
             atomic(journal, json.dumps(plan))
-            try:
-                for relative, change in sorted(plan['changes'].items(), key=lambda x: not x[0].startswith('env/')):
-                    path = self.root / relative
-                    self.read(relative)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic(path, change['after'])
-                journal.unlink()
-            except BaseException:
-                # Journal retains exact before/after bytes for explicit recovery.
-                raise
+            # Keep the journal for explicit recovery if publication fails.
+            for relative, change in sorted(plan['changes'].items(), key=lambda x: not x[0].startswith('env/')):
+                path = self.root / relative
+                self.read(relative)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic(path, change['after'])
+            journal.unlink()
 
 
 def atomic(path, text):
@@ -390,16 +412,31 @@ def save(backend, plan):
         raise RuntimeError(result.stderr or 'Authentication cancelled or unavailable; pending edits retained. Use the privileged CLI to apply.')
 
 
+def visible_packages(information, query, scope):
+    query = query.lower()
+    return [p for p, row in information.items() if query in p.lower() and
+            (scope == 'all' or (scope == 'configured' and row['state'] != 'disabled') or row.get(scope, False))]
+
+
 class Controller:
     def __init__(self, backend):
         self.backend = backend
         self.pending = None
         self.reviewed = False
 
-    def initial_settings(self, packages):
+    @staticmethod
+    def initial_settings(packages, information):
         if not packages:
             raise RuntimeError('select at least one package')
-        values = [self.backend.effective_settings(p) for p in sorted(set(packages))]
+        values = []
+        defaults = settings({})
+        for package in packages:
+            info = information[package]
+            if info.get('effective_error'):
+                raise RuntimeError(package + ': ' + info['effective_error'])
+            if info['state'] in ('conflicting', 'indeterminate'):
+                raise RuntimeError('Resolve conflicting or custom package environments manually before editing.')
+            values.append(info['settings'] or defaults)
         return {key: values[0][key] if all(v[key] == values[0][key] for v in values) else None
                 for key in OPTIONS}
 
@@ -472,7 +509,6 @@ def gui(backend):
     except ImportError as error:
         raise RuntimeError('install Python Tkinter / enable the gui USE flag') from error
     import threading
-    import queue
     app = tk.Tk()
     app.title('Openmktr Portage Manager')
     app.geometry(f'{min(1280, app.winfo_screenwidth()-60)}x{min(850, app.winfo_screenheight()-80)}')
@@ -503,13 +539,11 @@ def gui(backend):
     style.configure('Heading.TLabel', font=(family, 17, 'bold'))
     style.configure('Title.TLabel', font=(family, 11, 'bold'))
     controller = Controller(backend)
-    selected, rows, information = [], [], {}
-    draft = SettingsDraft({k: v[0] for k, v in OPTIONS.items()})
+    selected, information = [], {}
+    draft = SettingsDraft(settings({}))
     loading = False
     rendering = False
     busy = False
-    events = queue.Queue()
-    poll_timer = []
     auxiliary_buttons = []
     cpu_button = None
     def auxiliary(parent, **options):
@@ -665,7 +699,6 @@ def gui(backend):
     def controls():
         for button in auxiliary_buttons:
             button.configure(state='disabled' if busy else 'normal')
-        for button in operation_buttons: button.configure(state='disabled' if busy else 'normal')
         states = [information[p]['state'] for p in selected]
         valid = bool(selected) and not any(s in ('conflicting', 'indeterminate') for s in states)
         if cpu_button is not None: cpu_button.configure(state='normal' if valid and not busy and not controller.pending else 'disabled')
@@ -683,14 +716,6 @@ def gui(backend):
         for key in variables: reset(key)
         write_preview(''); error.set(''); controls()
 
-    def initial_from_information(packages):
-        for p in packages:
-            if information[p].get('effective_error'): raise RuntimeError(p + ': ' + information[p]['effective_error'])
-        if any(information[p]['state'] in ('conflicting', 'indeterminate') for p in packages):
-            raise RuntimeError('Resolve conflicting or custom package environments manually before editing.')
-        values = [information[p].get('effective') or settings({}) for p in packages]
-        return {k: values[0][k] if all(v[k] == values[0][k] for v in values) else None for k in OPTIONS}
-
     def selection(event=None):
         nonlocal selected, draft
         if loading or rendering: return
@@ -705,10 +730,10 @@ def gui(backend):
         controller.pending = None
         write_preview('')
         try:
-            draft = SettingsDraft(initial_from_information(selected) if selected else {k: v[0] for k, v in OPTIONS.items()})
+            draft = SettingsDraft(controller.initial_settings(selected, information) if selected else settings({}))
             hint.set('Mixed values stay unchanged until edited.' if len(selected) > 1 else 'Edit settings below, then review changes before saving.')
         except (RuntimeError, ValueError, OSError) as exc:
-            draft = SettingsDraft({k: v[0] for k, v in OPTIONS.items()})
+            draft = SettingsDraft(settings({}))
             hint.set(str(exc))
         for key in variables: reset(key)
         title.set(selected[0] if len(selected) == 1 else str(len(selected)) + ' packages selected')
@@ -724,14 +749,13 @@ def gui(backend):
         generation = render_generation[0]
         rendering = True
         table.delete(*table.get_children())
-        filtered = [r for r in rows if query.get().lower() in r['package'].lower() and
-                    (scope.get() == 'all' or (scope.get() == 'configured' and information[r['package']]['state'] != 'disabled') or r.get(scope.get(), False))]
+        filtered = visible_packages(information, query.get(), scope.get())
         def batch(offset=0):
             nonlocal rendering
             if generation != render_generation[0]: return
-            for row in filtered[offset:offset+100]:
-                p = row['package']
-                table.insert('', 'end', iid=p, text=p, values=('Yes' if row['installed'] else 'No', information[p]['state']))
+            for p in filtered[offset:offset+100]:
+                row = information[p]
+                table.insert('', 'end', iid=p, text=p, values=('Yes' if row['installed'] else 'No', row['state']))
             if offset+100 < len(filtered): app.after(1, lambda: batch(offset+100))
             else:
                 table.selection_set([p for p in selected if table.exists(p)])
@@ -746,8 +770,6 @@ def gui(backend):
     def stage(action):
         if busy: return
         try:
-            if action in ('configure', 'adopt'):
-                for package in selected: settings({**backend.effective_settings(package), **draft.edits})
             values = draft.edits if action in ('configure', 'adopt') else {'root': variables['root'].get()} if action == 'setup-workspaces' else {}
             text = controller.stage(action, selected, values)
             summary.set(action.title() + ': ' + (', '.join(selected) if action != 'setup-workspaces' else 'Portage hooks') + '\n' + ', '.join(labels[k] + ': ' + str(v) for k, v in values.items()))
@@ -767,36 +789,35 @@ def gui(backend):
         if busy: return
         busy = True; error.set(''); status.set(description); controls()
         def worker():
-            try: events.put((done, work(), None))
-            except Exception as exc: events.put((done, None, exc))
-        threading.Thread(target=worker, daemon=True).start()
-
-    def poll():
-        nonlocal busy
-        try:
-            done, result, exc = events.get_nowait()
+            nonlocal result, failure
+            try:
+                result = work()
+            except Exception as exc:
+                failure = str(exc).strip() or type(exc).__name__ + ': operation failed'
+        def poll():
+            nonlocal busy
+            if thread.is_alive():
+                app.after(60, poll)
+                return
             busy = False
-            status.set((str(exc).strip() or type(exc).__name__ + ': operation failed') if exc else 'Ready')
-            if exc: error.set(str(exc).strip() or type(exc).__name__ + ': operation failed')
+            status.set(failure or 'Ready')
+            if failure: error.set(failure)
             else: done(result)
             controls()
-        except queue.Empty: pass
-        poll_timer[:] = [app.after(60, poll)]
-
-    def discover():
-        catalog = backend.portage.packages()
-        snapshot = backend.snapshot()
-        return catalog, {r['package']: snapshot.catalog_info(r['package']) for r in catalog}
+        result = failure = None
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        app.after(60, poll)
 
     def loaded(result):
-        nonlocal rows, information, selected
-        rows, information = result
+        nonlocal information, selected
+        information = result
         selected = [p for p in selected if p in information]
         refresh()
         if selected:
-            try: draft.initial = initial_from_information(selected)
+            try: draft.initial = controller.initial_settings(selected, information)
             except (ValueError, RuntimeError, OSError) as exc:
-                draft.initial = {k: v[0] for k, v in OPTIONS.items()}
+                draft.initial = settings({})
                 hint.set(str(exc))
             for key in variables: reset(key)
 
@@ -804,7 +825,7 @@ def gui(backend):
         if not controller.pending: return
         def work():
             controller.save()
-            return discover()
+            return backend.discover()
         def done(result):
             draft.edits.clear(); loaded(result); status.set('Changes saved')
         background(work, done)
@@ -829,7 +850,6 @@ def gui(backend):
     form.columnconfigure(1, weight=1)
     toolbar = ttk.Frame(workspace_page); toolbar.pack(fill='x', pady=14)
     output = tk.Text(workspace_page, wrap='word', height=15, state='disabled'); output.pack(fill='both', expand=True)
-    operation_buttons = []
     def operation(action):
         keys = ['root']
         if action in ('status', 'pack', 'unpack'): keys += ['name', 'profile']
@@ -843,9 +863,7 @@ def gui(backend):
             output.configure(state='normal'); output.delete('1.0', 'end'); output.insert('1.0', result.strip() or ('No workspaces found.' if action == 'list' else 'Operation completed without output.')); output.configure(state='disabled')
         background(lambda: workspace(request), done)
     for label, action in (('Refresh / List', 'list'), ('Status', 'status'), ('Pack', 'pack'), ('Unpack', 'unpack'), ('Compress idle', 'gc')):
-        button = ttk.Button(toolbar, text=label, command=lambda a=action: operation(a))
-        button.pack(side='left', padx=(0, 8))
-        operation_buttons.append(button)
+        auxiliary(toolbar, text=label, command=lambda a=action: operation(a)).pack(side='left', padx=(0, 8))
     def tab_changed(event=None):
         if busy and controller.pending:
             tabs.select(review)
@@ -863,7 +881,7 @@ def gui(backend):
     def reload_catalog():
         if busy: return
         if permit_discard():
-            clear(); background(discover, loaded, 'Refreshing package catalog...')
+            clear(); background(backend.discover, loaded, 'Refreshing package catalog...')
     auxiliary(browser, text='Refresh catalog', command=reload_catalog).pack(fill='x')
     cpu_button = ttk.Button(pages['Performance'], text='Use available CPUs', command=lambda: (inherits['jobs'].set(False), variables['jobs'].set(str(available_cpus()))))
     cpu_button.grid(row=40, column=0, sticky='w')
@@ -871,12 +889,11 @@ def gui(backend):
     app.protocol('WM_DELETE_WINDOW', lambda: app.destroy() if not busy and permit_discard() else None)
     app.manager = dict(table=table, variables=variables, inherits=inherits, tabs=tabs, pages=pages, review=review, stage=stage, back=back, clear=clear, commit=commit, controller=controller, query=query, navigation=navigation, workspace_vars=workspace_vars, operation=operation, error=error, hint=hint)
     controls()
-    poll_timer[:] = [app.after(60, poll)]
     def destroyed(event):
         if event.widget is app:
             for timer in app.tk.splitlist(app.tk.call('after', 'info')): app.after_cancel(timer)
     app.bind('<Destroy>', destroyed)
-    app.after(0, lambda: background(discover, loaded, 'Loading package catalog...'))
+    app.after(0, lambda: background(backend.discover, loaded, 'Loading package catalog...'))
     app.mainloop()
 
 def available_cpus():
@@ -889,31 +906,17 @@ def tui(backend):
         import curses
     except ImportError as error:
         raise RuntimeError('install Python curses / enable the tui USE flag') from error
-    controller = Controller(backend)
     from concurrent.futures import ThreadPoolExecutor
-    executor = ThreadPoolExecutor(max_workers=1)
+    controller = Controller(backend)
     def run(screen):
         selected, index, query, message, scope = set(), 0, '', '', 'all'
         def work(function):
-            future = executor.submit(function)
-            while not future.done():
-                screen.erase()
-                screen.addnstr(0, 0, 'Working... please wait', max(1, screen.getmaxyx()[1]-1))
-                screen.refresh()
-                import time
-                time.sleep(.02)
-            return future.result()
-        def discover():
-            package_rows = backend.portage.packages()
-            snapshot = backend.snapshot()
-            return package_rows, {r['package']: snapshot.catalog_info(r['package']) for r in package_rows}
-        package_rows, information = work(discover)
-        row_index = {r['package']: r for r in package_rows}
-        rows = [r['package'] for r in package_rows]
+            screen.erase()
+            screen.addnstr(0, 0, 'Working... please wait', max(1, screen.getmaxyx()[1]-1))
+            screen.refresh()
+            return executor.submit(function).result()
+        information = work(backend.discover)
         def ask(prompt):
-            if '\n' in prompt:
-                pager(prompt)
-                return ''
             screen.clear()
             screen.addstr(0, 0, prompt[:max(1, screen.getmaxyx()[1]-1)])
             curses.echo()
@@ -936,7 +939,7 @@ def tui(backend):
         previous_filter, visible = None, []
         while True:
             if previous_filter != (query, scope):
-                visible = [p for p in rows if query.lower() in p.lower() and (scope == 'all' or (scope == 'configured' and information[p]['state'] != 'disabled') or row_index[p].get(scope, False))]
+                visible = visible_packages(information, query, scope)
                 previous_filter = (query, scope)
             index = max(0, min(index, len(visible)-1))
             screen.erase()
@@ -960,7 +963,7 @@ def tui(backend):
                     action = {ord('c'):'configure', ord('a'):'adopt', ord('d'):'disable', ord('w'):'setup-workspaces'}[key]
                     values = {}
                     if action in ('configure', 'adopt'):
-                        initial = controller.initial_settings(sorted(selected))
+                        initial = controller.initial_settings(sorted(selected), information)
                         for name, (default, kind, help_text) in OPTIONS.items():
                             current = initial[name] if initial[name] is not None else '<mixed>'
                             value = ask(f'{name}: {help_text} ({kind}; current {current}; Enter keeps; inherit clears jobs/load; jobs=cpus uses available CPUs)')
@@ -981,32 +984,28 @@ def tui(backend):
                 elif key == ord('r'):
                     pager(diff(controller.pending) if controller.pending else 'No pending edits.')
                     controller.reviewed = True
-                elif key == ord('s'):
-                    if not controller.reviewed: raise RuntimeError('Press r to review before saving')
-                    work(controller.save)
-                    package_rows, information = work(discover)
-                    rows = [r['package'] for r in package_rows]
-                    row_index = {r['package']: r for r in package_rows}
-                    selected.intersection_update(rows)
-                    previous_filter = None; message = 'Saved.'
-                elif key == ord('R'):
-                    if not controller.pending or ask('Discard pending edits and refresh? type yes:') == 'yes':
+                elif key in (ord('s'), ord('R')):
+                    if key == ord('s'):
+                        if not controller.reviewed: raise RuntimeError('Press r to review before saving')
+                        work(controller.save)
+                        message = 'Saved.'
+                    else:
+                        if controller.pending and ask('Discard pending edits and refresh? type yes:') != 'yes':
+                            continue
                         controller.pending = None
-                        package_rows, information = work(discover)
-                        rows = [r['package'] for r in package_rows]
-                        row_index = {r['package']: r for r in package_rows}
-                        selected.intersection_update(rows)
-                        previous_filter = None
                         message = 'Catalog refreshed.'
-                elif key == ord('?'): ask('\n'.join(k + ': ' + v[2] for k, v in OPTIONS.items()))
+                    information = work(backend.discover)
+                    selected.intersection_update(information)
+                    previous_filter = None
+                elif key == ord('?'): pager('\n'.join(k + ': ' + v[2] for k, v in OPTIONS.items()))
                 elif key == ord('z'):
                     if ask('Discard pending edits? type yes:') == 'yes': controller.pending = None
                 elif key == ord('q'):
                     if not controller.pending or ask('Discard pending edits? type yes:') == 'yes': return
             except (RuntimeError, ValueError, OSError) as error:
                 message = str(error).strip() or type(error).__name__ + ': operation failed'
-    try: curses.wrapper(run)
-    finally: executor.shutdown(wait=True, cancel_futures=True)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        curses.wrapper(run)
 
 
 def main():
@@ -1045,14 +1044,16 @@ def main():
     elif args.action == 'workspaces':
         print(workspace(dict(action=args.workspace_action, root=args.root, name=args.name, profile=args.profile, compression=args.compression, idle_seconds=args.idle_seconds)), end='')
     elif args.action in ('packages', 'show'):
+        snapshot = backend.snapshot()
         if args.action == 'show':
-            result = [backend.show(p) for p in args.packages]
+            result = [snapshot.show(p) for p in args.packages]
         else:
             result = []
+            query = args.search.lower()
             for row in backend.portage.packages():
-                if args.search.lower() not in row['package'].lower(): continue
-                info = backend.show(row['package'])
+                if query not in row['package'].lower(): continue
                 if args.filter in ('installed', 'available') and not row[args.filter]: continue
+                info = snapshot.show(row['package'])
                 if args.filter == 'configured' and info['state'] == 'disabled': continue
                 result.append({**row, **info})
         print(json.dumps(result, indent=2) if args.json else '\n'.join(r['package'] + ': ' + r['state'] for r in result))

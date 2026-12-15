@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use built-in replay classification and avoid single-literal list allocations.
+// Share reference evaluation and pattern substitutions.
+// Read nested recipe expressions from their original storage.
+// Propagate exact fingerprint memo eligibility through immutable AST children.
 // Own invocation state and publish coherent generations with typed freshness.
 // Flatten concatenation identities so repeated += does not exhaust runtime AST
 // depth. Validate serialized runtime expressions before lazily restoring their
@@ -34,7 +38,6 @@
 #include "graph_optimization.h"
 #include "incremental_eval.h"
 
-#include <unordered_set>
 #include <vector>
 
 #include "eval.h"
@@ -71,6 +74,7 @@ std::string Value::DebugString(const Value* v) {
 
 class Literal : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override { return true; }
   bool AppendIncrementalIdentity(std::string* data) const override {
     AppendGraphString("literal", data);
     AppendGraphString(s_, data);
@@ -99,41 +103,30 @@ class Literal : public Value {
 
 class ValueList : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override {
+    return VisitLeaves([](const Value* child) {
+      return child->SupportsFingerprintMemoization();
+    });
+  }
   bool IsIncrementalCandidate(bool full) const override {
     return full && vals_.size() >= 4;
   }
   bool AppendIncrementalIdentity(std::string* data) const override {
     AppendGraphString("list", data);
-    std::vector<const Value*> pending(vals_.rbegin(), vals_.rend());
-    while (!pending.empty()) {
-      const Value* child = pending.back();
-      pending.pop_back();
-      if (const auto* list = dynamic_cast<const ValueList*>(child)) {
-        pending.insert(pending.end(), list->vals_.rbegin(), list->vals_.rend());
-        continue;
-      }
-      if (child->IncrementalIdentity().empty())
+    return VisitLeaves([&](const Value* child) {
+      const auto identity = child->IncrementalIdentity();
+      if (identity.empty())
         return false;
-      AppendGraphString(child->IncrementalIdentity(), data);
-    }
-    return true;
+      AppendGraphString(identity, data);
+      return true;
+    });
   }
-  ValueList(const Loc& loc) : Value(loc) {}
+  ValueList(const Loc& loc, Value* v1, Value* v2, Value* v3)
+      : Value(loc), vals_{v1, v2, v3} {}
 
-  ValueList(const Loc& loc, Value* v1, Value* v2, Value* v3) : ValueList(loc) {
-    vals_.reserve(3);
-    vals_.push_back(v1);
-    vals_.push_back(v2);
-    vals_.push_back(v3);
-  }
+  ValueList(const Loc& loc, Value* v1, Value* v2) : Value(loc), vals_{v1, v2} {}
 
-  ValueList(const Loc& loc, Value* v1, Value* v2) : ValueList(loc) {
-    vals_.reserve(2);
-    vals_.push_back(v1);
-    vals_.push_back(v2);
-  }
-
-  ValueList(const Loc& loc, std::vector<Value*>* values) : ValueList(loc) {
+  ValueList(const Loc& loc, std::vector<Value*>* values) : Value(loc) {
     values->shrink_to_fit();
     values->swap(vals_);
   }
@@ -181,11 +174,34 @@ class ValueList : public Value {
   }
 
  private:
+  // Long += chains must not consume the C++ call stack. Flat expressions
+  // need no scratch storage.
+  template <class Visit>
+  bool VisitLeaves(Visit visit) const {
+    std::vector<const Value*> pending;
+    for (const Value* child : vals_) {
+      for (;;) {
+        if (const auto* list = dynamic_cast<const ValueList*>(child)) {
+          pending.insert(pending.end(), list->vals_.rbegin(),
+                         list->vals_.rend());
+        } else if (!visit(child)) {
+          return false;
+        }
+        if (pending.empty())
+          break;
+        child = pending.back();
+        pending.pop_back();
+      }
+    }
+    return true;
+  }
+
   std::vector<Value*> vals_;
 };
 
 class SymRef : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override { return true; }
   bool AppendIncrementalIdentity(std::string* data) const override {
     AppendGraphString("reference", data);
     AppendGraphString(name_.str(), data);
@@ -207,11 +223,7 @@ class SymRef : public Value {
     if (region.reused())
       return;
     ev->CheckStack();
-    Var* v = ev->LookupVarForEval(name_);
-    v->Used(ev, name_);
-    v->Eval(ev, s);
-    v->CheckCurrentReferencingFile(ev->loc(), name_.c_str());
-    ev->VarEvalComplete(name_);
+    ev->EvalReference(name_, s);
   }
 
   virtual std::string DebugString_() const override {
@@ -224,12 +236,16 @@ class SymRef : public Value {
 
 class VarRef : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override {
+    return name_->SupportsFingerprintMemoization();
+  }
   bool IsIncrementalCandidate(bool full) const override { return full; }
   bool AppendIncrementalIdentity(std::string* data) const override {
-    if (name_->IncrementalIdentity().empty())
+    const auto identity = name_->IncrementalIdentity();
+    if (identity.empty())
       return false;
     AppendGraphString("dynamic-reference", data);
-    AppendGraphString(name_->IncrementalIdentity(), data);
+    AppendGraphString(identity, data);
     return true;
   }
   explicit VarRef(const Loc& loc, Value* n) : Value(loc), name_(n) {}
@@ -253,22 +269,13 @@ class VarRef : public Value {
     const std::string&& name = name_->Eval(ev);
     ev->DecrementEvalDepth();
     Symbol sym = Intern(name);
-    Var* v = ev->LookupVarForEval(sym);
-
     if (name.rfind("shell", 0) == 0) {
       std::string result;
-
-      v->Used(ev, sym);
-      v->Eval(ev, &result);
-
+      ev->EvalReference(sym, &result);
       *s += result;
     } else {
-      v->Used(ev, sym);
-      v->Eval(ev, s);
+      ev->EvalReference(sym, s);
     }
-
-    v->CheckCurrentReferencingFile(ev->loc(), name.c_str());
-    ev->VarEvalComplete(sym);
   }
 
   virtual std::string DebugString_() const override {
@@ -281,13 +288,19 @@ class VarRef : public Value {
 
 class VarSubst : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override {
+    return name_->SupportsFingerprintMemoization() &&
+           pat_->SupportsFingerprintMemoization() &&
+           subst_->SupportsFingerprintMemoization();
+  }
   bool IsIncrementalCandidate(bool full) const override { return full; }
   bool AppendIncrementalIdentity(std::string* data) const override {
     AppendGraphString("substitution", data);
     for (const Value* child : {name_, pat_, subst_}) {
-      if (child->IncrementalIdentity().empty())
+      const auto identity = child->IncrementalIdentity();
+      if (identity.empty())
         return false;
-      AppendGraphString(child->IncrementalIdentity(), data);
+      AppendGraphString(identity, data);
     }
     return true;
   }
@@ -319,16 +332,8 @@ class VarSubst : public Value {
     ev->DecrementEvalDepth();
     v->Used(ev, sym);
     const std::string&& value = v->Eval(ev);
-    WordWriter ww(s);
-    Pattern pat(pat_str);
-    const bool remove_matches =
-        subst.empty() && pat_str.find('%') != std::string::npos;
-    for (std::string_view tok : WordScanner(value)) {
-      if (remove_matches && pat.Match(tok))
-        continue;
-      ww.MaybeAddSeparator();
-      pat.AppendSubstRef(tok, subst, s);
-    }
+    Pattern(pat_str).SubstituteWords(value, subst,
+                                     Pattern::Substitution::Reference, s);
   }
 
   virtual std::string DebugString_() const override {
@@ -345,24 +350,30 @@ class VarSubst : public Value {
 
 class Func : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override {
+    for (const Value* argument : args_)
+      if (!argument->SupportsFingerprintMemoization())
+        return false;
+    return true;
+  }
   bool IsIncrementalCandidate(bool full) const override {
-    const std::string_view name(fi_->name);
-    return name == "sort" || name == "filter" || name == "filter-out" ||
-           name == "patsubst" || name == "subst" ||
-           (full && (name == "if" || name == "and" || name == "or" ||
-                     name == "join" || name == "wordlist"));
+    return fi_->replay == FuncInfo::Replay::Candidate ||
+           (full && fi_->replay == FuncInfo::Replay::FullOnly);
   }
   bool AppendIncrementalIdentity(std::string* data) const override {
     AppendGraphString("function", data);
     AppendGraphString(fi_->name, data);
     for (const Value* child : args_) {
-      if (child->IncrementalIdentity().empty())
+      const auto identity = child->IncrementalIdentity();
+      if (identity.empty())
         return false;
-      AppendGraphString(child->IncrementalIdentity(), data);
+      AppendGraphString(identity, data);
     }
     return true;
   }
-  Func(const Loc& loc, const FuncInfo* fi) : Value(loc), fi_(fi) {}
+  Func(const Loc& loc, const FuncInfo* fi) : Value(loc), fi_(fi) {
+    args_.reserve(fi->arity);
+  }
 
   ~Func() {
     if (DrainingSession())
@@ -377,24 +388,10 @@ class Func : public Value {
     EvaluationRegion region(ev, this, s);
     if (region.reused())
       return;
-    bool barrier = false;
-    if (ev->incremental_evaluator()->enabled()) {
-      const std::string_view function(fi_->name);
-      // State replay classifies operations only while recording. Direct
-      // execution invalidates filesystem epochs at the actual I/O APIs.
-      static const std::unordered_set<std::string_view> pure = {
-          "patsubst",   "strip",    "subst",     "findstring", "filter",
-          "filter-out", "sort",     "word",      "wordlist",   "words",
-          "firstword",  "lastword", "join",      "dir",        "notdir",
-          "suffix",     "basename", "addsuffix", "addprefix",  "if",
-          "and",        "or",       "value",     "origin",     "flavor",
-          "intcmp",     "call",     "foreach"};
-      const bool native_observation =
-          function == "wildcard" || function == "file" || function == "shell";
-      barrier = !native_observation && !pure.count(function);
-      if (barrier)
-        ev->incremental_evaluator()->Effect();
-    }
+    const bool barrier = fi_->replay == FuncInfo::Replay::Barrier &&
+                         ev->incremental_evaluator()->enabled();
+    if (barrier)
+      ev->incremental_evaluator()->Effect();
     ScopedFrame frame(ev->Enter(FrameType::FUNCALL, fi_->name, Location()));
     ev->CheckStack();
     LOG("Invoke func %s(%s)", name(), JoinValues(args_, ",").c_str());
@@ -464,7 +461,7 @@ bool ValidateRuntimeExpression(std::string_view record, unsigned depth = 0) {
   const FuncInfo* info = nullptr;
   if (kind == "function") {
     if (!ConsumeGraphStringView(&record, &field) ||
-        !(info = GetFuncInfo(std::string(field))))
+        !(info = GetFuncInfo(field)))
       return false;
   }
   size_t count = 0;
@@ -483,6 +480,7 @@ bool ValidateRuntimeExpression(std::string_view record, unsigned depth = 0) {
 
 class LazyRuntimeExpression : public Value {
  public:
+  bool SupportsFingerprintMemoization() const override { return true; }
   LazyRuntimeExpression(std::string_view record,
                         std::shared_ptr<const void> storage)
       : Value(Loc()), storage_(std::move(storage)), record_(record) {}
@@ -545,11 +543,11 @@ Value* Value::RestoreRecipeExpression(std::string_view record,
                                       const Loc& loc) {
   if (depth > 256)
     return nullptr;
-  std::string kind, text;
-  if (!ConsumeGraphString(&record, &kind))
+  std::string_view kind, text;
+  if (!ConsumeGraphStringView(&record, &kind))
     return nullptr;
   if (kind == "literal" || kind == "reference") {
-    if (!ConsumeGraphString(&record, &text) || !record.empty())
+    if (!ConsumeGraphStringView(&record, &text) || !record.empty())
       return nullptr;
     return kind == "literal"
                ? static_cast<Value*>(new Literal(Intern(text).str(), loc))
@@ -557,12 +555,12 @@ Value* Value::RestoreRecipeExpression(std::string_view record,
   }
   const FuncInfo* info = nullptr;
   if (kind == "function") {
-    if (!ConsumeGraphString(&record, &text) || !(info = GetFuncInfo(text)))
+    if (!ConsumeGraphStringView(&record, &text) || !(info = GetFuncInfo(text)))
       return nullptr;
   }
   std::vector<std::unique_ptr<Value>> children;
   while (!record.empty()) {
-    if (!ConsumeGraphString(&record, &text))
+    if (!ConsumeGraphStringView(&record, &text))
       return nullptr;
     children.emplace_back(RestoreRecipeExpression(text, depth + 1, loc));
     if (!children.back())
@@ -903,8 +901,13 @@ Value* ParseExprImpl(Loc* loc,
       }
 
       size_t n;
-      list.push_back(ParseDollar(loc, s.substr(i), &n));
+      Value* value = ParseDollar(loc, s.substr(i), &n);
       i += n;
+      if (list.empty() && i == s.size()) {
+        *index_out = i;
+        return value;
+      }
+      list.push_back(value);
       b = i;
       i--;
       continue;
@@ -982,8 +985,13 @@ Value* ParseExprImpl(Loc* loc,
     std::string_view rest = s.substr(b, i - b);
     if (trim_right_space)
       rest = TrimRightSpace(rest);
-    if (!rest.empty())
+    if (!rest.empty()) {
+      if (list.empty()) {
+        *index_out = i;
+        return new Literal(rest);
+      }
       list.push_back(new Literal(rest));
+    }
   }
   *index_out = i;
   return Value::NewExpr(list_loc, &list);

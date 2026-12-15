@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow session-owned expressions and drop unused statement text and logging.
 // Own invocation state and publish coherent generations with typed freshness.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
@@ -55,25 +56,19 @@ enum struct CondOp {
   IFNDEF,
 };
 
+// Expression pointers borrow session storage, including shared rule bodies.
 struct Stmt : public SessionAllocated<Stmt> {
  public:
-  virtual ~Stmt();
+  virtual ~Stmt() = default;
 
   Loc loc() const { return loc_; }
   void set_loc(Loc loc) { loc_ = loc; }
-  std::string_view orig() const { return orig_; }
 
   void Eval(Evaluator*) const;
   virtual void EvalStatement(Evaluator* ev) const = 0;
 
-  virtual std::string DebugString() const = 0;
-
- protected:
-  Stmt();
-
  private:
   Loc loc_;
-  std::string_view orig_;
 };
 
 /* Parsed "rule statement" before evaluation is kept as
@@ -89,11 +84,7 @@ struct RuleStmt : public Stmt {
   enum { SEP_NULL, SEP_SEMICOLON, SEP_EQ, SEP_FINALEQ } sep;
   Value* rhs;
 
-  virtual ~RuleStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct AssignStmt : public Stmt {
@@ -102,14 +93,9 @@ struct AssignStmt : public Stmt {
   std::string_view orig_rhs;
   AssignOp op;
   AssignDirective directive;
-  bool is_final;
+  bool is_final = false;
 
-  AssignStmt() : is_final(false) {}
-  virtual ~AssignStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 
   Symbol GetLhsSymbol(Evaluator* ev) const;
 
@@ -120,22 +106,14 @@ struct AssignStmt : public Stmt {
 struct UndefineStmt : public Stmt {
   Value* lhs;
 
-  virtual ~UndefineStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct CommandStmt : public Stmt {
   Value* expr;
   std::string_view orig;
 
-  virtual ~CommandStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct IfStmt : public Stmt {
@@ -145,53 +123,33 @@ struct IfStmt : public Stmt {
   std::vector<Stmt*> true_stmts;
   std::vector<Stmt*> false_stmts;
 
-  virtual ~IfStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct IncludeStmt : public Stmt {
   Value* expr;
   bool should_exist;
 
-  virtual ~IncludeStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct VpathStmt : public Stmt {
   Value* expr;
 
-  virtual ~VpathStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct ExportStmt : public Stmt {
   Value* expr;
   bool is_export;
 
-  virtual ~ExportStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 struct ParseErrorStmt : public Stmt {
   std::string msg;
 
-  virtual ~ParseErrorStmt();
-
-  virtual void EvalStatement(Evaluator* ev) const;
-
-  virtual std::string DebugString() const;
+  void EvalStatement(Evaluator* ev) const override;
 };
 
 #endif  // STMT_H_

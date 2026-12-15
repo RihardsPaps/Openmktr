@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid reading the phase clock when statistics are disabled.
 // Separate monotonic duration measurements from filesystem wall time.
 // Fork changes are covered by MPL-2.0; see docs/LICENSING.md.
 // Copyright 2015 Google Inc. All rights reserved
@@ -22,6 +23,7 @@
 #include <sys/time.h>
 #include <time.h>
 
+#include "flags.h"
 #include "log.h"
 #include "stats.h"
 
@@ -47,9 +49,12 @@ double GetMonotonicTime() {
 }
 
 ScopedTimeReporter::ScopedTimeReporter(const char* name)
-    : name_(name), start_(GetMonotonicTime()) {}
+    : name_(g_flags.enable_stat_logs || g_flags.stats_json ? name : nullptr),
+      start_(name_ ? GetMonotonicTime() : 0) {}
 
 ScopedTimeReporter::~ScopedTimeReporter() {
+  if (!name_)
+    return;
   double elapsed = GetMonotonicTime() - start_;
   LOG_STAT("%s: %f", name_, elapsed);
   RecordPhaseTime(name_, elapsed);

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share direct shell eligibility with deferred recipe execution.
 // Expose process supervision independently from filesystem observations.
 // Changed by the Openmktr fork, maintained by Rihards Paps and Haralds Paps.
 // Upstream material retains Apache-2.0 terms. Fork changes are covered by
@@ -47,6 +48,15 @@ enum struct RedirectStderr {
   STDOUT,
   DEV_NULL,
 };
+
+inline constexpr size_t kRecipeArgumentLimit = 120000;
+
+inline bool IsSimpleRecipeShell(std::string_view shell,
+                                std::string_view flags) {
+  return !shell.empty() && shell.front() == '/' &&
+         shell.find_first_of(" $") == std::string_view::npos &&
+         flags.find_first_of(" \t\r\n'\"\\$`") == std::string_view::npos;
+}
 
 // Returns a POSIX wait status. Launch errors are ordinary failed commands
 // (127 for a missing executable, 126 for infrastructure failures).

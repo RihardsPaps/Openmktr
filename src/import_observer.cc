@@ -395,8 +395,9 @@ struct Observer {
   }
 
   bool Descriptor(pid_t pid, int fd) const {
-    std::string path =
-        Link("/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd));
+    const std::string descriptor =
+        "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
+    std::string path = Link(descriptor);
     if (path.compare(0, 6, "pipe:[") == 0 ||
         path.compare(0, 11, "anon_inode:") == 0)
       return true;
@@ -410,8 +411,6 @@ struct Observer {
       return false;
     }
     struct stat metadata;
-    const std::string descriptor =
-        "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
     return stat(descriptor.c_str(), &metadata) != 0 ||
            !S_ISREG(metadata.st_mode) || metadata.st_nlink <= 1;
   }
@@ -551,7 +550,6 @@ struct Observer {
       case SYS_pread64:
       case SYS_preadv:
       case SYS_preadv2:
-        return Input(pid, a[0]);
       case SYS_dup:
         return Input(pid, a[0]);
       case SYS_dup2:
@@ -616,52 +614,8 @@ struct Observer {
         return children.count(a[0]) && children.count(a[1]);
       case SYS_tkill:
         return children.count(a[0]);
-      case SYS_socket:
-      case SYS_connect:
-      case SYS_bind:
-      case SYS_sendto:
-      case SYS_sendmsg:
-      case SYS_sendmmsg:
-      case SYS_ptrace:
-      case SYS_process_vm_writev:
-      case SYS_mount:
-      case SYS_umount2:
-      case SYS_pivot_root:
-      case SYS_chroot:
-      case SYS_unshare:
-      case SYS_setns:
-      case SYS_setxattr:
-      case SYS_lsetxattr:
-      case SYS_fsetxattr:
-      case SYS_removexattr:
-      case SYS_lremovexattr:
-      case SYS_fremovexattr:
-      case SYS_mknodat:
-      case SYS_reboot:
-      case SYS_swapon:
-      case SYS_swapoff:
-      case SYS_init_module:
-      case SYS_finit_module:
-      case SYS_delete_module:
-      case SYS_bpf:
-      case SYS_perf_event_open:
-      case SYS_open_by_handle_at:
-      case SYS_io_setup:
-      case SYS_io_submit:
-      case SYS_semget:
-      case SYS_semctl:
-      case SYS_semop:
-      case SYS_shmget:
-      case SYS_shmctl:
-      case SYS_shmat:
-      case SYS_msgget:
-      case SYS_msgsnd:
-      case SYS_msgctl:
-#ifdef SYS_io_uring_setup
-      case SYS_io_uring_setup:
-      case SYS_io_uring_enter:
-#endif
-        return false;
+      // Deny every unlisted operation, including networking, tracing,
+      // namespace changes and asynchronous I/O.
       default:
         return false;
     }
@@ -703,10 +657,7 @@ int ObserveImport(pid_t child, const std::string& directory) {
   observer.children.insert(child);
   observer.descendants.insert(child);
   int status = 0;
-  pid_t initial;
-  do {
-    initial = waitpid(child, &status, 0);
-  } while (initial < 0 && errno == EINTR);
+  const pid_t initial = HANDLE_EINTR(waitpid(child, &status, 0));
   bool valid =
       !observer.cache.empty() && initial == child && WIFSTOPPED(status);
   if (initial == child && (WIFEXITED(status) || WIFSIGNALED(status)))

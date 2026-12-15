@@ -1,4 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use explicit stacks for serial builds and intermediate freshness.
+// Avoid irrelevant directory probes and repeated ignored-edge searches.
+// Reuse buffered output storage when reading a synchronized recipe spool.
+// Share recipe launch and completion paths and track cycles in node state.
+// Share shell quoting, identifier checks and recursive command recognition.
 // Reobserve recipe-less targets after prerequisites materialize their files.
 // Keep peer file timestamps distinct when implicit outputs share a producer.
 // Compare truncated timestamps consistently without lowering the newest input.
@@ -45,11 +50,12 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -72,6 +78,48 @@
 #include "symtab.h"
 #include "var.h"
 
+bool IsRecursiveKatiCommand(std::string_view command) {
+  // Recursive Kati commands may be wrapped in shell conditionals, directory
+  // setup, or environment exports before the marker. Looking only at the
+  // first token made those commands consume a jobserver token while their
+  // child Kati tried to acquire the remaining token, causing a recursive
+  // deadlock (especially at -j1). KATI_DEPTH remains the preferred marker for
+  // commands emitted by older graphs. New graphs keep MAKE as a single safe
+  // executable path, so recognize that path as a recursive boundary too.
+  if (command.find("KATI_DEPTH=") != std::string_view::npos)
+    return true;
+
+  const std::string& executable = g_flags.executable_path;
+  if (executable.empty())
+    return false;
+
+  size_t pos = command.find(executable);
+  while (pos != std::string_view::npos) {
+    // Exported MAKE=/path/to/omktr is data, not a recursive invocation.
+    // Recipe environment prefixes are common, and treating one as a command
+    // would execute an ordinary recipe even during a recursive dry run.
+    size_t value_start = pos;
+    if (value_start > 0 &&
+        (command[value_start - 1] == '\'' || command[value_start - 1] == '"'))
+      --value_start;
+    const bool assignment_value =
+        value_start > 0 && command[value_start - 1] == '=';
+    const bool start = pos == 0 ||
+                       isspace(static_cast<unsigned char>(command[pos - 1])) ||
+                       command[pos - 1] == '\'' || command[pos - 1] == '"' ||
+                       command[pos - 1] == '=' || command[pos - 1] == ';';
+    const size_t end = pos + executable.size();
+    const bool finish = end == command.size() ||
+                        isspace(static_cast<unsigned char>(command[end])) ||
+                        command[end] == '\'' || command[end] == '"' ||
+                        command[end] == ';';
+    if (start && finish && !assignment_value)
+      return true;
+    pos = command.find(executable, pos + 1);
+  }
+  return false;
+}
+
 namespace {
 
 constexpr FileStamp kNotExist = FileStamp::Missing();
@@ -89,71 +137,21 @@ static FileStamp Resolution(const DepNode& node, FileStamp timestamp) {
   return node.low_resolution ? timestamp.LowResolution() : timestamp;
 }
 
-static bool IsRecursiveKatiCommandMarker(const std::string& command) {
-  // Recursive Kati commands may be wrapped in shell conditionals, directory
-  // setup, or environment exports before the marker. Looking only at the
-  // first token made those commands consume a jobserver token while their
-  // child Kati tried to acquire the remaining token, causing a recursive
-  // deadlock (especially at -j1). KATI_DEPTH remains the preferred marker for
-  // commands emitted by older graphs. New graphs keep MAKE as a single safe
-  // executable path, so recognize that path as a recursive boundary too.
-  if (command.find("KATI_DEPTH=") != std::string::npos)
-    return true;
-
-  const std::string& executable = g_flags.executable_path;
-  if (executable.empty())
-    return false;
-
-  size_t pos = command.find(executable);
-  while (pos != std::string::npos) {
-    // Exported MAKE=/path/to/omktr is data, not a recursive invocation.
-    // Recipe environment prefixes are common, and treating one as a command
-    // would execute an ordinary recipe even during a recursive dry run.
-    size_t value_start = pos;
-    if (value_start > 0 &&
-        (command[value_start - 1] == '\'' || command[value_start - 1] == '"'))
-      --value_start;
-    const bool assignment_value =
-        value_start > 0 && command[value_start - 1] == '=';
-    const bool start = pos == 0 || isspace(command[pos - 1]) ||
-                       command[pos - 1] == '\'' || command[pos - 1] == '"' ||
-                       command[pos - 1] == '=' || command[pos - 1] == ';';
-    const size_t end = pos + executable.size();
-    const bool finish = end == command.size() || isspace(command[end]) ||
-                        command[end] == '\'' || command[end] == '"' ||
-                        command[end] == ';';
-    if (start && finish && !assignment_value)
-      return true;
-    pos = command.find(executable, pos + 1);
-  }
-  return false;
-}
-
 class Executor {
-  struct Ancestry {
-    Symbol output;
-    std::shared_ptr<const Ancestry> parent;
+  enum class NodeOutcome { Running, Succeeded, Built, Failed };
+  struct NodeState {
+    NodeOutcome outcome;
+    FileStamp timestamp;
   };
 
  public:
   explicit Executor(Evaluator* ev, bool parallel, bool runtime_bootstrap)
       : ce_(ev),
-        job_limit_(EffectiveJobLimit()),
-        num_commands_(0),
+        job_limit_(std::max(1, g_flags.num_jobs)),
         parallel_(parallel && job_limit_ > 1),
         runtime_bootstrap_(runtime_bootstrap) {
     shell_ = ev->GetShell();
     shellflag_ = ev->GetShellFlag();
-  }
-
-  static int EffectiveJobLimit() {
-    // A shared jobserver, when present, is the authority across recursive
-    // Kati processes.  Do not reduce nested executors based on KATI_DEPTH:
-    // that old heuristic serialized recursive work and made the graph's
-    // effective parallelism depend on recursion depth.  Each executor may
-    // schedule up to the requested local limit; RunCommand obtains a shared
-    // token before starting the actual recipe.
-    return std::max(1, g_flags.num_jobs);
   }
 
   void ExplainNode(const DepNode& n,
@@ -230,106 +228,122 @@ class Executor {
     fflush(stdout);
   }
 
-  bool DependenciesAreCurrent(const DepNode& node,
-                              FileStamp target_timestamp,
-                              std::unordered_set<Symbol>* visiting) {
-    if (!visiting->insert(node.output).second)
-      return false;
-    if (node.is_phony ||
-        std::find(node.DoubleColon().has_prerequisites.begin(),
-                  node.DoubleColon().has_prerequisites.end(),
-                  false) != node.DoubleColon().has_prerequisites.end())
-      return false;
-    for (const auto& dep : node.deps) {
-      const DepNode& child = *dep.second;
+  bool DependenciesAreCurrent(const DepNode& root, FileStamp target) {
+    struct FreshnessVisit {
+      const DepNode* node;
+      FileStamp target;
+      size_t edge;
+    };
+    std::unordered_set<Symbol> visiting;
+    std::vector<FreshnessVisit> stack{{&root, target, 0}};
+    while (!stack.empty()) {
+      auto& visit = stack.back();
+      const DepNode& node = *visit.node;
+      const auto& groups = node.DoubleColon().has_prerequisites;
+      if (!visit.edge &&
+          (!visiting.insert(node.output).second || node.is_phony ||
+           std::find(groups.begin(), groups.end(), false) != groups.end()))
+        return false;
+      const size_t edge = visit.edge++;
+      if (edge == node.deps.size() + node.order_onlys.size()) {
+        visiting.erase(node.output);
+        stack.pop_back();
+        continue;
+      }
+      const bool order = edge >= node.deps.size();
+      const DepNode& child =
+          *(order ? node.order_onlys[edge - node.deps.size()] : node.deps[edge])
+               .second;
       if (child.is_phony || IsWhatIf(child.output))
         return false;
-      const FileStamp child_timestamp = FileStamp::Read(child.output.c_str());
-      if (child_timestamp == kNotExist &&
-          (!child.intermediate || (child.deps.empty() && child.cmds.empty()) ||
-           !DependenciesAreCurrent(child, target_timestamp, visiting)))
-        return false;
-      if (child_timestamp != kNotExist &&
-          (child_timestamp > target_timestamp ||
-           !DependenciesAreCurrent(child, Resolution(child, child_timestamp),
-                                   visiting)))
-        return false;
+      FileStamp stamp = FileStamp::Read(child.output.c_str());
+      if (stamp == kNotExist) {
+        if (order || !child.intermediate ||
+            (child.deps.empty() && child.cmds.empty()))
+          return false;
+        stamp = visit.target;
+      } else {
+        if (!order && stamp > visit.target)
+          return false;
+        stamp = Resolution(child, stamp);
+      }
+      stack.push_back({&child, stamp, 0});
     }
-    for (const auto& dep : node.order_onlys) {
-      const FileStamp order_timestamp =
-          FileStamp::Read(dep.second->output.c_str());
-      if (dep.second->is_phony || IsWhatIf(dep.second->output) ||
-          order_timestamp == kNotExist ||
-          !DependenciesAreCurrent(
-              *dep.second, Resolution(*dep.second, order_timestamp), visiting))
-        return false;
-    }
-    visiting->erase(node.output);
     return true;
   }
 
-  FileStamp ExecNode(const DepNode& n,
-                     const char* needed_by,
-                     std::shared_ptr<const Ancestry> parent = nullptr,
-                     const DepNode* parent_node = nullptr,
-                     const FileStamp* initial_timestamp = nullptr,
-                     std::vector<Command>* prepared_commands = nullptr) {
-    for (auto path = parent; path != nullptr; path = path->parent) {
-      if (path->output == n.output) {
-        WARN("Circular %s <- %s dependency dropped.",
-             needed_by ? needed_by : "(null)", n.output.c_str());
-        return kIgnoredEdge;
-      }
+  struct Visit {
+    explicit Visit(const DepNode& n) : node(n) {}
+    const DepNode& node;
+    NodeState* state = nullptr;
+    std::optional<ScopedFrame> frame;
+    FileStamp output = kNotExist;
+    FileStamp latest = kIgnoredEdge;
+    const NamedDepNode& Input() const {
+      return edge < node.order_onlys.size()
+                 ? node.order_onlys[edge]
+                 : node.deps[edge - node.order_onlys.size()];
     }
-    auto ancestry =
-        parallel_ ? nullptr
-                  : std::make_shared<Ancestry>(Ancestry{n.output, parent});
+    size_t edge = 0;
+    bool failed = false;
+  };
+
+  NodeState Complete(const Visit& visit,
+                     NodeOutcome outcome,
+                     FileStamp timestamp) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    visit.node.execution_updated = timestamp == FileStamp::Updated();
+    if (outcome == NodeOutcome::Built && visit.node.intermediate)
+      built_intermediate_ = true;
+    return *visit.state = {outcome, timestamp};
+  }
+
+  std::optional<NodeState> StartNode(Visit& visit,
+                                     const char* needed_by,
+                                     const DepNode* parent_node,
+                                     const FileStamp* initial_timestamp) {
+    const DepNode& n = visit.node;
+    // Node references survive unordered_map rehash. Only a skipped serial
+    // intermediate can erase its own entry instead of completing it.
+    auto& state = visit.state;
     {
       std::lock_guard<std::mutex> lock(state_mu_);
-      auto found = done_.find(n.output);
-      if (found != done_.end()) {
-        if (found->second.outcome != NodeOutcome::Running)
-          return found->second.timestamp;
-        if (found->second.owner == std::this_thread::get_id()) {
-          WARN("Circular %s <- %s dependency dropped.",
-               needed_by ? needed_by : "(null)", n.output.c_str());
-          return kIgnoredEdge;
-        }
-        // Parallel execution submits only ready nodes, each owned once.
-        // Serial traversal can encounter only its own ancestry above.
-        CHECK(false);
+      auto [found, inserted] = done_.try_emplace(
+          n.output, NodeState{NodeOutcome::Running, kIgnoredEdge});
+      state = &found->second;
+      if (!inserted) {
+        if (state->outcome != NodeOutcome::Running)
+          return *state;
+        // Serial traversal has exactly its ancestors running. Parallel
+        // traversal already dropped back edges before admitting ready nodes.
+        CHECK(!parallel_);
+        WARN("Circular %s <- %s dependency dropped.",
+             needed_by ? needed_by : "(null)", n.output.c_str());
+        return NodeState{NodeOutcome::Succeeded, kIgnoredEdge};
       }
-      if (cancel_requested_.load(std::memory_order_relaxed)) {
-        CompleteNode(n, NodeOutcome::Failed, kNotExist);
-        return kNotExist;
-      }
+      n.execution_updated = false;
+      if (cancel_requested_.load(std::memory_order_relaxed))
+        return *state = {NodeOutcome::Failed, kNotExist};
       // The ready-graph walk already observed source leaves. They have no
       // rule, expansion or dependency work, and need no running transition
       // or second directory probe while recipe workers contend for state.
       if (parallel_ && initial_timestamp && initial_timestamp->exists() &&
           !n.has_rule && !n.is_phony && n.cmds.empty() && n.deps.empty() &&
           n.order_onlys.empty() && n.validations.empty()) {
-        done_.emplace(n.output,
-                      NodeState{NodeOutcome::Succeeded, *initial_timestamp,
-                                std::thread::id()});
-        n.execution_updated = false;
-        return *initial_timestamp;
+        return *state = {NodeOutcome::Succeeded, *initial_timestamp};
       }
-      done_[n.output] = NodeState{NodeOutcome::Running, kIgnoredEdge,
-                                  std::this_thread::get_id()};
-      n.execution_updated = false;
     }
     // Evaluator tracing uses one process-global stack.  Parallel workers
     // cannot push/pop that stack concurrently; doing so corrupts the stack
     // and can crash while expanding pattern rules.  Recipe expansion remains
     // serialized below, and serial execution keeps the usual trace frames.
-    std::unique_ptr<ScopedFrame> frame;
     if (!parallel_) {
-      frame = std::make_unique<ScopedFrame>(
+      visit.frame.emplace(
           ce_.evaluator()->Enter(FrameType::EXEC, n.output.c_str(), n.loc));
     }
-    FileStamp output_ts = initial_timestamp ? *initial_timestamp
-                                            : FileStamp::Read(n.output.c_str());
+    FileStamp& output_ts = visit.output;
+    output_ts = initial_timestamp ? *initial_timestamp
+                                  : FileStamp::Read(n.output.c_str());
     if (output_ts == kNotExist && n.vpath_provider.IsValid())
       output_ts = FileStamp::Read(n.vpath_provider.c_str());
 
@@ -340,17 +354,16 @@ class Executor {
     if (!parallel_ && n.intermediate && output_ts == kNotExist && parent_node &&
         !parent_node->is_phony) {
       const FileStamp parent_ts = FileStamp::Read(needed_by);
-      std::unordered_set<Symbol> visited;
       if (parent_ts != kNotExist &&
-          DependenciesAreCurrent(
-              *parent_node, Resolution(*parent_node, parent_ts), &visited)) {
+          DependenciesAreCurrent(*parent_node,
+                                 Resolution(*parent_node, parent_ts))) {
         ExplainNode(n, output_ts,
                     "missing intermediate is not needed by current parent");
         {
           std::lock_guard<std::mutex> lock(state_mu_);
           done_.erase(n.output);
         }
-        return parent_ts;
+        return NodeState{NodeOutcome::Succeeded, parent_ts};
       }
     }
 
@@ -375,80 +388,128 @@ class Executor {
                   n.output.c_str());
         }
       }
+      failed_.store(true, std::memory_order_relaxed);
+      return Complete(visit, NodeOutcome::Failed, kNotExist);
+    }
+    return std::nullopt;
+  }
+
+  void ObserveChild(Visit& visit,
+                    const NamedDepNode& d,
+                    bool order_only,
+                    NodeState child,
+                    bool ignored = false) {
+    auto& latest = visit.latest;
+    FileStamp ts = child.timestamp;
+    visit.failed |= child.outcome == NodeOutcome::Failed;
+    if (!ignored) {
+      // Multi-output pattern rules share one producer node, but each
+      // prerequisite still names its own file. A sibling output can change
+      // while the producer's chosen output keeps its old timestamp (glibc's
+      // subdirectory stamps do this). Observe that file after the producer
+      // completes instead of substituting the chosen output's timestamp.
+      if (!order_only && !d.second->is_phony &&
+          !(d.first == d.second->output)) {
+        const FileStamp named_ts = FileStamp::Read(d.first.c_str());
+        if (named_ts.exists())
+          ts = named_ts;
+      }
+    }
+    // Order-only prerequisites must be built before the recipe, but do
+    // not participate in the timestamp comparison.  This includes
+    // phony recursive submake barriers: GNU make does not rebuild a
+    // library merely because such a prerequisite ran.
+    if (!order_only) {
+      if (d.second->is_phony || IsWhatIf(d.second->output))
+        latest = FileStamp::Updated();
+      else
+        latest = std::max(latest, ts);
+    }
+  }
+
+  void RunSerial(const DepNode& root) {
+    ScopedVisitStack<Visit> stack;
+    stack.emplace(root);
+    auto result = StartNode(stack.top(), nullptr, nullptr, nullptr);
+    while (true) {
+      if (!result) {
+        Visit& visit = stack.top();
+        const DepNode& n = visit.node;
+        if (visit.edge < n.order_onlys.size() + n.deps.size()) {
+          stack.emplace(*visit.Input().second);
+          result = StartNode(stack.top(), n.output.c_str(), &n, nullptr);
+          continue;
+        }
+        result = FinishNode(visit, nullptr);
+      }
+      stack.pop();
+      if (stack.empty())
+        return;
+      Visit& parent = stack.top();
+      ObserveChild(parent, parent.Input(),
+                   parent.edge < parent.node.order_onlys.size(), *result);
+      ++parent.edge;
+      result.reset();
+    }
+  }
+
+  void RunReadyNode(const DepNode& n,
+                    const char* needed_by,
+                    const FileStamp& timestamp,
+                    std::vector<Command>* prepared_commands) {
+    Visit visit(n);
+    if (StartNode(visit, needed_by, nullptr, &timestamp))
+      return;
+    const auto ignored_parent = ignored_inputs_.find(n.output);
+    auto visit_child = [&](const auto& d, bool order_only) {
+      if (ignored_parent != ignored_inputs_.end()) {
+        const auto input = ignored_parent->second.find(d.second->output);
+        if (input != ignored_parent->second.end()) {
+          ObserveChild(visit, d, order_only,
+                       {NodeOutcome::Succeeded, input->second}, true);
+          return;
+        }
+      }
+      NodeState child;
       {
         std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Failed, kNotExist);
+        const auto completed = done_.find(d.second->output);
+        CHECK(completed != done_.end() &&
+              completed->second.outcome != NodeOutcome::Running);
+        child = completed->second;
       }
+      ObserveChild(visit, d, order_only, child);
+    };
+    for (const auto& d : n.order_onlys)
+      visit_child(d, true);
+    for (const auto& d : n.deps)
+      visit_child(d, false);
+    FinishNode(visit, prepared_commands);
+  }
+
+  NodeState FinishNode(Visit& visit, std::vector<Command>* prepared_commands) {
+    const DepNode& n = visit.node;
+    FileStamp output_ts = visit.output;
+    FileStamp latest = visit.latest;
+    if (visit.failed) {
       failed_.store(true, std::memory_order_relaxed);
-      return kNotExist;
+      return Complete(visit, NodeOutcome::Failed, output_ts);
     }
 
-    FileStamp latest = kIgnoredEdge;
-    bool dependency_failed = false;
-    auto visit_child = [&](const auto& d, bool order_only) {
-      FileStamp ts = kIgnoredEdge;
-      bool ignored = false;
-      if (parallel_) {
-        const auto parent = ignored_inputs_.find(n.output);
-        if (parent != ignored_inputs_.end()) {
-          const auto input = parent->second.find(d.second->output);
-          if (input != parent->second.end()) {
-            ts = input->second;
-            ignored = true;
-          }
-        }
-      }
-      if (!ignored) {
-        if (parallel_) {
-          // Admission guarantees that these prerequisites have completed.
-          // Read timestamp and outcome together, without recursive dispatch
-          // and a second lock/hash lookup solely to check failure.
-          std::lock_guard<std::mutex> lock(state_mu_);
-          const auto completed = done_.find(d.second->output);
-          CHECK(completed != done_.end() &&
-                completed->second.outcome != NodeOutcome::Running);
-          ts = completed->second.timestamp;
-          dependency_failed |= completed->second.outcome == NodeOutcome::Failed;
-        } else {
-          ts = ExecNode(*d.second, n.output.c_str(), ancestry, &n);
-          if (IsFailed(d.second->output))
-            dependency_failed = true;
-        }
-        // Multi-output pattern rules share one producer node, but each
-        // prerequisite still names its own file. A sibling output can change
-        // while the producer's chosen output keeps its old timestamp (glibc's
-        // subdirectory stamps do this). Observe that file after the producer
-        // completes instead of substituting the chosen output's timestamp.
-        if (!d.second->is_phony && !(d.first == d.second->output)) {
-          const FileStamp named_ts = FileStamp::Read(d.first.c_str());
-          if (named_ts.exists())
-            ts = named_ts;
-        }
-      }
-      // Order-only prerequisites must be built before the recipe, but do
-      // not participate in the timestamp comparison.  This includes
-      // phony recursive submake barriers: GNU make does not rebuild a
-      // library merely because such a prerequisite ran.
-      if (!order_only && IsWhatIf(d.second->output))
-        latest = FileStamp::Updated();
-      else if (d.second->is_phony && !order_only)
-        latest = FileStamp::Updated();
-      else if (!order_only)
-        latest = std::max(latest, ts);
-    };
+    // GNU make's old-file mode prevents the named existing target from being
+    // remade, but its real timestamp still participates in comparisons for
+    // dependents. Missing targets follow the normal path so this mode does
+    // not invent an output file.
+    if (MatchesFile(n.output, g_flags.old_files) && output_ts != kNotExist &&
+        n.has_rule) {
+      ExplainNode(n, output_ts, "kept unchanged by -o");
+      return Complete(visit, NodeOutcome::Succeeded, output_ts);
+    }
 
-    for (auto const& d : n.order_onlys)
-      visit_child(d, true);
-    for (auto const& d : n.deps)
-      visit_child(d, false);
-
-    if (dependency_failed) {
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Failed, output_ts);
-      }
-      failed_.store(true, std::memory_order_relaxed);
-      return output_ts;
+    // Touch mode skips phony recipes. Real files are touched below, after
+    // checking whether their prerequisites actually require an update.
+    if (g_flags.is_touch && n.is_phony) {
+      return Complete(visit, NodeOutcome::Succeeded, output_ts);
     }
 
     // Recursive Kati recipes are different: their visible output is often an
@@ -457,41 +518,14 @@ class Executor {
     // expanding their recipes, as in the original lazy executor behavior.
     struct stat output_stat;
     const bool output_is_directory =
-        stat(n.output.c_str(), &output_stat) == 0 &&
+        !n.is_phony && stat(n.output.c_str(), &output_stat) == 0 &&
         S_ISDIR(output_stat.st_mode);
-
-    // GNU make's old-file mode prevents the named existing target from being
-    // remade, but its real timestamp still participates in comparisons for
-    // dependents. Missing targets follow the normal path so this mode does
-    // not invent an output file.
-    if (IsOldFile(n.output) && output_ts != kNotExist && n.has_rule) {
-      ExplainNode(n, output_ts, "kept unchanged by -o");
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Succeeded, output_ts);
-      }
-      return output_ts;
-    }
-
-    // Touch mode skips phony recipes. Real files are touched below, after
-    // checking whether their prerequisites actually require an update.
-    if (g_flags.is_touch && n.is_phony) {
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Succeeded, output_ts);
-      }
-      return output_ts;
-    }
 
     if (!DecideFreshness(Resolution(n, output_ts), latest, n.is_phony)
              .dirty() &&
         !output_is_directory && n.DoubleColon().inputs.empty()) {
       ExplainNode(n, output_ts, "up to date");
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Succeeded, output_ts);
-      }
-      return output_ts;
+      return Complete(visit, NodeOutcome::Succeeded, output_ts);
     }
 
     // Two missing timestamps compare equal, but a target with a recipe still
@@ -545,11 +579,7 @@ class Executor {
           utimensat(AT_FDCWD, n.output.c_str(), nullptr, 0) < 0)
         PERROR("touch %s", n.output.c_str());
       const FileStamp touched_ts = FileStamp::Read(n.output.c_str());
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Succeeded, touched_ts);
-      }
-      return touched_ts;
+      return Complete(visit, NodeOutcome::Succeeded, touched_ts);
     }
 
     // Expand only the recipes of groups that were dirty before any recipe
@@ -626,11 +656,7 @@ class Executor {
           return IsRecursiveKatiCommand(c.cmd);
         })) {
       ExplainNode(n, output_ts, "up to date (directory)", &commands);
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Succeeded, output_ts);
-      }
-      return output_ts;
+      return Complete(visit, NodeOutcome::Succeeded, output_ts);
     }
     // GNU make considers a missing target with an explicit empty rule
     // updated for this invocation, even though no file was created.  Its
@@ -675,11 +701,7 @@ class Executor {
               ? DecideFreshness(output_ts, latest, n.is_phony).explanation()
               : "outdated: recursive directory recipe";
       ExplainNode(n, output_ts, reason, &commands, &group_needs_build);
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        CompleteNode(n, NodeOutcome::Succeeded, logical_ts);
-      }
-      return logical_ts;
+      return Complete(visit, NodeOutcome::Succeeded, logical_ts);
     }
 
     // Record that an out-of-date target is being rebuilt.  This is also
@@ -692,116 +714,68 @@ class Executor {
 
     bool node_failed = false;
     bool ran_recipe = false;
-    const std::string output_stamp = GetOutputStamp(n.output.str());
+    const bool dry_run = g_flags.is_dry_run;
+    const std::string output_stamp = dry_run || n.precious || commands.empty()
+                                         ? ""
+                                         : GetOutputStamp(n.output.str());
     for (const Command& command : commands) {
       if (command.double_colon_group != static_cast<size_t>(-1))
         needs_build_.store(true, std::memory_order_relaxed);
-      if (cancel_requested_.load(std::memory_order_relaxed) ||
-          GetBuildSignal() != 0) {
+      if (Cancelled()) {
         node_failed = true;
         break;
       }
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        num_commands_ += 1;
-      }
-      if (!g_flags.is_dry_run && command.echo && !command.cmd.empty() &&
-          command.cmd != ":") {
+      saw_command_.store(true, std::memory_order_relaxed);
+      const bool recursive = IsRecursiveKatiCommand(command.cmd);
+      if (dry_run) {
+        std::lock_guard<std::mutex> lock(output_mu_);
+        if (!command.cmd.empty() && command.cmd != ":")
+          printf("%s\n", command.cmd.c_str());
+        fflush(stdout);
+        if (!recursive && !command.force_run)
+          continue;
+      } else if (command.echo && !command.cmd.empty() && command.cmd != ":") {
         if (command.verbose)
           printf("%s\n", command.display_cmd.c_str());
         else
           printf("  BUILD   %s\n", command.output.c_str());
         fflush(stdout);
       }
-      if (g_flags.is_dry_run) {
-        const bool recursive = IsRecursiveKatiCommand(command.cmd);
-        {
-          std::lock_guard<std::mutex> lock(output_mu_);
-          if (!command.cmd.empty() && command.cmd != ":")
-            printf("%s\n", command.cmd.c_str());
-          fflush(stdout);
-        }
-        // GNU make still enters recursive makes during -n/--dry-run so the
-        // child can print the recipes it would execute. Ordinary recipes
-        // remain unexecuted. The normalized MAKEFLAGS installed by
-        // UpdateMakeFlags carries -n into the child Kati process.
-        if (recursive || command.force_run) {
-          auto recursive_lock = LockRecursiveCommand(n);
-          const std::string& command_shell =
-              command.shell.empty() ? shell_ : command.shell;
-          const std::string& command_shellflag =
-              command.shellflag.empty() ? shellflag_ : command.shellflag;
 
-          if (cancel_requested_.load(std::memory_order_relaxed) ||
-              GetBuildSignal()) {
-            node_failed = true;
-            break;
-          }
-          const int result =
-              RunRecipe(command_shell, command_shellflag, command.cmd, false,
-                        command.environment, command.unset_environment);
-          if (result != 0 && !command.ignore_error) {
-            node_failed = true;
-            failed_.store(true, std::memory_order_relaxed);
-            DeleteFailedOutput(n, output_ts);
-            if (!g_flags.keep_going)
-              cancel_requested_.store(true, std::memory_order_relaxed);
-            break;
-          }
-        }
-      } else {
-        const bool recursive = IsRecursiveKatiCommand(command.cmd);
-        std::unique_lock<std::mutex> recursive_lock;
-        std::string command_text = command.cmd;
-        if (recursive) {
-          recursive_lock = LockRecursiveCommand(n);
-          // Recursive children share the wrapper's FIFO. RunCommand passes
-          // an inherited reserved slot to the child when one is available;
-          // otherwise this boundary takes no FIFO token and the child takes
-          // tokens for its own visible work.
-          // Normal Kati execution has already installed the evaluator's
-          // current exported variables in its process environment.  Do not
-          // reload a sibling Ninja env.sh here: that file is the deferred
-          // graph-generation snapshot and can contain an earlier value for a
-          // variable later assigned by the current makefile (for example
-          // srcroot in recursive Kbuild).  Ninja recipes source env.sh at
-          // their own process boundary; recursive Kati must inherit this
-          // process environment unchanged.
-        }
-        const std::string& command_shell =
-            command.shell.empty() ? shell_ : command.shell;
-        const std::string& command_shellflag =
-            command.shellflag.empty() ? shellflag_ : command.shellflag;
-
-        if (cancel_requested_.load(std::memory_order_relaxed) ||
-            GetBuildSignal()) {
-          node_failed = true;
-          break;
-        }
-        int result = RunRecipe(command_shell, command_shellflag, command_text,
-                               !recursive, command.environment,
-                               command.unset_environment);
-        ran_recipe = true;
-        const bool interrupted = GetBuildSignal() != 0 || WIFSIGNALED(result);
-        if (interrupted && !n.precious)
-          DeleteChangedOutput(n.output.str(), output_stamp);
-        if (result != 0 || interrupted) {
-          if (command.ignore_error && !interrupted) {
-            fprintf(stderr, "[%s] Error %d (ignored)\n", command.output.c_str(),
-                    CommandExitStatus(result));
-          } else {
-            fprintf(stderr, "*** [%s] Error %d\n", command.output.c_str(),
-                    CommandExitStatus(result));
-            fprintf(stderr, "    command: %s\n", command.cmd.c_str());
-            node_failed = true;
-            failed_.store(true, std::memory_order_relaxed);
-            DeleteFailedOutput(n, output_ts);
-            if (!g_flags.keep_going)
-              cancel_requested_.store(true, std::memory_order_relaxed);
-            break;
-          }
-        }
+      // Recursive children and forced dry-run commands inherit the current
+      // reservation without consuming another shared job token.
+      std::unique_lock<std::mutex> recursive_lock;
+      if (recursive || dry_run)
+        recursive_lock = LockRecursiveCommand(n);
+      if (Cancelled()) {
+        node_failed = true;
+        break;
       }
+      const int result = RunRecipe(command, !recursive && !dry_run);
+      ran_recipe = !dry_run;
+      const bool interrupted =
+          !dry_run && (GetBuildSignal() != 0 || WIFSIGNALED(result));
+      if (interrupted && !n.precious)
+        DeleteChangedOutput(n.output.str(), output_stamp);
+      if (result == 0 && !interrupted)
+        continue;
+      if (command.ignore_error && !interrupted) {
+        if (!dry_run)
+          fprintf(stderr, "[%s] Error %d (ignored)\n", command.output.c_str(),
+                  CommandExitStatus(result));
+        continue;
+      }
+      if (!dry_run) {
+        fprintf(stderr, "*** [%s] Error %d\n", command.output.c_str(),
+                CommandExitStatus(result));
+        fprintf(stderr, "    command: %s\n", command.cmd.c_str());
+      }
+      node_failed = true;
+      failed_.store(true, std::memory_order_relaxed);
+      DeleteFailedOutput(n, output_ts);
+      if (!g_flags.keep_going)
+        cancel_requested_.store(true, std::memory_order_relaxed);
+      break;
     }
 
     if (ran_recipe && !node_failed && !bootstrap_owner.empty()) {
@@ -815,61 +789,58 @@ class Executor {
     // are a common example).  Dependents must observe that logical update.
     if (ran_recipe && !node_failed && completed_ts == kNotExist)
       completed_ts = FileStamp::Updated();
-    {
-      std::lock_guard<std::mutex> lock(state_mu_);
-      if (ran_recipe && !node_failed)
-        built_outputs_.insert(n.output);
-      CompleteNode(n,
-                   node_failed ? NodeOutcome::Failed : NodeOutcome::Succeeded,
-                   completed_ts);
-    }
-    return completed_ts;
+    return Complete(visit,
+                    node_failed  ? NodeOutcome::Failed
+                    : ran_recipe ? NodeOutcome::Built
+                                 : NodeOutcome::Succeeded,
+                    completed_ts);
   }
 
-  uint64_t Count() { return num_commands_; }
+  bool SawCommand() const {
+    return saw_command_.load(std::memory_order_relaxed);
+  }
 
-  int RunRecipe(const std::string& shell,
-                const std::string& shellflag,
-                const std::string& command,
-                bool acquire_job_token,
-                const std::vector<std::string>& environment,
-                const std::vector<std::string>& unset_environment) {
+  bool Cancelled() const {
+    return cancel_requested_.load(std::memory_order_relaxed) ||
+           GetBuildSignal();
+  }
+
+  int RunRecipe(const Command& command, bool acquire_job_token) {
     try {
-      std::string unused;
-      if (g_flags.output_sync == Flags::OutputSync::kNone) {
+      const auto mode = g_flags.output_sync;
+      auto run = [&](const std::function<void(std::string_view)>& output) {
         return RunCommand(
-            shell, shellflag, command, RedirectStderr::NONE, &unused,
-            acquire_job_token,
-            [this](std::string_view data) {
-              std::lock_guard<std::mutex> lock(output_mu_);
-              fwrite(data.data(), 1, data.size(), stdout);
-              fflush(stdout);
-            },
-            g_flags.make_level + 1, &environment, &unset_environment);
-      }
-      if (g_flags.output_sync == Flags::OutputSync::kLine) {
+            command.shell.empty() ? shell_ : command.shell,
+            command.shellflag.empty() ? shellflag_ : command.shellflag,
+            command.cmd,
+            mode == Flags::OutputSync::kNone ? RedirectStderr::NONE
+                                             : RedirectStderr::STDOUT,
+            nullptr, acquire_job_token, output, g_flags.make_level + 1,
+            &command.environment, &command.unset_environment);
+      };
+      auto emit = [this](std::string_view data) {
+        std::lock_guard<std::mutex> lock(output_mu_);
+        fwrite(data.data(), 1, data.size(), stdout);
+        fflush(stdout);
+      };
+      if (mode == Flags::OutputSync::kNone)
+        return run(emit);
+      if (mode == Flags::OutputSync::kLine) {
         std::string pending;
-        auto emit = [this](std::string_view data) {
-          std::lock_guard<std::mutex> lock(output_mu_);
-          fwrite(data.data(), 1, data.size(), stdout);
-          fflush(stdout);
-        };
-        const int status = RunCommand(
-            shell, shellflag, command, RedirectStderr::STDOUT, &unused,
-            acquire_job_token,
-            [&](std::string_view data) {
-              pending.append(data);
-              size_t end;
-              while ((end = pending.find('\n')) != std::string::npos) {
-                emit(std::string_view(pending).substr(0, end + 1));
-                pending.erase(0, end + 1);
-              }
-              if (pending.size() > 65536) {
-                emit(pending);
-                pending.clear();
-              }
-            },
-            g_flags.make_level + 1, &environment, &unset_environment);
+        const int status = run([&](std::string_view data) {
+          size_t end;
+          while ((end = data.find('\n')) != std::string_view::npos) {
+            pending.append(data.substr(0, end + 1));
+            emit(pending);
+            pending.clear();
+            data.remove_prefix(end + 1);
+          }
+          pending.append(data);
+          if (pending.size() > 65536) {
+            emit(pending);
+            pending.clear();
+          }
+        });
         if (!pending.empty())
           emit(pending);
         return status;
@@ -877,34 +848,29 @@ class Executor {
       constexpr size_t kMemoryLimit = 1024 * 1024;
       std::unique_ptr<FILE, decltype(&fclose)> spool(nullptr, fclose);
       std::string buffered;
-      const int status = RunCommand(
-          shell, shellflag, command, RedirectStderr::STDOUT, &unused,
-          acquire_job_token,
-          [&](std::string_view data) {
-            if (spool == nullptr &&
-                buffered.size() + data.size() <= kMemoryLimit) {
-              buffered.append(data);
-              return;
-            }
-            if (spool == nullptr) {
-              spool.reset(tmpfile());
-              if (spool == nullptr)
-                throw std::system_error(errno ? errno : EIO,
-                                        std::generic_category(),
-                                        "tmpfile failed");
-              if (fwrite(buffered.data(), 1, buffered.size(), spool.get()) !=
-                  buffered.size())
-                throw std::system_error(errno ? errno : EIO,
-                                        std::generic_category(),
-                                        "spool write failed");
-              buffered.clear();
-            }
-            if (fwrite(data.data(), 1, data.size(), spool.get()) != data.size())
-              throw std::system_error(errno ? errno : EIO,
-                                      std::generic_category(),
-                                      "spool write failed");
-          },
-          g_flags.make_level + 1, &environment, &unset_environment);
+      const int status = run([&](std::string_view data) {
+        if (spool == nullptr && buffered.size() + data.size() <= kMemoryLimit) {
+          buffered.append(data);
+          return;
+        }
+        auto write = [&](std::string_view bytes) {
+          if (fwrite(bytes.data(), 1, bytes.size(), spool.get()) !=
+              bytes.size())
+            throw std::system_error(errno ? errno : EIO,
+                                    std::generic_category(),
+                                    "spool write failed");
+        };
+        if (!spool) {
+          spool.reset(tmpfile());
+          if (!spool)
+            throw std::system_error(errno ? errno : EIO,
+                                    std::generic_category(), "tmpfile failed");
+          write(buffered);
+          // Reuse this storage for replay.
+          buffered.resize(8192);
+        }
+        write(data);
+      });
       // A failed output callback has already stopped and reaped the process.
       // Preserve that status so interruption cleanup removes partial outputs.
       if (status != 0 && spool && ferror(spool.get()))
@@ -915,10 +881,10 @@ class Executor {
       {
         std::lock_guard<std::mutex> lock(output_mu_);
         if (spool != nullptr) {
-          char buf[8192];
           size_t count;
-          while ((count = fread(buf, 1, sizeof(buf), spool.get())) != 0)
-            fwrite(buf, 1, count, stdout);
+          while (
+              (count = fread(buffered.data(), 1, buffered.size(), spool.get())))
+            fwrite(buffered.data(), 1, count, stdout);
         } else {
           fwrite(buffered.data(), 1, buffered.size(), stdout);
         }
@@ -943,41 +909,31 @@ class Executor {
   }
 
   bool IsWhatIf(Symbol output) const {
-    const auto& files = g_flags.what_if_files;
-    if (files.empty())
-      return false;
-    const std::string_view name = TrimLeadingCurdir(output.str());
-    for (const std::string& file : files) {
-      if (file == name)
-        return true;
-    }
-    return false;
+    return MatchesFile(output, g_flags.what_if_files);
   }
 
-  bool IsOldFile(Symbol output) const {
-    const auto& files = g_flags.old_files;
+  static bool MatchesFile(Symbol output,
+                          const std::vector<std::string>& files) {
     if (files.empty())
       return false;
     const std::string_view name = TrimLeadingCurdir(output.str());
-    for (const std::string& file : files) {
-      if (file == name)
-        return true;
-    }
-    return false;
+    return std::find(files.begin(), files.end(), name) != files.end();
   }
 
   void RunRoots(const std::vector<NamedDepNode>& roots) {
     if (!parallel_) {
       for (const auto& root : roots)
-        ExecNode(*root.second, nullptr);
+        RunSerial(*root.second);
       return;
     }
     RunReadyGraph(roots);
   }
 
-  bool WasBuilt(Symbol output) {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    return built_outputs_.count(output) != 0;
+  bool BuiltIntermediate() const { return built_intermediate_; }
+
+  bool WasBuilt(Symbol output) const {
+    const auto node = done_.find(output);
+    return node != done_.end() && node->second.outcome == NodeOutcome::Built;
   }
 
  private:
@@ -987,25 +943,18 @@ class Executor {
     // successful prerequisites, then dispatch only if they require a shell.
     if (runtime_bootstrap_ || !node.is_phony || node.cmds.size() != 1 ||
         !node.cmds.front()->IsLiteral() || !node.DoubleColon().inputs.empty() ||
-        g_flags.is_touch || g_flags.is_question ||
-        cancel_requested_.load(std::memory_order_relaxed) || GetBuildSignal())
+        g_flags.is_touch || g_flags.is_question || Cancelled())
       return false;
-    std::string_view literal =
-        TrimLeftSpace(node.cmds.front()->GetLiteralValueUnsafe());
-    while (!literal.empty() &&
-           (literal.front() == '@' || literal.front() == '-' ||
-            literal.front() == '+')) {
-      literal.remove_prefix(1);
-      literal = TrimLeftSpace(literal);
-    }
-    if (literal != ":")
+    if (CommandPrefixes{}.Parse(node.cmds.front()->GetLiteralValueUnsafe()) !=
+        ":")
       return false;
     std::lock_guard<std::mutex> lock(state_mu_);
     for (const auto* edges : {&node.deps, &node.order_onlys})
       for (const auto& edge : *edges) {
         const auto input = done_.find(edge.second->output);
         if (input == done_.end() ||
-            input->second.outcome != NodeOutcome::Succeeded)
+            (input->second.outcome != NodeOutcome::Succeeded &&
+             input->second.outcome != NodeOutcome::Built))
           return false;
       }
     return true;
@@ -1013,7 +962,7 @@ class Executor {
 
   bool CanFinishInline(const DepNode& node, FileStamp timestamp) {
     timestamp = Resolution(node, timestamp);
-    if (cancel_requested_.load(std::memory_order_relaxed) || GetBuildSignal())
+    if (Cancelled())
       return true;
     if (timestamp == kNotExist || node.is_phony ||
         !node.DoubleColon().inputs.empty() || FilesystemEffectsActive())
@@ -1040,23 +989,23 @@ class Executor {
     std::vector<const char*> needed_by;
     std::vector<FileStamp> timestamps;
     std::vector<ReadyTask> tasks;
-    std::unordered_map<Symbol, size_t> ids;
-    std::vector<unsigned char> colors;
-    auto add = [&](const DepNode* node, const char* parent) {
-      const size_t id = nodes.size();
-      ids.emplace(node->output, id);
-      nodes.push_back(node);
-      needed_by.push_back(parent);
-      tasks.emplace_back();
-      tasks.back().inline_work = node->cmds.empty();
-      colors.push_back(1);
-      FileStamp timestamp = FileStamp::Read(node->output.c_str());
-      if (timestamp == kNotExist && node->vpath_provider.IsValid())
-        timestamp = FileStamp::Read(node->vpath_provider.c_str());
-      timestamps.push_back(timestamp);
-      return id;
-    };
     {
+      std::unordered_map<Symbol, size_t> ids;
+      std::vector<unsigned char> colors;
+      auto add = [&](const DepNode* node, const char* parent) {
+        const size_t id = nodes.size();
+        ids.emplace(node->output, id);
+        nodes.push_back(node);
+        needed_by.push_back(parent);
+        tasks.emplace_back();
+        tasks.back().inline_work = node->cmds.empty();
+        colors.push_back(1);
+        FileStamp timestamp = FileStamp::Read(node->output.c_str());
+        if (timestamp == kNotExist && node->vpath_provider.IsValid())
+          timestamp = FileStamp::Read(node->vpath_provider.c_str());
+        timestamps.push_back(timestamp);
+        return id;
+      };
       COLLECT_STATS("executor ready graph");
       for (const auto& root : roots) {
         if (ids.count(root.second->output))
@@ -1071,10 +1020,6 @@ class Executor {
           const size_t edge = stack.back().second++;
           if (edge == node.order_onlys.size() + node.deps.size()) {
             colors[id] = 2;
-            auto& inputs = tasks[id].dependencies;
-            std::sort(inputs.begin(), inputs.end());
-            inputs.erase(std::unique(inputs.begin(), inputs.end()),
-                         inputs.end());
             stack.pop_back();
             continue;
           }
@@ -1089,9 +1034,7 @@ class Executor {
           if (child->intermediate && !node.is_phony &&
               parent_time != kNotExist &&
               FileStamp::Read(child->output.c_str()) == kNotExist) {
-            std::unordered_set<Symbol> visiting;
-            if (DependenciesAreCurrent(node, Resolution(node, parent_time),
-                                       &visiting)) {
+            if (DependenciesAreCurrent(node, Resolution(node, parent_time))) {
               ignored_inputs_[node.output][child->output] = parent_time;
               continue;
             }
@@ -1113,14 +1056,15 @@ class Executor {
       }
     }
     RecordStatCounter("scheduler_nodes", nodes.size());
+    done_.reserve(nodes.size());
     std::vector<std::unique_ptr<std::vector<Command>>> prepared(nodes.size());
     const ReadyQueueStats stats = RunReadyQueue(
         // The caller and lazy workers share ready work. ProcessLease also
         // admits evaluation shells to the same job budget.
         tasks, static_cast<size_t>(job_limit_),
         [&](size_t id) {
-          ExecNode(*nodes[id], needed_by[id], nullptr, nullptr, &timestamps[id],
-                   prepared[id].get());
+          RunReadyNode(*nodes[id], needed_by[id], timestamps[id],
+                       prepared[id].get());
         },
         [&](size_t id) {
           if (CanFinishInline(*nodes[id], timestamps[id]))
@@ -1151,29 +1095,6 @@ class Executor {
     RecordStatMaximum("scheduler_peak_active", stats.peak_active);
   }
 
-  enum class NodeOutcome { Running, Succeeded, Failed };
-  struct NodeState {
-    NodeOutcome outcome;
-    FileStamp timestamp;
-    std::thread::id owner;
-  };
-
-  // Called with state_mu_ held so the outcome and logical-update marker
-  // become visible together. Use the supplied timestamp without a second
-  // map lookup.
-  void CompleteNode(const DepNode& node,
-                    NodeOutcome outcome,
-                    FileStamp timestamp) {
-    done_[node.output] = NodeState{outcome, timestamp, std::thread::id()};
-    node.execution_updated = timestamp == FileStamp::Updated();
-  }
-
-  bool IsFailed(Symbol output) {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    auto it = done_.find(output);
-    return it != done_.end() && (it->second.outcome == NodeOutcome::Failed);
-  }
-
   std::unique_lock<std::mutex> LockRecursiveCommand(const DepNode& node) {
     std::unique_lock<std::mutex> lock(recursive_command_mu_, std::defer_lock);
     // A shared FIFO already limits the visible work across child executors.
@@ -1188,26 +1109,18 @@ class Executor {
     if (!IsKatiJobserverAvailable()) {
       lock.lock();
     } else if (!node.implicit_outputs.empty()) {
-      std::vector<std::string> outputs{node.output.str()};
+      std::vector<int> outputs{node.output.val()};
       for (Symbol output : node.implicit_outputs)
-        outputs.emplace_back(output.str());
+        outputs.push_back(output.val());
       std::sort(outputs.begin(), outputs.end());
       outputs.erase(std::unique(outputs.begin(), outputs.end()), outputs.end());
-      std::string key;
-      for (const std::string& output : outputs) {
-        key += std::to_string(output.size());
-        key += ':';
-        key += output;
-      }
-      std::shared_ptr<std::mutex> grouped_lock;
       {
         std::lock_guard<std::mutex> guard(grouped_recursive_command_mu_);
-        auto& slot = grouped_recursive_command_locks_[key];
-        if (!slot)
-          slot = std::make_shared<std::mutex>();
-        grouped_lock = slot;
+        lock = std::unique_lock<std::mutex>(
+            grouped_recursive_command_locks_[std::move(outputs)],
+            std::defer_lock);
       }
-      lock = std::unique_lock<std::mutex>(*grouped_lock);
+      lock.lock();
     }
     return lock;
   }
@@ -1224,18 +1137,17 @@ class Executor {
   std::unordered_map<Symbol, NodeState> done_;
   std::unordered_map<Symbol, std::unordered_map<Symbol, FileStamp>>
       ignored_inputs_;
-  std::unordered_set<Symbol> built_outputs_;
+  bool built_intermediate_ = false;
   std::mutex state_mu_;
   std::mutex eval_mu_;
   std::mutex output_mu_;
   std::mutex recursive_command_mu_;
   std::mutex grouped_recursive_command_mu_;
-  std::unordered_map<std::string, std::shared_ptr<std::mutex>>
-      grouped_recursive_command_locks_;
+  std::map<std::vector<int>, std::mutex> grouped_recursive_command_locks_;
   int job_limit_;
   std::string shell_;
   std::string shellflag_;
-  uint64_t num_commands_;
+  std::atomic<bool> saw_command_{false};
   std::atomic<bool> needs_build_{false};
   std::atomic<bool> failed_{false};
   std::atomic<bool> cancel_requested_{false};
@@ -1244,10 +1156,6 @@ class Executor {
 };
 
 }  // namespace
-
-bool IsRecursiveKatiCommand(const std::string& command) {
-  return IsRecursiveKatiCommandMarker(command);
-}
 
 ExecResult Exec(const std::vector<NamedDepNode>& roots,
                 Evaluator* ev,
@@ -1267,15 +1175,16 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
   executor.RunRoots(roots);
   std::unordered_set<Symbol> visited;
   std::vector<DepNode*> pending;
-  for (const auto& root : roots)
-    pending.push_back(root.second);
+  // Keep the original unlink order, but skip the graph walk unless needed.
+  if (executor.BuiltIntermediate())
+    for (const auto& root : roots)
+      pending.push_back(root.second);
   while (!pending.empty()) {
     DepNode* node = pending.back();
     pending.pop_back();
     if (!visited.insert(node->output).second)
       continue;
-    if (node->intermediate && !g_flags.is_dry_run && !g_flags.is_question &&
-        executor.WasBuilt(node->output)) {
+    if (node->intermediate && executor.WasBuilt(node->output)) {
       ScopedFilesystemEffect effect;
       unlink(node->output.str().c_str());
     }
@@ -1287,7 +1196,7 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
       pending.push_back(dep.second);
   }
   const char* kati_verbose = getenv("KATI_VERBOSE");
-  if (announce_noop && executor.Count() == 0 && !g_flags.explain &&
+  if (announce_noop && !executor.SawCommand() && !g_flags.explain &&
       !g_flags.is_silent_mode &&
       !(kati_verbose != nullptr && std::string_view(kati_verbose) == "1")) {
     for (auto const& root : roots) {

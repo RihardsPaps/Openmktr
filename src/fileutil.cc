@@ -1,7 +1,23 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share bounded filesystem workers with generation publication.
+// Borrow environment strings while hashing and omit unused direct-mode digests.
+// Share the bounded stat identity encoding with generation validation.
+// Share bounded workers across independent file validation passes.
+// Count projection observations with their existing captured namespace.
+// Count authoritative narrow observations in opt-in conversion diagnostics.
+// Account for the owned executable path in quiescent worker preflight.
+// Normalize generated policy transport only for the admission model.
+// Validate packed recipe state against the pinned generation authority.
+// Record typed existence and kind facts without irrelevant metadata edges.
+// Share effect-scoped VPATH link probes with admitted capsule validation.
+// Monitor adoption barriers without duplicating checked filesystem transcripts.
+// Compose exact readlink queries with metadata snapshots and ordered proofs.
 // Batch independent metadata probes with bounded native workers.
+// Identify valid observation snapshots without reusing destroyed addresses.
 // Reuse the running executable identity within each invocation.
 // Reuse content hashes only while complete filesystem metadata stays unchanged.
+// Check mutable execution receipts against the still-current file.
+// Resolve immutable packed recipe records under their launcher authority.
 // Snapshot caller environments before Makefile evaluation changes process
 // state. Own invocation state and publish coherent generations with typed
 // freshness. Keep filesystem identities, observation epochs, globbing and
@@ -43,6 +59,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <deque>
 #include <mutex>
 #include <system_error>
@@ -56,21 +73,37 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "fact_stats.h"
 #include "flags.h"
+#include "graph_capsule.h"
 #include "graph_optimization.h"
 #include "log.h"
+#include "stats.h"
 #include "strutil.h"
 
 namespace {
 struct InvocationEnvironment {
-  std::string identity;
+  std::string identity, admission_identity;
   std::unordered_map<std::string, std::string> values;
   bool captured = false;
 };
 struct FilesystemSession {
   std::atomic<uint64_t> epoch{0};
   std::atomic<size_t> effects{0};
+  std::atomic<uint64_t> observation_tokens{0};
 };
+
+uint64_t NextFileObservationToken() {
+  auto& tokens = SessionService<FilesystemSession>().observation_tokens;
+  uint64_t current = tokens.load(std::memory_order_relaxed);
+  while (current != UINT64_MAX) {
+    if (tokens.compare_exchange_weak(current, current + 1,
+                                     std::memory_order_relaxed))
+      return current + 1;
+  }
+  // Exhaustion disables token-based reuse instead of recycling an identity.
+  return 0;
+}
 
 }  // namespace
 
@@ -78,30 +111,58 @@ const std::string& InvocationEnvironmentIdentity() {
   auto& snapshot = SessionService<InvocationEnvironment>();
   if (!snapshot.captured) {
     extern char** environ;
-    std::vector<std::string> entries;
+    // Export recursion needs the original values even in direct mode.
+    // Only regeneration and capsule admission consume the sorted digest.
+    const bool capsules = g_flags.GraphOptimizationEnabled("graph_capsules");
+    const bool hash = g_flags.generate_ninja || capsules;
+    std::vector<std::string_view> entries;
     for (char** entry = environ; entry && *entry; ++entry) {
-      const std::string value(*entry);
+      const std::string_view value(*entry);
       const size_t equal = value.find('=');
       if (equal != std::string::npos)
         snapshot.values.emplace(value.substr(0, equal),
                                 value.substr(equal + 1));
       // MAKEFLAGS is checked separately after the frontend has interpreted
       // its options. MFLAGS is reconstructed from those same options.
-      if (HasPrefix(*entry, "MAKEFLAGS=") || HasPrefix(*entry, "MFLAGS=") ||
-          HasPrefix(*entry, "KATI_NINJA_RECURSION_STATE=") ||
-          HasPrefix(*entry, "KATI_RECIPE_ADMISSION_FD=") ||
-          HasPrefix(*entry, "KATI_IMPORT_"))
+      if (!hash || HasPrefix(value, "MAKEFLAGS=") ||
+          HasPrefix(value, "MFLAGS=") ||
+          HasPrefix(value, "KATI_NINJA_RECURSION_STATE=") ||
+          HasPrefix(value, "KATI_RECIPE_ADMISSION_FD=") ||
+          HasPrefix(value, "KATI_IMPORT_"))
         continue;
-      entries.emplace_back(*entry);
+      entries.push_back(value);
+    }
+    if (!hash) {
+      snapshot.captured = true;
+      return snapshot.identity;
     }
     std::sort(entries.begin(), entries.end());
     std::string bytes;
     for (const auto& entry : entries)
       AppendGraphString(entry, &bytes);
     snapshot.identity = GraphDigest(bytes);
+    snapshot.admission_identity = snapshot.identity;
+    const auto settings = snapshot.values.find("KATI_GRAPH_SETTINGS");
+    if (capsules &&
+        g_flags.capsule_admission == Flags::CapsuleAdmission::kAuto &&
+        settings != snapshot.values.end() &&
+        settings->second == g_flags.GraphOptimizationTransport()) {
+      const auto original = "KATI_GRAPH_SETTINGS=" + settings->second;
+      const auto normalized =
+          "KATI_GRAPH_SETTINGS=" + g_flags.GraphOptimizationTransport(false);
+      bytes.clear();
+      for (const auto& entry : entries)
+        AppendGraphString(entry == original ? normalized : entry, &bytes);
+      snapshot.admission_identity = GraphDigest(bytes);
+    }
     snapshot.captured = true;
   }
   return snapshot.identity;
+}
+
+const std::string& AdmissionEnvironmentIdentity() {
+  InvocationEnvironmentIdentity();
+  return SessionService<InvocationEnvironment>().admission_identity;
 }
 
 const std::string* InvocationEnvironmentValue(const std::string& name) {
@@ -139,6 +200,14 @@ struct FileObservationState {
     int error;
   };
   std::unordered_map<std::string, Observation> files;
+  struct LinkObservation {
+    std::string bytes;
+    ssize_t size;
+    int error;
+  };
+  std::unordered_map<std::string, LinkObservation> links;
+  const BuildSession* owner = BuildSession::Active();
+  const uint64_t token = NextFileObservationToken();
   bool valid = true;
   uint64_t epoch = FilesystemObservationEpoch();
   size_t hits = 0;
@@ -146,6 +215,15 @@ struct FileObservationState {
   size_t fallbacks = 0;
 };
 thread_local FileObservationState* ScopedFileObservations::active_ = nullptr;
+
+uint64_t ActiveFileObservationToken() {
+  const auto* state = ScopedFileObservations::active_;
+  return state && state->owner == BuildSession::Active() && state->valid &&
+                 state->epoch == FilesystemObservationEpoch() &&
+                 !FilesystemEffectsActive()
+             ? state->token
+             : 0;
+}
 
 FileObservationCache::~FileObservationCache() {
   if (state_)
@@ -208,7 +286,12 @@ bool ObserveFile(const char* path, struct stat* st) {
   return ObserveFile(std::string(path), st);
 }
 
+bool ObserveFileImpl(const std::string& name, struct stat* st, bool capture);
 bool ObserveFile(const std::string& name, struct stat* st) {
+  return ObserveFileImpl(name, st, true);
+}
+
+bool ObserveFileImpl(const std::string& name, struct stat* st, bool capture) {
   const bool result = [&]() {
     const char* path = name.c_str();
     auto* state = ScopedFileObservations::active_;
@@ -256,9 +339,47 @@ bool ObserveFile(const std::string& name, struct stat* st) {
     return found->second.error == 0;
   }();
   const int error = errno;
-  CaptureFileObservation(name, result, *st, error);
+  if (capture) {
+    const struct stat empty = {};
+    CaptureFileObservation(name, result, result ? *st : empty, error);
+  }
   errno = error;
   return result;
+}
+
+bool ObserveExists(const std::string& path) {
+  struct stat metadata = {};
+  const bool exists = ObserveFileImpl(path, &metadata, false);
+  const int error = exists ? 0 : errno;
+  CaptureProjectionObservation(ObservationKind::Exists, path,
+                               exists ? "1" : "0", error);
+  if (!exists)
+    errno = error;
+  return exists;
+}
+bool ObserveExists(const char* path) {
+  if (!ScopedFileObservations::active_ && !ObservationLog::Active()) {
+    struct stat metadata;
+    const bool exists = stat(path, &metadata) == 0;
+    if (FactCensusEnabled()) {
+      const int error = exists ? 0 : errno;
+      RecordFactObservation(ObservationKind::Exists, path,
+                            !error || error == ENOENT || error == ENOTDIR);
+    }
+    return exists;
+  }
+  return ObserveExists(std::string(path));
+}
+mode_t ObserveKind(const std::string& path) {
+  struct stat metadata = {};
+  const bool exists = ObserveFileImpl(path, &metadata, false);
+  const int error = exists ? 0 : errno;
+  const mode_t kind = exists ? metadata.st_mode & S_IFMT : 0;
+  CaptureProjectionObservation(ObservationKind::FileKind, path,
+                               std::to_string(kind), error);
+  if (!exists)
+    errno = error;
+  return kind;
 }
 void InvalidateFileObservations() {
   SessionService<FilesystemSession>().epoch.fetch_add(
@@ -266,7 +387,87 @@ void InvalidateFileObservations() {
   if (auto* state = ScopedFileObservations::active_) {
     state->valid = false;
     state->files.clear();
+    state->links.clear();
   }
+}
+
+ssize_t ObserveReadlink(const char* path, char* bytes, size_t capacity) {
+  auto* state = ScopedFileObservations::active_;
+  const bool enabled = g_flags.GraphOptimizationEnabled("selection_queries") ||
+                       graph_capsule::Enabled();
+  if ((!state || !enabled) && !ObservationLog::Active()) {
+    const ssize_t size = readlink(path, bytes, capacity);
+    if (FactCensusEnabled()) {
+      const int error = size < 0 ? errno : 0;
+      RecordFactObservation(
+          ObservationKind::Readlink, capacity == PATH_MAX ? path : "",
+          !error || error == EINVAL || error == ENOENT || error == ENOTDIR);
+    }
+    return size;
+  }
+  const uint64_t epoch = FilesystemObservationEpoch();
+  char cwd[PATH_MAX];
+  const bool namespace_known =
+      enabled && (path[0] == '/' || getcwd(cwd, sizeof(cwd)));
+  std::string key;
+  if (namespace_known) {
+    if (path[0] != '/')
+      AppendGraphString(cwd, &key);
+    AppendGraphString(path, &key);
+  }
+  const bool reusable = namespace_known && capacity == PATH_MAX && state &&
+                        state->valid &&
+                        state->owner == BuildSession::Active() &&
+                        state->epoch == epoch && !FilesystemEffectsActive();
+  ssize_t size;
+  int error;
+  if (reusable) {
+    auto found = state->links.find(key);
+    if (found != state->links.end() && epoch == FilesystemObservationEpoch() &&
+        !FilesystemEffectsActive()) {
+      size = found->second.size;
+      error = found->second.error;
+      if (size >= 0)
+        memcpy(bytes, found->second.bytes.data(), static_cast<size_t>(size));
+      RecordStatCounter("readlink_snapshot_hits");
+    } else {
+      size = readlink(path, bytes, capacity);
+      error = size < 0 ? errno : 0;
+      if (epoch == FilesystemObservationEpoch() && !FilesystemEffectsActive() &&
+          (error == 0 || error == EINVAL || error == ENOENT ||
+           error == ENOTDIR) &&
+          state->links.size() < 100000) {
+        FileObservationState::LinkObservation observation{
+            size >= 0 ? std::string(bytes, size) : std::string(), size, error};
+        state->links.emplace(std::move(key), std::move(observation));
+        RecordStatCounter("readlink_snapshot_misses");
+      } else {
+        state->valid = false;
+      }
+    }
+  } else {
+    size = readlink(path, bytes, capacity);
+    error = size < 0 ? errno : 0;
+  }
+  if (FactCensusEnabled())
+    RecordFactObservation(
+        ObservationKind::Readlink, capacity == PATH_MAX ? path : "",
+        !error || error == EINVAL || error == ENOENT || error == ENOTDIR);
+  if (ObservationLog::Active()) {
+    if (capacity != PATH_MAX || (error != 0 && error != EINVAL &&
+                                 error != ENOENT && error != ENOTDIR)) {
+      ObservationLog::Invalidate();
+    } else if (ObservationLog::Recording()) {
+      ObservationLog::Record(
+          {ObservationKind::Readlink,
+           {path, std::to_string(capacity), std::to_string(size),
+            std::to_string(error),
+            size >= 0 ? std::string(bytes, size) : std::string()}});
+    }
+  }
+  if (size < 0)
+    errno = error;
+  return size;
 }
 
 bool Exists(std::string_view filename) {
@@ -276,14 +477,12 @@ bool Exists(std::string_view filename) {
 
 bool Exists(const std::string& filename) {
   CHECK(filename.size() < PATH_MAX);
-  struct stat st;
-  return ObserveFile(filename, &st);
+  return ObserveExists(filename);
 }
 
 bool Exists(const char* filename) {
   CHECK(strlen(filename) < PATH_MAX);
-  struct stat st;
-  return ObserveFile(filename, &st);
+  return ObserveExists(filename);
 }
 
 double GetTimestampFromStat(const struct stat& st) {
@@ -329,16 +528,26 @@ std::string GetOutputStamp(std::string_view path) {
          std::to_string(mtime.tv_sec) + ":" + std::to_string(mtime.tv_nsec);
 }
 
-bool ReadNinjaRecipeState(const std::string& path, std::string* state) {
+static bool ReadRecipeState(const std::string& path,
+                            size_t limit,
+                            bool receipt,
+                            std::string* state) {
   state->clear();
-  if (IsPackedRecipeState(path))
+  if (!receipt && IsPackedRecipeState(path)) {
+    const char* manifest = getenv("OMKTR_RECIPE_AUTHORITY_PATH");
+    const char* identity = getenv("OMKTR_RECIPE_AUTHORITY_ID");
+    if (manifest || identity)
+      return manifest && identity &&
+             ReadPackedRecipeStateAuthorized(path, state, manifest, identity);
     return ReadPackedRecipeState(path, state);
-  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  }
+  const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+  const int fd = open(path.c_str(), flags | (receipt ? O_NOFOLLOW : 0));
   if (fd < 0)
     return false;
   struct stat info;
   if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
-      info.st_size > 256 * 1024 * 1024) {
+      static_cast<uint64_t>(info.st_size) > limit) {
     close(fd);
     return false;
   }
@@ -350,15 +559,33 @@ bool ReadNinjaRecipeState(const std::string& path, std::string* state) {
   char buffer[8192];
   size_t count;
   while ((count = fread(buffer, 1, sizeof(buffer), stream)) != 0) {
-    if (state->size() + count > 256 * 1024 * 1024) {
+    if (count > limit - state->size()) {
       fclose(stream);
       return false;
     }
     state->append(buffer, count);
   }
-  const bool valid = !ferror(stream) && HasPrefix(*state, "OMKTR_RECIPE1\n");
+  bool valid = !ferror(stream) && HasPrefix(*state, "OMKTR_RECIPE1\n");
+  if (valid && receipt) {
+    struct stat after, named;
+    const auto identity = GetFileIdentityFromStat(info);
+    valid = state->size() == static_cast<size_t>(info.st_size) &&
+            fstat(fd, &after) == 0 && lstat(path.c_str(), &named) == 0 &&
+            GetFileIdentityFromStat(after) == identity &&
+            GetFileIdentityFromStat(named) == identity;
+  }
   fclose(stream);
   return valid;
+}
+
+bool ReadNinjaRecipeState(const std::string& path, std::string* state) {
+  return ReadRecipeState(path, 256 * 1024 * 1024, false, state);
+}
+
+bool ReadRecipeOutputReceipt(const std::string& path,
+                             size_t limit,
+                             std::string* state) {
+  return ReadRecipeState(path, limit, true, state);
 }
 
 std::string NinjaRecipeStateOwner(const std::string& path) {
@@ -408,7 +635,22 @@ std::string GetFileIdentity(std::string_view path) {
   return GetFileIdentityFromStat(st);
 }
 
-std::string GetFileIdentityFromStat(const struct stat& st) {
+std::string_view FormatStatIdentity(const struct stat& st,
+                                    char* buffer,
+                                    size_t capacity) {
+  char* out = buffer;
+  auto field = [&](auto value, bool last = false) {
+    auto result = std::to_chars(out, buffer + capacity, value);
+    if (result.ec != std::errc())
+      return false;
+    out = result.ptr;
+    if (!last) {
+      if (out == buffer + capacity)
+        return false;
+      *out++ = ':';
+    }
+    return true;
+  };
 #if defined(__APPLE__)
   const auto mt = st.st_mtimespec;
   const auto ct = st.st_ctimespec;
@@ -416,29 +658,46 @@ std::string GetFileIdentityFromStat(const struct stat& st) {
   const auto mt = st.st_mtim;
   const auto ct = st.st_ctim;
 #endif
-  return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" +
-         std::to_string(st.st_mode) + ":" + std::to_string(st.st_size) + ":" +
-         std::to_string(mt.tv_sec) + ":" + std::to_string(mt.tv_nsec) + ":" +
-         std::to_string(ct.tv_sec) + ":" + std::to_string(ct.tv_nsec);
+  if (!field(st.st_dev) || !field(st.st_ino) || !field(st.st_mode) ||
+      !field(st.st_size) || !field(mt.tv_sec) || !field(mt.tv_nsec) ||
+      !field(ct.tv_sec) || !field(ct.tv_nsec, true))
+    return {};
+  return {buffer, static_cast<size_t>(out - buffer)};
 }
 
-std::vector<FileMetadata> StatFiles(const std::vector<std::string>& paths) {
-  std::vector<FileMetadata> observations(paths.size());
+std::string GetFileIdentityFromStat(const struct stat& st) {
+  char buffer[256];
+  return std::string(FormatStatIdentity(st, buffer, sizeof(buffer)));
+}
+
+void VisitFileBatches(size_t count,
+                      const std::function<void(size_t, size_t)>& visit) {
   const size_t workers =
-      paths.size() < 2048
-          ? 1
-          : std::min<size_t>(8,
-                             std::max(1u, std::thread::hardware_concurrency()));
+      count < 2048 ? 1
+                   : std::min<size_t>(
+                         8, std::max(1u, std::thread::hardware_concurrency()));
+  VisitFileBatches(count, kFileBatch, workers, visit);
+}
+
+void VisitFileBatches(size_t count,
+                      size_t batch,
+                      size_t workers,
+                      const std::function<void(size_t, size_t)>& visit) {
+  CHECK(batch && workers);
   std::atomic<size_t> next{0};
+  std::exception_ptr failure;
+  std::mutex lock;
   auto observe = [&] {
-    for (;;) {
-      const size_t begin = next.fetch_add(128, std::memory_order_relaxed);
-      if (begin >= paths.size())
-        return;
-      const size_t end = std::min(begin + 128, paths.size());
-      for (size_t i = begin; i < end; ++i)
-        if (stat(paths[i].c_str(), &observations[i].metadata) != 0)
-          observations[i].error = errno;
+    try {
+      for (;;) {
+        const size_t begin = next.fetch_add(batch, std::memory_order_relaxed);
+        if (begin >= count)
+          return;
+        visit(begin, std::min(begin + batch, count));
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> guard(lock);
+      failure = std::current_exception();
     }
   };
   std::vector<std::thread> threads;
@@ -452,6 +711,17 @@ std::vector<FileMetadata> StatFiles(const std::vector<std::string>& paths) {
   observe();
   for (auto& thread : threads)
     thread.join();
+  if (failure)
+    std::rethrow_exception(failure);
+}
+
+std::vector<FileMetadata> StatFiles(const std::vector<std::string>& paths) {
+  std::vector<FileMetadata> observations(paths.size());
+  VisitFileBatches(paths.size(), [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i)
+      if (stat(paths[i].c_str(), &observations[i].metadata) != 0)
+        observations[i].error = errno;
+  });
   return observations;
 }
 
@@ -576,6 +846,47 @@ std::string GetExecutablePath() {
   return BuildSession::Active() ? SessionService<ExecutablePath>().value
                                 : ReadExecutablePath();
 }
+size_t ExecutablePathSessionSlot() {
+  return BuildSession::OwnedServiceSlot<ExecutablePath>();
+}
+size_t FilesystemSessionSlot() {
+  return BuildSession::OwnedServiceSlot<FilesystemSession>();
+}
+size_t InvocationEnvironmentSessionSlot() {
+  return BuildSession::OwnedServiceSlot<InvocationEnvironment>();
+}
+std::optional<size_t> ExecutablePathSessionCapacityBound(size_t limit) {
+  const auto* session = BuildSession::Active();
+  if (!session)
+    return {};
+  size_t total = 0;
+  auto add = [&](size_t count, size_t unit) {
+    if (unit && count > (limit - total) / unit)
+      return false;
+    total += count * unit;
+    return true;
+  };
+  if (const auto* path = session->FindService<ExecutablePath>())
+    if (!add(1, sizeof(ExecutablePath) + 512) ||
+        !add(path->value.capacity(), 1))
+      return {};
+  if (session->FindService<FilesystemSession>() &&
+      !add(1, sizeof(FilesystemSession) + 512))
+    return {};
+  if (const auto* env = session->FindService<InvocationEnvironment>()) {
+    if (!add(1, sizeof(InvocationEnvironment) + 512) ||
+        !add(env->identity.capacity(), 1) ||
+        !add(env->values.bucket_count(), 2 * sizeof(void*)) ||
+        !add(env->values.size(),
+             sizeof(decltype(env->values)::value_type) + 128))
+      return {};
+    for (const auto& value : env->values)
+      if (!add(value.first.capacity(), 1) || !add(value.second.capacity(), 1) ||
+          !add(2, 128))
+        return {};
+  }
+  return total;
+}
 
 namespace {
 
@@ -674,7 +985,7 @@ class GlobCache {
 
 const GlobMap::mapped_type& Glob(std::string_view pat) {
   const auto& result = g_gc.Get(pat);
-  if (ObservationLog::Active()) {
+  if (ObservationLog::Recording()) {
     ObservationRecord record{ObservationKind::Glob, {std::string(pat)}};
     record.fields.insert(record.fields.end(), result.begin(), result.end());
     ObservationLog::Record(std::move(record));

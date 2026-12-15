@@ -21,6 +21,7 @@
 #include "file_cache.h"
 #include "fileutil.h"
 #include "flags.h"
+#include "graph_optimization.h"
 #include "rule.h"
 #include "stats.h"
 #include "stmt.h"
@@ -70,14 +71,6 @@ bool Get(std::string_view* in, std::string_view* value) {
   *value = in->substr(0, size);
   in->remove_prefix(size);
   return true;
-}
-std::string Checksum(std::string_view data) {
-  uint64_t hash = 14695981039346656037ULL;
-  for (unsigned char byte : data) {
-    hash ^= byte;
-    hash *= 1099511628211ULL;
-  }
-  return std::to_string(hash);
 }
 bool Identifier(std::string_view value) {
   return !value.empty() &&
@@ -168,16 +161,8 @@ void Publish(const std::string& data) {
   int fd = mkstemp(temporary);
   if (fd < 0)
     return;
-  size_t done = 0;
-  while (done < data.size()) {
-    ssize_t count =
-        HANDLE_EINTR(write(fd, data.data() + done, data.size() - done));
-    if (count <= 0)
-      break;
-    done += count;
-  }
-  const bool complete = close(fd) == 0 && done == data.size();
-  if (complete)
+  const bool written = WriteGraphBytes(fd, data);
+  if (close(fd) == 0 && written)
     rename(temporary, kCache);
   unlink(temporary);
 }
@@ -255,7 +240,7 @@ bool RecursiveCache::Reuse() {
     return false;
   const std::string& data = certificate_;
   const size_t footer = data.rfind('\n');
-  if (footer == std::string::npos || Checksum(std::string_view(data).substr(
+  if (footer == std::string::npos || GraphDigest(std::string_view(data).substr(
                                          0, footer)) != data.substr(footer + 1))
     return false;
   std::string_view input(data.data(), footer), value;
@@ -431,6 +416,6 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
     Put(&data, root.first.str());
   if (data.size() > kMaxCache - 64)
     return;
-  data += '\n' + Checksum(data);
+  data += '\n' + GraphDigest(data);
   Publish(data);
 }

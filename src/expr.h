@@ -1,7 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow already-computed expression identity for bounded optional reuse.
 // Own invocation state and publish coherent generations with typed freshness.
 // Validate serialized runtime expressions before lazily restoring their ASTs.
 // Keep validated runtime expressions as views of shared immutable storage.
+// Declare immutable expression structure eligible for fingerprint memoization.
 // Retain caller locations when restoring runtime command expressions.
 // Restore unevaluated expressions from checked runtime recipe records.
 // Track and validate incremental evaluation, include proofs and imported Ninja
@@ -66,6 +68,14 @@ class Evaluable {
 class Value : public Evaluable, public SessionAllocated<Value> {
  public:
   std::string_view IncrementalIdentity() const;
+  // Borrow only an identity already produced by an ordinary proof; do not
+  // materialize evaluator-owned AST bytes for an optional memo lookup.
+  std::string_view ExistingIncrementalIdentity() const {
+    return incremental_identity_;
+  }
+  // Opt in only when construction is complete and no live Var object is
+  // embedded in the structural identity. Symbolic references remain reads.
+  virtual bool SupportsFingerprintMemoization() const { return false; }
   // Restore a bounded structural expression record without evaluating it.
   static Value* RestoreRecipeExpression(std::string_view record,
                                         unsigned depth = 0,
