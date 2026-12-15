@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Recognize empty literals and expression lists without expanding references.
 // Reuse literal separators when folding long continued expressions.
 // Parse single-delimiter function arguments without repeated string searches.
 // Avoid retaining transient literal assignments and unused identity strings.
@@ -93,6 +94,7 @@ class Literal : public Value {
 
   std::string_view val() const { return s_; }
 
+  bool IsEmptyDefinition() const override { return s_.empty(); }
   virtual bool IsFunc(Evaluator*) const override { return false; }
 
   virtual void Eval(Evaluator* ev, std::string* s) const override {
@@ -142,6 +144,7 @@ bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text) {
 
 class ValueList : public Value {
  public:
+  bool IsEmptyDefinition() const override { return vals_.empty(); }
   bool SupportsFingerprintMemoization() const override {
     return VisitLeaves([](const Value* child) {
       return child->SupportsFingerprintMemoization();
@@ -531,6 +534,9 @@ class LazyRuntimeExpression : public Value {
     Decode()->Eval(ev, out);
   }
   bool IsFunc(Evaluator* ev) const override { return Decode()->IsFunc(ev); }
+  bool IsEmptyDefinition() const override {
+    return Decode()->IsEmptyDefinition();
+  }
   bool IsLiteral() const override { return Decode()->IsLiteral(); }
   std::string_view GetLiteralValueUnsafe() const override {
     return Decode()->GetLiteralValueUnsafe();

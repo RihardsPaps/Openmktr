@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse prerequisite symbols for matching dependency declarations.
+// Preserve empty append semantics in command-line and target-specific scopes.
 // Intern ordinary rule targets directly from their expanded text.
 // Reuse precedence checks and defer trace work until requested.
 // Remove unused statement logging and share inherited append construction.
@@ -369,10 +371,14 @@ Var* Evaluator::EvalRHS(Symbol lhs,
     prev->AppendVar(this, rhs_v);
     // Propagate inherited command-line appends through recursive MAKEFLAGS.
     if (is_commandline_) {
-      if (auto* recursive = dynamic_cast<RecursiveVar*>(prev))
-        recursive->SetOriginal(Intern(std::string(recursive->String()) + " " +
-                                      std::string(orig_rhs))
-                                   .str());
+      if (auto* recursive = dynamic_cast<RecursiveVar*>(prev);
+          recursive && !orig_rhs.empty()) {
+        std::string text(recursive->String());
+        if (!text.empty())
+          text.push_back(' ');
+        text.append(orig_rhs);
+        recursive->SetOriginal(Intern(text).str());
+      }
       prev->SetOrigin(VarOrigin::COMMAND_LINE);
     }
   }
@@ -477,6 +483,7 @@ void Evaluator::EvalAssign(const AssignStmt* stmt) {
 // Returns the remainder of <before_term>.
 static std::string_view ParseRuleTargets(const Loc& loc,
                                          const std::string_view& before_term,
+                                         const Rule* previous,
                                          std::vector<Symbol>* targets,
                                          bool* is_pattern_rule) {
   size_t pos = before_term.find(':');
@@ -486,10 +493,20 @@ static std::string_view ParseRuleTargets(const Loc& loc,
   std::string_view targets_string = before_term.substr(0, pos);
   size_t pattern_rule_count = 0;
   std::string scratch;
+  // Dependency generators frequently repeat the preceding prerequisite
+  // list as a rule with no recipe. Reuse exact normalized matches only.
+  // Replay needs the original ordered Intern observations.
+  const bool reuse = previous && !previous->secondary_expansion &&
+                     !g_flags.generate_ninja && !ObservationLog::Active();
   for (auto const& word : WordScanner(targets_string)) {
-    const auto target = RulePath(word, &scratch);
-    targets->push_back(Intern(target));
-    if (Rule::IsPatternRule(target)) {
+    const size_t i = targets->size();
+    if (reuse && i < previous->inputs.size() &&
+        word == previous->inputs[i].str()) {
+      targets->push_back(previous->inputs[i]);
+    } else {
+      targets->push_back(Intern(RulePath(word, &scratch)));
+    }
+    if (Rule::IsPatternRule(targets->back().str())) {
       ++pattern_rule_count;
     }
   }
@@ -642,7 +659,9 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
         rhs_var->SetAssignOp(assign_op);
         if (assign_op == AssignOp::PLUS_EQ)
           rhs_var->SetTargetAppend(
-              Value::NewExpr(loc_, Value::NewLiteral(" "), rhs));
+              rhs->IsEmptyDefinition()
+                  ? rhs
+                  : Value::NewExpr(loc_, Value::NewLiteral(" "), rhs));
         target_scope->Assign(
             var_sym, rhs_var, &readonly,
             IsEvaluatingCommand() ? &retired_recipe_variables_ : nullptr);
@@ -685,6 +704,7 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
 void Evaluator::EvalRule(const RuleStmt* stmt) {
   ++recipe_snapshot_epoch_;
   loc_ = stmt->loc();
+  const Rule* previous = last_rule_;
   last_rule_ = NULL;
 
   const std::string&& before_term = EvalOperand(stmt->lhs);
@@ -703,7 +723,7 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   std::vector<Symbol> targets;
   bool is_pattern_rule;
   std::string_view after_targets =
-      ParseRuleTargets(loc_, before_term, &targets, &is_pattern_rule);
+      ParseRuleTargets(loc_, before_term, previous, &targets, &is_pattern_rule);
 
   // An '=' in a comment must not introduce a target-specific assignment.
   after_targets = StripRuleComment(after_targets);
