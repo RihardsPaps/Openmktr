@@ -47,10 +47,23 @@ with the listed build requirements:
 
 ```sh
 ninja -f build.ninja -j4 omktr tests
-out/ready_queue_test && out/timeutil_test && out/find_test && out/ninja_test && out/strutil_test && out/load_limit_test
+out/ready_queue_test && out/timeutil_test && out/find_test && out/ninja_test && out/strutil_test && out/load_limit_test && out/capsule_sequence_test && out/capsule_graph_test
 python tests/version_generator.py
 python tests/correctness.py
 python tests/generated_recipe_reads.py
+python tests/recipe_exports.py
+python tests/shell_export_regeneration.py
+python tests/evaluation_dictionary.py
+python tests/vpath_resolution.py
+python tests/vpath_kind_regen.py
+python tests/vpath_stamp_migration.py
+python tests/emission_shards.py
+python tests/profile_build.py
+python tests/incremental_emission.py
+python tests/recipe_preparation.py
+python tests/selection_queries.py
+python tests/resolved_subgraphs.py
+python tests/graph_capsules.py
 python tests/graph_optimizations.py
 OMKTR_TEST_GRAPH_PROFILE=aggressive python tests/correctness.py
 python tests/make_compat_regressions.py
@@ -136,18 +149,29 @@ as CI from the repository root inside Chimera:
 ```sh
 python tools/gen_sanitizer_build.py
 ninja -f build.sanitizer.ninja -j4 omktr-sanitized tests
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 ASAN_OPTIONS=detect_leaks=1 out/sanitized/session_test
 ASAN_OPTIONS=detect_leaks=0 out/sanitized/ready_queue_test
 ASAN_OPTIONS=detect_leaks=0 out/sanitized/timeutil_test
 ASAN_OPTIONS=detect_leaks=0 out/sanitized/find_test
 ASAN_OPTIONS=detect_leaks=0 out/sanitized/ninja_test
 ASAN_OPTIONS=detect_leaks=0 out/sanitized/strutil_test
+ASAN_OPTIONS=detect_leaks=0 out/sanitized/capsule_sequence_test
+ASAN_OPTIONS=detect_leaks=0 out/sanitized/capsule_graph_test
 ASAN_OPTIONS=detect_leaks=0 out/sanitized/load_limit_test
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/portage.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/load_limits.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/architecture.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/correctness.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/generated_recipe_reads.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/recipe_exports.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/shell_export_regeneration.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/evaluation_dictionary.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/vpath_resolution.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/incremental_emission.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/recipe_preparation.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/selection_queries.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/resolved_subgraphs.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/graph_optimizations.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_TEST_GRAPH_PROFILE=aggressive OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/correctness.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/workspace.py
@@ -157,6 +181,15 @@ ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/m
 
 The generator creates an isolated ASan/UBSan graph and output directory.
 The normal build remains available for comparison.
+UBSan must halt on a report; a zero exit status alone does not prove a clean
+sanitizer run. The campaign sanitizer gate also rejects sanitizer diagnostics
+in command logs and retains per-group private sanitizer reports, including
+reports from children whose output a test captures. Inspect and preserve those
+reports when a gate fails; do not overwrite historical receipts.
+Runtime collection uses an unpredictable sticky write/search-only directory
+so children that drop UID can still report. After the command group ends,
+the gate seals that directory and archives regular reports with private
+permissions; special entries are rejected without following or opening them.
 
 ## Measure performance
 
@@ -201,6 +234,31 @@ see [cross-version reuse](docs/cross-version-reuse.md). That external campaign
 is separate from the recursive no-op cache and the portable PR gate.
 
 Recorded comparisons and their limits are summarized in [performance results](docs/ninja-performance.md).
+
+### Prepare isolated LLVM profile builds
+
+`tools/gen_profile_build.py` prepares separate `baseline`, `instrumented`, and
+`use` graphs beneath `out/profile/`. It preserves the normal optimization flags
+and isolates objects, version sources, binaries, test targets and Ninja logs.
+It prints the generated Ninja command; generation does not build or train a
+binary. LLVM Clang, LLD and llvm-profdata must have matching releases.
+
+```sh
+python tools/gen_profile_build.py baseline
+python tools/gen_profile_build.py instrumented --profile-dir /absolute/campaign/raw
+python tools/gen_profile_build.py use --profile-data /absolute/campaign/merged.profdata
+```
+
+Replace the absolute paths with campaign-owned local paths. Instrumented builds
+embed a per-process raw-profile filename; `LLVM_PROFILE_FILE` can override it.
+Profile-use copies the indexed profile into its isolated directory. Existing
+configurations must match exactly; choose a fresh `--output-root` to change one.
+Unsupported build-template changes fail instead of producing a partial graph.
+
+The generated `build.json` records generation inputs. Qualification must separately
+freeze and verify the actual build sources, toolchain, profile and resulting
+binary, then run correctness and held-out performance checks. The helper and its
+one-file profiling-runtime probe establish no Openmktr PGO speedup.
 
 ## Find the implementation
 

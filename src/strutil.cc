@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Scan bounded words and lines without reading beyond a borrowed view.
+// Share word substitution and match once for empty replacements.
+// Share shell quoting, identifier checks and recursive command recognition.
+// Share rule comment scanning and borrow input while parsing.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed pattern matching, build execution, evaluation, and portability.
@@ -30,7 +34,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <stack>
 #include <utility>
 
 #include "log.h"
@@ -39,25 +42,17 @@ static bool isSpace(char c) {
   return (9 <= c && c <= 13) || c == 32;
 }
 
-static int SkipUntil(const char* s, size_t len, const char* delimiters) {
-  return std::min(len, strcspn(s, delimiters));
-}
-
 WordScanner::Iterator& WordScanner::Iterator::operator++() {
-  int len = static_cast<int>(in->size());
-  for (s = i + 1; s < len; s++) {
-    if (!isSpace((*in)[s]))
-      break;
-  }
-  if (s >= len) {
-    in = NULL;
-    s = 0;
-    i = 0;
-    return *this;
-  }
-
-  // skip until the next whitespace character
-  i = s + SkipUntil(in->data() + s, len - s, "\x09\x0a\x0b\x0c\x0d ");
+  const auto text = *in;
+  s = i == std::string_view::npos ? 0 : i + 1;
+  while (s < text.size() && isSpace(text[s]))
+    ++s;
+  if (s >= text.size())
+    return *this = {};
+  // A NUL separates words just as in the original C-string scan.
+  i = s;
+  while (i < text.size() && text[i] && !isSpace(text[i]))
+    ++i;
   return *this;
 }
 
@@ -68,20 +63,12 @@ std::string_view WordScanner::Iterator::operator*() const {
 WordScanner::WordScanner(std::string_view in) : in_(in) {}
 
 WordScanner::Iterator WordScanner::begin() const {
-  Iterator iter;
-  iter.in = &in_;
-  iter.s = 0;
-  iter.i = -1;
-  ++iter;
-  return iter;
+  Iterator iter{&in_, 0, std::string_view::npos};
+  return ++iter;
 }
 
 WordScanner::Iterator WordScanner::end() const {
-  Iterator iter;
-  iter.in = NULL;
-  iter.s = 0;
-  iter.i = 0;
-  return iter;
+  return {};
 }
 
 void WordScanner::Split(std::vector<std::string_view>* o) {
@@ -151,16 +138,11 @@ Pattern::Pattern(std::string_view pat)
 bool Pattern::Match(std::string_view str, size_t minimum_stem_length) const {
   if (percent_index_ == std::string::npos)
     return str == pat_;
-  return MatchImpl(str) &&
-         str.size() - (pat_.size() - 1) >= minimum_stem_length;
-}
-
-bool Pattern::MatchImpl(std::string_view str) const {
-  // The literal prefix and suffix must fit without overlapping. This also
-  // keeps stem-length arithmetic in substitution and Stem() from underflowing.
-  return (str.size() >= pat_.size() - 1 &&
-          HasPrefix(str, pat_.substr(0, percent_index_)) &&
-          HasSuffix(str, pat_.substr(percent_index_ + 1)));
+  // The prefix and suffix must fit without overlapping.
+  return str.size() >= pat_.size() - 1 &&
+         str.size() - (pat_.size() - 1) >= minimum_stem_length &&
+         HasPrefix(str, pat_.substr(0, percent_index_)) &&
+         HasSuffix(str, pat_.substr(percent_index_ + 1));
 }
 
 std::string_view Pattern::Stem(std::string_view str) const {
@@ -172,29 +154,18 @@ std::string_view Pattern::Stem(std::string_view str) const {
 void Pattern::AppendSubst(std::string_view str,
                           std::string_view subst,
                           std::string* out) const {
-  if (percent_index_ == std::string::npos) {
-    if (str == pat_) {
-      out->append(subst);
-      return;
-    } else {
-      out->append(str);
-      return;
-    }
+  if (!Match(str)) {
+    out->append(str);
+    return;
   }
-
-  if (MatchImpl(str)) {
-    size_t subst_percent_index = subst.find('%');
-    if (subst_percent_index == std::string::npos) {
-      out->append(subst);
-      return;
-    } else {
-      out->append(subst.substr(0, subst_percent_index));
-      out->append(str.substr(percent_index_, str.size() - pat_.size() + 1));
-      out->append(subst.substr(subst_percent_index + 1));
-      return;
-    }
+  const size_t percent = subst.find('%');
+  if (percent_index_ == std::string::npos || percent == std::string::npos) {
+    out->append(subst);
+    return;
   }
-  out->append(str);
+  out->append(subst.substr(0, percent));
+  out->append(str.substr(percent_index_, str.size() - pat_.size() + 1));
+  out->append(subst.substr(percent + 1));
 }
 
 void Pattern::AppendSubstRef(std::string_view str,
@@ -202,20 +173,34 @@ void Pattern::AppendSubstRef(std::string_view str,
                              std::string* out) const {
   if (percent_index_ != std::string::npos) {
     AppendSubst(str, subst, out);
-    return;
+  } else if (HasSuffix(str, pat_)) {
+    out->append(str.substr(0, str.size() - pat_.size()));
+    out->append(subst);
+  } else {
+    out->append(str);
   }
-  if (pat_.empty()) {
-    out->append(str.begin(), str.end());
-    out->append(subst.begin(), subst.end());
-    return;
+}
+
+void Pattern::SubstituteWords(std::string_view text,
+                              std::string_view subst,
+                              Substitution form,
+                              std::string* out) const {
+  WordWriter words(out);
+  // Only an empty wildcard replacement removes the separator too.
+  const bool remove_matches =
+      subst.empty() && percent_index_ != std::string::npos;
+  for (auto word : WordScanner(text)) {
+    if (remove_matches) {
+      if (!Match(word))
+        words.Write(word);
+      continue;
+    }
+    words.MaybeAddSeparator();
+    if (form == Substitution::Reference)
+      AppendSubstRef(word, subst, out);
+    else
+      AppendSubst(word, subst, out);
   }
-  std::string_view s = TrimSuffix(str, pat_);
-  if (s.size() == str.size()) {
-    out->append(str.begin(), str.end());
-    return;
-  }
-  out->append(s.begin(), s.end());
-  out->append(subst.begin(), subst.end());
 }
 
 std::string NoLineBreak(const std::string& s) {
@@ -394,7 +379,7 @@ void AbsPath(std::string_view s, std::string* o) {
 template <typename Cond>
 size_t FindOutsideParenImpl(std::string_view s, Cond cond) {
   bool prev_backslash = false;
-  std::stack<char> paren_stack;
+  std::string paren_stack;
   for (size_t i = 0; i < s.size(); i++) {
     char c = s[i];
     if (cond(c) && paren_stack.empty() && !prev_backslash) {
@@ -402,16 +387,16 @@ size_t FindOutsideParenImpl(std::string_view s, Cond cond) {
     }
     switch (c) {
       case '(':
-        paren_stack.push(')');
+        paren_stack.push_back(')');
         break;
       case '{':
-        paren_stack.push('}');
+        paren_stack.push_back('}');
         break;
 
       case ')':
       case '}':
-        if (!paren_stack.empty() && c == paren_stack.top()) {
-          paren_stack.pop();
+        if (!paren_stack.empty() && c == paren_stack.back()) {
+          paren_stack.pop_back();
         }
         break;
     }
@@ -436,14 +421,11 @@ size_t FindThreeOutsideParen(std::string_view s, char c1, char c2, char c3) {
 
 size_t FindEndOfLine(std::string_view s, size_t e, size_t* lf_cnt) {
   while (e < s.size()) {
-    e += SkipUntil(s.data() + e, s.size() - e, "\n\\");  // skip to line end
-    if (e >= s.size()) {
-      CHECK(s.size() == e);
+    while (e < s.size() && s[e] && s[e] != '\n' && s[e] != '\\')
+      ++e;
+    if (e == s.size() || !s[e])
       break;
-    }
     char c = s[e];
-    if (c == '\0')
-      break;
     if (c == '\\') {
       if (e + 1 >= s.size()) {
         ++e;
@@ -496,15 +478,6 @@ void FormatForCommandSubstitution(std::string* s) {
   }
 }
 
-std::string SortWordsInString(std::string_view s) {
-  std::vector<std::string> toks;
-  for (std::string_view tok : WordScanner(s)) {
-    toks.push_back(std::string(tok));
-  }
-  sort(toks.begin(), toks.end());
-  return JoinStrings(toks, " ");
-}
-
 std::string ConcatDir(std::string_view b, std::string_view n) {
   std::string r;
   if (!b.empty() && (n.empty() || n[0] != '/')) {
@@ -516,31 +489,42 @@ std::string ConcatDir(std::string_view b, std::string_view n) {
   return r;
 }
 
-std::string EchoEscape(const std::string& str) {
-  const char* in = str.c_str();
-  std::string buf;
-  for (; *in; in++) {
-    switch (*in) {
-      case '\\':
-        buf += "\\\\\\\\";
-        break;
-      case '\n':
-        buf += "\\n";
-        break;
-      case '"':
-        buf += "\\\"";
-        break;
-      default:
-        buf += *in;
-    }
+std::string_view StripRuleComment(std::string_view line) {
+  bool escaped = false;
+  for (size_t i = 0; i < line.size(); ++i) {
+    if (line[i] == '#' && !escaped)
+      return line.substr(0, i);
+    escaped = line[i] == '\\' && !escaped;
   }
-  return buf;
+  return line;
+}
+
+std::string ShellQuote(std::string_view value) {
+  std::string quoted = "'";
+  for (char c : value) {
+    if (c == '\'')
+      quoted += "'\\''";
+    else
+      quoted += c;
+  }
+  quoted += "'";
+  return quoted;
+}
+
+bool IsShellIdentifier(std::string_view name) {
+  if (name.empty() || (name.front() >= '0' && name.front() <= '9'))
+    return false;
+  for (char c : name)
+    if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9')))
+      return false;
+  return true;
 }
 
 void EscapeShell(std::string* s) {
   static const char delimiters[] = "\"$\\`";
   size_t prev = 0;
-  size_t i = SkipUntil(s->c_str(), s->size(), delimiters);
+  size_t i = strcspn(s->c_str(), delimiters);
   if (i == s->size())
     return;
 
@@ -558,7 +542,7 @@ void EscapeShell(std::string* s) {
     r += c;
     i++;
     prev = i;
-    i += SkipUntil(s->c_str() + i, s->size() - i, delimiters);
+    i += strcspn(s->c_str() + i, delimiters);
   }
   r.append(std::string_view(*s).substr(prev));
   s->swap(r);

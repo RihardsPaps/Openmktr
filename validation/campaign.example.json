@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "root": "/campaign/aggressive",
+  "archives": "/archive-cache/archives",
+  "candidate": "/campaign/binaries/starting/omktr",
+  "make": "/usr/bin/make",
+  "cc": "clang",
+  "cxx": "clang++",
+  "ninja": "ninja",
+  "lock_path": "/control/measurement.lock",
+  "candidate_options": ["--graph_optimizations=aggressive"],
+  "diagnostic_timeout": 900,
+  "development_jobs": 32,
+  "execution_image": "REPLACE_WITH_IMMUTABLE_LOCAL_IMAGE_ID",
+  "environment": {
+    "PATH": "/opt/openmktr-campaign-tools:/usr/bin:/bin",
+    "M4": "/usr/bin/gm4"
+  },
+  "projects": {
+    "libreoffice": {"downloads": "/campaign/downloads/libreoffice"},
+    "uboot": {"cross_compile": "aarch64-linux-gnu-"}
+  }
+}

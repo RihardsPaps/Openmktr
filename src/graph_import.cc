@@ -68,45 +68,74 @@ bool IgnoredBuildEntry(std::string_view name) {
          name == ".imports" || HasPrefix(name, ".omktr-") ||
          HasPrefix(name, ".tmp_");
 }
-bool BuildMembership(const std::string& directory, std::string* membership) {
+struct BuildScan {
+  const std::string& root;
+  const std::string& source;
+  std::vector<std::string>& pending;
+  std::vector<std::string> records;
+};
+
+bool BuildMembership(const std::string& directory,
+                     std::string* membership,
+                     BuildScan* scan = nullptr) {
   DIR* handle = opendir(directory.c_str());
   if (!handle)
     return false;
   std::vector<std::string> entries;
   bool valid = true;
-  errno = 0;
-  while (dirent* entry = readdir(handle)) {
+  // Derive traversal and membership from the same directory entries. During
+  // validation we only need membership, not the dependency records.
+  for (;;) {
+    errno = 0;
+    const dirent* entry = readdir(handle);
+    if (!entry) {
+      valid &= errno == 0;
+      break;
+    }
     const std::string name(entry->d_name);
     if (IgnoredBuildEntry(name))
       continue;
+    const std::string path = directory + "/" + name;
     struct stat metadata;
-    if (lstat((directory + "/" + name).c_str(), &metadata) != 0) {
+    if (lstat(path.c_str(), &metadata) != 0) {
       valid = false;
-      break;
+      continue;
     }
-    if (S_ISDIR(metadata.st_mode) || HasSuffix(name, ".o") ||
-        HasSuffix(name, ".cmd"))
+    const bool object = HasSuffix(name, ".o");
+    const bool record = HasSuffix(name, ".cmd");
+    if (S_ISDIR(metadata.st_mode) || object || record)
       entries.push_back(std::to_string(metadata.st_mode & S_IFMT) + ":" + name);
-    if (S_ISLNK(metadata.st_mode)) {
+    if (S_ISDIR(metadata.st_mode)) {
+      if (scan)
+        scan->pending.push_back(path);
+    } else if (S_ISREG(metadata.st_mode)) {
+      if (scan && object &&
+          access((directory + "/." + name + ".cmd").c_str(), R_OK) != 0)
+        valid = false;
+      if (scan && record)
+        scan->records.push_back(path);
+    } else {
+      if (scan && (object || record))
+        valid = false;
+      if (!S_ISLNK(metadata.st_mode))
+        continue;
       struct stat target;
-      if (stat((directory + "/" + name).c_str(), &target) == 0 &&
-          S_ISDIR(target.st_mode)) {
+      if (stat(path.c_str(), &target) == 0 && S_ISDIR(target.st_mode)) {
         char resolved[4096];
-        if (!realpath((directory + "/" + name).c_str(), resolved)) {
+        if (!realpath(path.c_str(), resolved)) {
           valid = false;
-          break;
+          continue;
         }
-        // Kbuild refreshes the source symlink during ordinary preparation.
-        // Its destination and target directory identity matter, not the
-        // symlink's rewrite timestamp.
+        // Only Kbuild's source alias is allowed to leave the object tree.
+        if (scan && (scan->source != resolved || scan->source == scan->root ||
+                     name != "source"))
+          valid = false;
         entries.push_back("alias:" + name + ":" + resolved + ":" +
                           std::to_string(target.st_dev) + ":" +
                           std::to_string(target.st_ino));
       }
     }
-    errno = 0;
   }
-  valid &= errno == 0;
   closedir(handle);
   std::sort(entries.begin(), entries.end());
   membership->clear();
@@ -239,7 +268,6 @@ bool StaticExpansion(std::string_view source) {
 
 bool Inspect(const std::string& name,
              std::set<std::string>* seen,
-             std::set<std::string>* includes,
              std::set<std::string>* outputs) {
   if (seen->size() >= 1000 || !seen->insert(name).second)
     return false;
@@ -283,8 +311,7 @@ bool Inspect(const std::string& name,
       if (!include->expr->IsLiteral())
         return false;
       for (auto input : WordScanner(include->expr->GetLiteralValueUnsafe())) {
-        includes->insert(std::string(input));
-        if (!Inspect(std::string(input), seen, includes, outputs))
+        if (!Inspect(std::string(input), seen, outputs))
           return false;
       }
     } else if (const auto* exported =
@@ -325,61 +352,11 @@ void KbuildDependencyIndex::Read(const std::string& directory,
   while (!pending.empty()) {
     std::string parent = std::move(pending.back());
     pending.pop_back();
-    std::string membership;
-    const std::string identity = GetFileIdentity(parent);
-    if (!BuildMembership(parent, &membership))
-      complete = false;
-    directories.emplace(parent, std::make_pair(identity, membership));
-    DIR* handle = opendir(parent.c_str());
-    if (!handle) {
-      complete = false;
-      continue;
-    }
-    while (dirent* entry = readdir(handle)) {
-      const std::string name(entry->d_name);
-      if (IgnoredBuildEntry(name))
-        continue;
-      const std::string path = parent + "/" + name;
-      struct stat metadata;
-      if (entry->d_type == DT_DIR) {
-        pending.push_back(path);
-        continue;
-      }
-      if (entry->d_type == DT_UNKNOWN) {
-        if (lstat(path.c_str(), &metadata) != 0) {
-          complete = false;
-          continue;
-        }
-        if (S_ISDIR(metadata.st_mode)) {
-          pending.push_back(path);
-          continue;
-        }
-        if (!S_ISREG(metadata.st_mode) && !S_ISLNK(metadata.st_mode))
-          continue;
-      }
-      if (entry->d_type == DT_LNK ||
-          (entry->d_type == DT_UNKNOWN && S_ISLNK(metadata.st_mode))) {
-        // Kbuild's source alias points outside the object tree. Any other
-        // directory alias could hide owners and invalidates narrow coverage.
-        struct stat target;
-        char resolved[4096];
-        if ((stat(path.c_str(), &target) == 0 && S_ISDIR(target.st_mode) &&
-             (!realpath(path.c_str(), resolved) || source != resolved ||
-              source == directory || name != "source")) ||
-            HasSuffix(name, ".o") || HasSuffix(name, ".cmd"))
-          complete = false;
-        continue;
-      }
-      if (entry->d_type != DT_REG && entry->d_type != DT_UNKNOWN) {
-        if (HasSuffix(name, ".o") || HasSuffix(name, ".cmd"))
-          complete = false;
-        continue;
-      }
-      if (HasSuffix(name, ".o") &&
-          access((parent + "/." + name + ".cmd").c_str(), R_OK) != 0)
-        complete = false;
-      if (!HasSuffix(name, ".cmd"))
-        continue;
+    BuildScan scan{directory, source, pending, {}};
+    auto& proof = directories[parent];
+    proof.first = GetFileIdentity(parent);
+    complete &= BuildMembership(parent, &proof.second, &scan);
+    for (const auto& path : scan.records) {
       std::string contents;
       if (!ReadDependencyRecord(path, &contents)) {
         complete = false;
@@ -494,7 +471,6 @@ void KbuildDependencyIndex::Read(const std::string& directory,
       if (compiler_output && !has_source)
         complete = false;
     }
-    closedir(handle);
   }
   complete &= !objects.empty();
   for (auto& object : objects) {
@@ -548,10 +524,7 @@ std::string KbuildDependencyIndex::Encode() const {
   // of repeating its full absolute spelling for every owner.
   std::unordered_map<Symbol, uint32_t> ids;
   std::string dictionary, owners;
-  std::unordered_set<Symbol> unique_paths;
-  for (const auto& object : objects)
-    unique_paths.insert(object.second.begin(), object.second.end());
-  std::vector<Symbol> paths(unique_paths.begin(), unique_paths.end());
+  std::vector<Symbol> paths(covered_inputs.begin(), covered_inputs.end());
   std::sort(paths.begin(), paths.end(),
             [](Symbol left, Symbol right) { return left.str() < right.str(); });
   for (Symbol path : paths) {
@@ -683,6 +656,89 @@ bool ResolveImportedCommandEnvironment(Command* command) {
   return true;
 }
 
+static std::vector<std::string> ImportEnvironment() {
+  std::vector<std::string> values;
+  for (char** entry = environ; entry && *entry; ++entry)
+    if (!HasPrefix(*entry, "KATI_IMPORT_"))
+      values.emplace_back(*entry);
+  std::sort(values.begin(), values.end());
+  return values;
+}
+
+static bool ApplyImportEnvironment(const Command& command) {
+  for (const auto& name : command.unset_environment)
+    if (unsetenv(name.c_str()) != 0)
+      return false;
+  for (const auto& value : command.environment) {
+    const size_t equal = value.find('=');
+    if (equal == std::string::npos || equal == 0 ||
+        setenv(value.substr(0, equal).c_str(), value.c_str() + equal + 1, 1))
+      return false;
+  }
+  return true;
+}
+
+static bool DecodeList(std::string_view* record,
+                       std::vector<std::string>* output) {
+  std::string_view values;
+  if (!ConsumeGraphStringView(record, &values))
+    return false;
+  while (!values.empty()) {
+    if (!ConsumeGraphString(&values, &output->emplace_back()))
+      return false;
+  }
+  return true;
+}
+
+// Only the observer may expand an effect-capable export. A separate exec
+// provides the same clean evaluator/flags state as a real deferred recipe.
+// The strict recursive argv must remain identical to the inspected display.
+static bool MaterializeImportEnvironment(Command* command,
+                                         const std::vector<std::string>& argv,
+                                         const std::string& directory) {
+  if (command->runtime_sidecar.empty())
+    return true;
+  if (!ImportObservationActive())
+    return false;
+  std::string output = directory + "/environment.XXXXXX";
+  const int descriptor = mkstemp(output.data());
+  if (descriptor < 0)
+    return false;
+  close(descriptor);
+  const pid_t child = fork();
+  if (child == 0) {
+    execl(GetExecutablePath().c_str(), GetExecutablePath().c_str(),
+          "--internal-expand-import-environment",
+          command->runtime_sidecar.c_str(), output.c_str(), nullptr);
+    _exit(3);
+  }
+  int status = 0;
+  const bool success = child > 0 &&
+                       HANDLE_EINTR(waitpid(child, &status, 0)) == child &&
+                       WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  std::string bytes;
+  const bool read = success && ReadGraphCache(output, &bytes);
+  unlink(output.c_str());
+  if (!read)
+    return false;
+  std::string_view record(bytes);
+  std::string version, display;
+  if (!ConsumeGraphString(&record, &version) ||
+      version != "runtime-import-environment-v1" ||
+      !ConsumeGraphString(&record, &display))
+    return false;
+  Command expanded(command->output);
+  expanded.echo = false;
+  expanded.display_cmd = std::move(display);
+  std::vector<std::string> expanded_argv;
+  if (!ParseImportCommand(expanded, &expanded_argv) || expanded_argv != argv)
+    return false;
+  command->environment.clear();
+  command->unset_environment.clear();
+  return DecodeList(&record, &command->environment) &&
+         DecodeList(&record, &command->unset_environment) && record.empty();
+}
+
 bool StaticImportSources(std::vector<std::string>* files) {
   // Environment and argv definitions can hide effects behind a plain $(VAR).
   // Require their expansions to obey the same preflight as source definitions.
@@ -694,9 +750,9 @@ bool StaticImportSources(std::vector<std::string>* files) {
   for (auto value : g_flags.cl_vars)
     if (!StaticExpansion(value))
       return false;
-  std::set<std::string> seen, includes, outputs;
+  std::set<std::string> seen, outputs;
   for (const char* name : g_flags.makefiles)
-    if (strcmp(name, "-") == 0 || !Inspect(name, &seen, &includes, &outputs))
+    if (strcmp(name, "-") == 0 || !Inspect(name, &seen, &outputs))
       return false;
   for (const auto& source : seen) {
     std::string absolute;
@@ -779,6 +835,72 @@ bool ParseImportCommand(const Command& command,
   return true;
 }
 
+// Keep diagnostics private until the child finishes. A noisy discovery
+// falls back to ordinary recursion, which emits diagnostics exactly once.
+static pid_t ForkImport(std::string temporary, int* diagnostics, int failure) {
+  *diagnostics = mkstemp(temporary.data());
+  if (*diagnostics < 0)
+    return -1;
+  unlink(temporary.c_str());
+  const pid_t child = fork();
+  if (child < 0) {
+    close(*diagnostics);
+  } else if (!child) {
+    if (dup2(*diagnostics, STDOUT_FILENO) < 0 ||
+        dup2(*diagnostics, STDERR_FILENO) < 0)
+      _exit(failure);
+    if (*diagnostics > STDERR_FILENO)
+      close(*diagnostics);
+  }
+  return child;
+}
+
+static void ExecImport(std::vector<std::string>& arguments) {
+  std::vector<char*> pointers;
+  for (auto& arg : arguments)
+    pointers.push_back(arg.data());
+  pointers.push_back(nullptr);
+  execv(pointers[0], pointers.data());
+}
+
+static int FinishImport(pid_t child,
+                        int diagnostics,
+                        const std::string& directory,
+                        bool observed,
+                        bool validation) {
+  int status = 0;
+  const bool waited =
+      observed || HANDLE_EINTR(waitpid(child, &status, 0)) == child;
+  const int result = observed ? ObserveImport(child, directory)
+                     : waited && WIFEXITED(status) ? WEXITSTATUS(status)
+                     : validation                  ? 3
+                                                   : -1;
+  struct stat st;
+  const bool quiet = fstat(diagnostics, &st) == 0 && st.st_size == 0;
+  if (!validation)
+    LOG_STAT("import discovery: observed=%d status=%d quiet=%d", observed,
+             result, quiet);
+  if (!quiet || (validation && result != 0)) {
+    char message[512];
+    const ssize_t size = pread(diagnostics, message, sizeof(message) - 1, 0);
+    if (size > 0) {
+      message[size] = 0;
+      if (validation) {
+        LOG_STAT("import validation diagnostic (%d): %s", result, message);
+        if (getenv("KATI_IMPORT_VALIDATE_ONLY"))
+          fprintf(stderr, "nested import validation (%d): %s\n", result,
+                  message);
+      } else {
+        LOG_STAT("import discovery diagnostic: %s", message);
+      }
+    } else if (validation) {
+      LOG_STAT("import validation failed without diagnostics (%d)", result);
+    }
+  }
+  close(diagnostics);
+  return !waited ? -1 : quiet ? result : 3;
+}
+
 static int GenerateImportedGraphAttempt(const Command& command,
                                         const std::vector<std::string>& argv,
                                         const std::string& directory,
@@ -786,25 +908,12 @@ static int GenerateImportedGraphAttempt(const Command& command,
                                         bool observed,
                                         bool allow_dynamic) {
   COLLECT_STATS("recursive import discovery");
-  // Discovery diagnostics cannot be printed speculatively: ownership or a
-  // later sibling can still force ordinary recursion. A diagnostic-producing
-  // child retains that original boundary and prints its messages once there.
-  std::string temporary = directory + "/discovery.XXXXXX";
-  int diagnostics = mkstemp(temporary.data());
-  if (diagnostics < 0)
+  int diagnostics;
+  const pid_t child =
+      ForkImport(directory + "/discovery.XXXXXX", &diagnostics, 126);
+  if (child < 0)
     return -1;
-  unlink(temporary.c_str());
-  pid_t child = fork();
-  if (child < 0) {
-    close(diagnostics);
-    return -1;
-  }
   if (child == 0) {
-    if (dup2(diagnostics, STDOUT_FILENO) < 0 ||
-        dup2(diagnostics, STDERR_FILENO) < 0)
-      _exit(126);
-    if (diagnostics > STDERR_FILENO)
-      close(diagnostics);
     if (allow_dynamic)
       unsetenv("KATI_IMPORT_STATIC_ONLY");
     else
@@ -812,13 +921,16 @@ static int GenerateImportedGraphAttempt(const Command& command,
     if (observed) {
       setenv("KATI_IMPORT_OBSERVED", std::to_string(getppid()).c_str(), 1);
     }
-    for (const auto& name : command.unset_environment)
-      unsetenv(name.c_str());
-    for (const auto& item : command.environment) {
-      const size_t equal = item.find('=');
-      if (equal != std::string::npos)
-        setenv(item.substr(0, equal).c_str(), item.c_str() + equal + 1, 1);
-    }
+    const bool runtime_environment = !command.runtime_sidecar.empty();
+    std::vector<std::string> base_environment;
+    if (runtime_environment)
+      base_environment = ImportEnvironment();
+    if (observed && runtime_environment && !BeginImportObservation())
+      _exit(3);
+    Command materialized = command;
+    if (!MaterializeImportEnvironment(&materialized, argv, directory) ||
+        !ApplyImportEnvironment(materialized))
+      _exit(3);
     setenv("MAKELEVEL", std::to_string(g_flags.make_level + 1).c_str(), 1);
     std::vector<std::string> arguments = argv;
     arguments.push_back("--ninja");
@@ -836,54 +948,32 @@ static int GenerateImportedGraphAttempt(const Command& command,
     char current_directory[4096];
     if (!getcwd(current_directory, sizeof(current_directory)))
       _exit(3);
-    std::string context, encoded_arguments, encoded_environment;
-    AppendGraphString("import-validation-context-v1", &context);
+    std::string context;
+    auto append_list = [&](const std::vector<std::string>& values) {
+      std::string encoded;
+      for (const auto& value : values)
+        AppendGraphString(value, &encoded);
+      AppendGraphString(encoded, &context);
+    };
+    AppendGraphString(runtime_environment ? "import-validation-context-v2"
+                                          : "import-validation-context-v1",
+                      &context);
     AppendGraphString(current_directory, &context);
-    for (const auto& argument : arguments)
-      AppendGraphString(argument, &encoded_arguments);
-    AppendGraphString(encoded_arguments, &context);
-    for (char** entry = environ; entry && *entry; ++entry)
-      if (!HasPrefix(*entry, "KATI_IMPORT_"))
-        AppendGraphString(*entry, &encoded_environment);
-    AppendGraphString(encoded_environment, &context);
+    append_list(arguments);
+    append_list(ImportEnvironment());
+    if (runtime_environment) {
+      append_list(base_environment);
+      AppendGraphString(command.runtime_sidecar, &context);
+      append_list(argv);
+    }
     if (!WriteGraphCache(directory + "/validation-context", context))
       _exit(3);
-    if (observed && !BeginImportObservation())
+    if (observed && !runtime_environment && !BeginImportObservation())
       _exit(3);
-    std::vector<char*> pointers;
-    for (auto& arg : arguments)
-      pointers.push_back(arg.data());
-    pointers.push_back(nullptr);
-    execv(pointers[0], pointers.data());
+    ExecImport(arguments);
     _exit(127);
   }
-  int status = 0;
-  const int observed_status = observed ? ObserveImport(child, directory) : 3;
-  const bool waited =
-      observed || HANDLE_EINTR(waitpid(child, &status, 0)) == child;
-  struct stat st;
-  const bool quiet = fstat(diagnostics, &st) == 0 && st.st_size == 0;
-  LOG_STAT("import discovery: observed=%d status=%d quiet=%d", observed,
-           observed            ? observed_status
-           : WIFEXITED(status) ? WEXITSTATUS(status)
-                               : -1,
-           quiet);
-  if (!quiet) {
-    char message[512];
-    const ssize_t size = pread(diagnostics, message, sizeof(message) - 1, 0);
-    if (size > 0) {
-      message[size] = 0;
-      LOG_STAT("import discovery diagnostic: %s", message);
-    }
-  }
-  close(diagnostics);
-  if (!waited)
-    return -1;
-  if (!quiet)
-    return 3;
-  return observed            ? observed_status
-         : WIFEXITED(status) ? WEXITSTATUS(status)
-                             : -1;
+  return FinishImport(child, diagnostics, directory, observed, false);
 }
 
 int GenerateImportedGraph(const Command& command,
@@ -892,12 +982,13 @@ int GenerateImportedGraph(const Command& command,
                           const std::string& gate,
                           bool dynamic,
                           bool allow_dynamic) {
-  if (dynamic && !allow_dynamic)
+  const bool runtime_environment = !command.runtime_sidecar.empty();
+  if (dynamic && !allow_dynamic && !runtime_environment)
     return 3;
   if (ImportObservationActive())
     return GenerateImportedGraphAttempt(command, argv, directory, gate, false,
                                         allow_dynamic);
-  if (dynamic)
+  if (dynamic || runtime_environment)
     return GenerateImportedGraphAttempt(command, argv, directory, gate, true,
                                         allow_dynamic);
   const int status = GenerateImportedGraphAttempt(command, argv, directory,
@@ -910,7 +1001,7 @@ int GenerateImportedGraph(const Command& command,
 
 bool ValidateImportedGraph(const std::string& path) {
   COLLECT_STATS("import validation");
-  std::string bytes, version, directory, arguments, environment;
+  std::string bytes, version, directory, sidecar;
   if (!ReadGraphCache(path, &bytes))
     return false;
   std::string_view view(bytes);
@@ -918,45 +1009,32 @@ bool ValidateImportedGraph(const std::string& path) {
     return false;
   if (version == "kbuild-tree-v1" || version == "kbuild-tree-v2")
     return ValidateBuildTree(view, version == "kbuild-tree-v2");
-  if (version != "import-validation-context-v1" ||
-      !ConsumeGraphString(&view, &directory) ||
-      !ConsumeGraphString(&view, &arguments) ||
-      !ConsumeGraphString(&view, &environment) || !view.empty())
+  const bool runtime_environment = version == "import-validation-context-v2";
+  std::vector<std::string> argv, env, base_env, recursive_argv;
+  if ((version != "import-validation-context-v1" && !runtime_environment) ||
+      !ConsumeGraphString(&view, &directory) || !DecodeList(&view, &argv) ||
+      argv.empty() || !DecodeList(&view, &env))
     return false;
-  std::vector<std::string> argv, env;
-  auto decode = [](std::string_view values, std::vector<std::string>* output) {
-    while (!values.empty()) {
-      std::string value;
-      if (!ConsumeGraphString(&values, &value))
-        return false;
-      output->push_back(std::move(value));
-    }
-    return true;
-  };
-  if (!decode(arguments, &argv) || argv.empty() || !decode(environment, &env))
+  if (runtime_environment &&
+      (!DecodeList(&view, &base_env) || !ConsumeGraphString(&view, &sidecar) ||
+       sidecar.empty() || !DecodeList(&view, &recursive_argv) ||
+       recursive_argv.empty()))
+    return false;
+  if (!view.empty())
     return false;
   const std::string cache = std::string(Dirname(path));
-  std::string temporary = cache + "/validation.XXXXXX";
-  const int diagnostics = mkstemp(temporary.data());
-  if (diagnostics < 0)
-    return false;
-  unlink(temporary.c_str());
   const bool inherited_observer = ImportObservationActive();
   const std::string observer =
       inherited_observer ? getenv("KATI_IMPORT_OBSERVED") : "";
-  const pid_t child = fork();
-  if (child < 0) {
-    close(diagnostics);
+  int diagnostics;
+  const pid_t child = ForkImport(cache + "/validation.XXXXXX", &diagnostics, 3);
+  if (child < 0)
     return false;
-  }
   if (!child) {
-    if (dup2(diagnostics, STDOUT_FILENO) < 0 ||
-        dup2(diagnostics, STDERR_FILENO) < 0 || chdir(directory.c_str()) != 0)
+    if (chdir(directory.c_str()) != 0)
       _exit(3);
-    if (diagnostics > STDERR_FILENO)
-      close(diagnostics);
     clearenv();
-    for (const auto& value : env) {
+    for (const auto& value : runtime_environment ? base_env : env) {
       const size_t equal = value.find('=');
       if (equal == std::string::npos)
         _exit(3);
@@ -971,35 +1049,23 @@ bool ValidateImportedGraph(const std::string& path) {
       argv.push_back("--regen");
     if (!inherited_observer && !BeginImportObservation())
       _exit(3);
-    std::vector<char*> pointers;
-    for (auto& value : argv)
-      pointers.push_back(value.data());
-    pointers.push_back(nullptr);
-    execv(pointers[0], pointers.data());
+    if (runtime_environment) {
+      Command command(Intern(""));
+      command.runtime_sidecar = sidecar;
+      if (!MaterializeImportEnvironment(&command, recursive_argv, cache) ||
+          !ApplyImportEnvironment(command))
+        _exit(3);
+      // This boundary increments MAKELEVEL after expansion. The recorded
+      // value belongs to this imported parent, including nested imports.
+      for (const std::string& value : env)
+        if (HasPrefix(value, "MAKELEVEL="))
+          setenv("MAKELEVEL", value.c_str() + strlen("MAKELEVEL="), 1);
+      if (ImportEnvironment() != env)
+        _exit(3);
+    }
+    ExecImport(argv);
     _exit(3);
   }
-  int status;
-  const int result = inherited_observer
-                         ? (HANDLE_EINTR(waitpid(child, &status, 0)) == child &&
-                                    WIFEXITED(status)
-                                ? WEXITSTATUS(status)
-                                : 3)
-                         : ObserveImport(child, cache);
-  struct stat metadata;
-  const bool quiet =
-      fstat(diagnostics, &metadata) == 0 && metadata.st_size == 0;
-  if (result != 0 || !quiet) {
-    char message[512];
-    const ssize_t size = pread(diagnostics, message, sizeof(message) - 1, 0);
-    if (size > 0) {
-      message[size] = 0;
-      LOG_STAT("import validation diagnostic (%d): %s", result, message);
-      if (getenv("KATI_IMPORT_VALIDATE_ONLY"))
-        fprintf(stderr, "nested import validation (%d): %s", result, message);
-    } else {
-      LOG_STAT("import validation failed without diagnostics (%d)", result);
-    }
-  }
-  close(diagnostics);
-  return result == 0 && quiet;
+  return FinishImport(child, diagnostics, cache, !inherited_observer, true) ==
+         0;
 }

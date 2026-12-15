@@ -245,13 +245,19 @@ class PortageBuildFlags(unittest.TestCase):
                            cwd=cwd, env={**os.environ, 'CPPFLAGS': '-DUSER_FLAG=1',
                                          'CXXFLAGS': '-O1',
                                          'LDFLAGS': "-Wl,-rpath,'$ORIGIN'"}, check=True)
+            targets = ('omktr', 'out/timeutil_test', 'out/strutil_test')
             commands = subprocess.check_output(
-                ['ninja', '-f', 'build.portage.ninja', '-t', 'commands', 'omktr'],
+                ['ninja', '-f', 'build.portage.ninja', '-t', 'commands', *targets],
                 cwd=cwd, text=True)
             self.assertIn('-DUSER_FLAG=1', commands)
             self.assertIn('-O1', commands)
             self.assertIn('-stdlib=libc++', commands)
             self.assertIn('-DOMKTR_NINJA_EXECUTABLE="/usr/bin/ninja-reference"', commands)
+            for target in targets:
+                with self.subTest(target=target):
+                    self.assertTrue(any('-Wl,--gc-sections' in line and
+                                        line.endswith(' -o ' + target)
+                                        for line in commands.splitlines()))
             self.assertIn('$ORIGIN', commands)
             self.assertNotIn('$$ORIGIN', commands)
             self.assertEqual((cwd / 'build.ninja').read_bytes(), original)

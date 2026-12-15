@@ -1,5 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip disabled statistics and keep active counters in the session map.
 // Own invocation state and publish coherent generations with typed freshness.
+// Bind opt-in route diagnostics to the completed converter invocation.
 // Refactor runtime service ownership and diagnostic timing for Openmktr.
 // Fork changes are covered by MPL-2.0; see docs/LICENSING.md and NOTICE.
 // Copyright 2015 Google Inc. All rights reserved
@@ -19,6 +21,7 @@
 #ifndef STATS_H_
 #define STATS_H_
 
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -37,12 +40,7 @@ class Stats {
   std::string Json() const;
   std::string String() const;
 
-  void MarkInteresting(const std::string& msg);
-
  private:
-  double Start();
-  double End(double start, const char* msg);
-
   friend class ScopedStatsRecorder;
 
   const char* name_;
@@ -55,7 +53,8 @@ class Stats {
 
 class ScopedStatsRecorder {
  public:
-  explicit ScopedStatsRecorder(Stats* st, const char* msg = 0);
+  explicit ScopedStatsRecorder(const char* name, const char* msg = nullptr);
+  void MarkInteresting(const std::string& msg);
   ~ScopedStatsRecorder();
 
  private:
@@ -64,18 +63,21 @@ class ScopedStatsRecorder {
   double start_time_;
 };
 
-Stats& SessionStats(const char* name);
-void ReportAllStats();
+struct ConverterRouteStats {
+  const char* role = "external";
+  long parent = 0;
+  uint64_t request = 0;
+  bool ordinary_controller = false;
+};
+
+Stats* SessionStats(const char* name);
+void ReportAllStats(const ConverterRouteStats* route = nullptr);
 void RecordPhaseTime(const char* name, double seconds);
 void RecordStatCounter(const char* name, size_t count = 1);
 void RecordStatMaximum(const char* name, size_t value);
 
-#define COLLECT_STATS(name)          \
-  Stats& stats = SessionStats(name); \
-  ScopedStatsRecorder ssr(&stats)
-
+#define COLLECT_STATS(name) ScopedStatsRecorder ssr(name)
 #define COLLECT_STATS_WITH_SLOW_REPORT(name, msg) \
-  Stats& stats = SessionStats(name);              \
-  ScopedStatsRecorder ssr(&stats, msg)
+  ScopedStatsRecorder ssr(name, msg)
 
 #endif  // STATS_H_

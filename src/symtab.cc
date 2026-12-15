@@ -1,4 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Read global slots once and join symbol names without copying the list.
+// Avoid binding allocations on reads and remove the unused thread guard.
+// Refuse new symbols before publishing a private resolver observation.
+// Avoid recapturing Intern evidence during checked immutable adoption.
+// Inspect materialized global slots without lazy restoration or observations.
 // Own invocation state and publish coherent generations with typed freshness.
 // Validate without interning and record ordered symbol observations for replay.
 // Snapshot symbol enumeration before lazy expression decoding can intern names.
@@ -26,15 +31,10 @@
 
 // +build ignore
 
-// #define ENABLE_TID_CHECK
-
 #include "symtab.h"
 #include "observation.h"
 #include "session.h"
 
-#ifdef ENABLE_TID_CHECK
-#include <pthread.h>
-#endif
 #include <string.h>
 
 #include <deque>
@@ -57,24 +57,26 @@ struct SymbolBindings {
 };
 #define g_symbol_data (SessionService<SymbolBindings>().entries)
 
-Var* Symbol::PeekGlobalVar() const {
-  if (static_cast<size_t>(v_) >= g_symbol_data.size()) {
+Var* Symbol::PeekMaterializedGlobalVar() const {
+  const auto& entries = g_symbol_data;
+  if (static_cast<size_t>(v_) >= entries.size())
     return Var::Undefined();
-  }
-  if (g_symbol_data[v_].restore) {
-    // Restoring a value may intern strings and grow the symbol-data vector.
-    auto restore = std::move(g_symbol_data[v_].restore);
-    Var* value = (*restore)();
-    CHECK(value != nullptr);
-    g_symbol_data[v_].gv = value;
-  }
-  return g_symbol_data[v_].gv;
+  return entries[v_].restore ? nullptr : entries[v_].gv;
+}
+
+Var* Symbol::PeekGlobalVar() const {
+  if (Var* value = PeekMaterializedGlobalVar())
+    return value;
+  // Restoring may grow the vector. Re-index after calling the provider.
+  auto& entries = g_symbol_data;
+  auto restore = std::move(entries[v_].restore);
+  Var* value = (*restore)();
+  CHECK(value != nullptr);
+  entries[v_].gv = value;
+  return value;
 }
 
 Var* Symbol::GetGlobalVar() const {
-  if (static_cast<size_t>(v_) >= g_symbol_data.size()) {
-    g_symbol_data.resize(v_ + 1);
-  }
   Var* v = PeekGlobalVar();
   if (v->Origin() == VarOrigin::ENVIRONMENT ||
       v->Origin() == VarOrigin::ENVIRONMENT_OVERRIDE) {
@@ -138,8 +140,9 @@ void Symbol::SetLazyGlobalVar(VarOrigin origin,
 }
 
 ScopedGlobalVar::ScopedGlobalVar(Symbol name, Var* var)
-    : name_(name), orig_(NULL) {
-  orig_ = name.GetGlobalVar();
+    : name_(name), orig_(name.GetGlobalVar()) {
+  if (static_cast<size_t>(name.val()) >= g_symbol_data.size())
+    g_symbol_data.resize(name.val() + 1);
   g_symbol_data[name_.val()].gv = var;
 }
 
@@ -150,10 +153,6 @@ ScopedGlobalVar::~ScopedGlobalVar() {
 class Symtab {
  public:
   Symtab() {
-#ifdef ENABLE_TID_CHECK
-    tid_ = pthread_self();
-#endif
-
     Symbol s = InternImpl("");
     CHECK(s.v_ == 0);
 
@@ -194,11 +193,6 @@ class Symtab {
   }
 
   Symbol Intern(std::string_view s) {
-#ifdef ENABLE_TID_CHECK
-    if (tid_ != pthread_self())
-      abort();
-#endif
-
     if (s.size() <= 1) {
       return Symbol(s.empty() ? 0 : (unsigned char)s[0]);
     }
@@ -235,19 +229,36 @@ class Symtab {
   std::unordered_map<std::string_view, Symbol> symtab_;
   std::deque<std::string> storage_;
   std::vector<std::string*> symbols_;
-#ifdef ENABLE_TID_CHECK
-  pthread_t tid_;
-#endif
 };
 
 #define g_symtab (SessionService<Symtab>())
+namespace {
+thread_local bool known_symbol_reads = false;
+}  // namespace
+
+ScopedKnownSymbolReads::ScopedKnownSymbolReads()
+    : previous_(known_symbol_reads) {
+  known_symbol_reads = true;
+}
+
+ScopedKnownSymbolReads::~ScopedKnownSymbolReads() {
+  known_symbol_reads = previous_;
+}
+
 const std::vector<std::string*>& SessionSymbols() {
   return g_symtab.symbols();
 }
 
 Symbol Intern(std::string_view s) {
+  if (known_symbol_reads) {
+    const auto symbol = g_symtab.Find(s);
+    if (!symbol.IsValid())
+      throw ScopedKnownSymbolReads::Missing{};
+    ObservationLog::Record({ObservationKind::Intern, {std::string(s)}});
+    return symbol;
+  }
   RecordEvaluationIntern(s);
-  if (ObservationLog::Active())
+  if (ObservationLog::Recording())
     ObservationLog::Record({ObservationKind::Intern, {std::string(s)}});
   return g_symtab.Intern(s);
 }
@@ -257,12 +268,13 @@ Symbol FindSymbol(std::string_view s) {
 }
 
 std::string JoinSymbols(const std::vector<Symbol>& syms, const char* sep) {
-  std::vector<std::string> strs;
-  strs.reserve(syms.size());
-  for (Symbol s : syms) {
-    strs.push_back(s.str());
+  std::string result;
+  for (Symbol symbol : syms) {
+    if (!result.empty())
+      result += sep;
+    result += symbol.str();
   }
-  return JoinStrings(strs, sep);
+  return result;
 }
 
 std::vector<std::string_view> GetSymbolNames(

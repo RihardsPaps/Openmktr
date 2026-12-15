@@ -5,12 +5,12 @@ The supported reference build uses the stable packages in
 system and transitive toolchain dependencies. The verified base image digest,
 distribution repository, tested versions, compatibility image digests and CI
 action commits are recorded in [`tools/dependencies.json`](../tools/dependencies.json).
-The package lock was refreshed from the stable repository on 2026-11-02; the
-base image digest was last verified current on 2026-10-27. The lock upgrades
-its older system packages to the current repository versions.
+The package lock was refreshed from the stable repository on 2026-12-15.
+The pinned base image is unchanged. The lock upgrades its system packages
+and includes both the LLVM 23 toolchain and the default compiler selectors.
 
-The reference uses LLVM/Clang/LLD/libc++ 22.1.8, Ninja 1.13.2, Python 3.14.6 and
-musl 1.2.6-r3. These are distribution-supported versions. Newer upstream LLVM or
+The reference uses LLVM/Clang/LLD/libc++ 23.1.7, Ninja 1.13.2, Python 3.14.11 and
+musl 1.2.6-r6. These are distribution-supported versions. Newer upstream LLVM or
 Python releases do not cause an unsupported source bootstrap. C++17, O2 and
 ThinLTO remain the project build settings.
 

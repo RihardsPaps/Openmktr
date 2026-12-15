@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Allow the active traversal set to release individual symbols.
+// Read already-known symbols during private dependency selection probes.
+// Inspect already materialized global bindings without restoring lazy programs.
 // Own invocation state and publish coherent generations with typed freshness.
 // Add non-mutating symbol lookup for incremental dependency validation.
 // Materialize validated runtime variable definitions only when looked up.
@@ -62,6 +65,7 @@ class Symbol {
   bool IsValid() const { return v_ >= 0; }
 
   Var* PeekGlobalVar() const;
+  Var* PeekMaterializedGlobalVar() const;
   Var* GetGlobalVar() const;
   void SetGlobalVar(Var* v,
                     bool is_override = false,
@@ -99,6 +103,13 @@ class SymbolSet {
       resize(bit_nr);
     }
     bits_[(bit_nr - low_) / 64][(bit_nr - low_) % 64] = true;
+  }
+
+  void erase(Symbol sym) {
+    if (exists(sym)) {
+      const size_t bit = static_cast<size_t>(sym.val()) - low_;
+      bits_[bit / 64].reset(bit % 64);
+    }
   }
 
   /* Returns the number of Symbol's in this set.  */
@@ -237,6 +248,20 @@ inline constexpr Symbol kKatiReadonlySym = Symbol::Builtin(260);
 Symbol Intern(std::string_view s);
 // Return an invalid symbol without interning an absent name.
 Symbol FindSymbol(std::string_view s);
+
+// A speculative resolver records calls to Intern without publishing names or
+// evaluator observations. An absent name unwinds the private probe.
+class ScopedKnownSymbolReads {
+ public:
+  struct Missing {};
+  ScopedKnownSymbolReads();
+  ~ScopedKnownSymbolReads();
+  ScopedKnownSymbolReads(const ScopedKnownSymbolReads&) = delete;
+  ScopedKnownSymbolReads& operator=(const ScopedKnownSymbolReads&) = delete;
+
+ private:
+  bool previous_;
+};
 
 std::string JoinSymbols(const std::vector<Symbol>& syms, const char* sep);
 

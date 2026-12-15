@@ -1,4 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
+# Check typed adoption and competing publication with sanitizers.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted build, CI, or repository configuration for the GNU-free fork.
 # Added an isolated external differential incremental campaign gate.
@@ -8,6 +9,15 @@
 # Run real manager widget checks under a private Chimera display.
 # Pin current stable Actions and gate FIFO jobserver recovery in both builds.
 # Exercise runtime recipe producer/consumer behavior under sanitizers.
+# Check pinned recipe generation leases and standalone graph compatibility.
+# Check export boundaries and shell regeneration with sanitized executors.
+# Exercise cache admission cutoff while loaded entries are being validated.
+# Exercise VPATH snapshot reuse and invalidation with sanitized executors.
+# Exercise explicit emission-cache reuse and option-presence invalidation.
+# Check successful deferred preparation reuse and publication fallback.
+# Check certified selection proofs, mutation contexts and recursive controls.
+# Halt UBSan reports instead of accepting recovering diagnostics with exit zero.
+# Check capsule provenance, query callbacks and worker reconciliation with leak detection.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
 # covered by Mozilla Public License 2.0; see docs/LICENSING.md and NOTICE
 # at the repository root. Original notices below remain applicable.
@@ -38,7 +48,7 @@ jobs:
           PUSH_BASE: ${{ github.event.before }}
         run: |
           base="${PR_BASE:-$PUSH_BASE}"
-          files=$(git diff --name-only --diff-filter=ACMRT "$base" "$GITHUB_SHA" -- 'src/*.cc' 'src/*.h')
+          files=$(git diff --name-only --diff-filter=ACMRT "$base" "$GITHUB_SHA" -- 'src/*.cc' 'src/*.h' 'tests/*.cc')
           if [ -n "$files" ]; then
             docker run --rm -e CLANG_FORMAT_FILES="$files" openmktr-test sh clang-format-check
           fi
@@ -74,11 +84,17 @@ jobs:
       - name: Run sanitizer checks in Chimera
         run: |
           set -o pipefail
-          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 openmktr-test /bin/sh -c '
+          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 -e UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 openmktr-test /bin/sh -c '
             python tools/gen_sanitizer_build.py &&
             ninja -f build.sanitizer.ninja -j4 omktr-sanitized tests &&
             ASAN_OPTIONS=detect_leaks=1 out/sanitized/session_test && out/sanitized/ready_queue_test && out/sanitized/timeutil_test && out/sanitized/find_test && out/sanitized/ninja_test &&
-            out/sanitized/strutil_test &&
+            out/sanitized/strutil_test && out/sanitized/capsule_sequence_test && out/sanitized/capsule_graph_test && out/sanitized/capsule_atom_pages_test && out/sanitized/capsule_atom_store_test &&
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 out/sanitized/generation_page_provenance_test &&
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 OMKTR_BINARY=/workspace/omktr-sanitized OMKTR_QUERY_NATIVE_TARGET=out/sanitized/capsule_runtime_queries_test python tests/capsule_runtime_queries.py RuntimeQueries.test_native_ordinary_projection_and_persistent_ledger RuntimeQueries.test_store_refreshes_an_equal_private_source_trace RuntimeQueries.test_journal_mmap_source_uses_ordinary_freshness &&
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 OMKTR_BINARY=/workspace/omktr-sanitized python tests/capsule_worker_delta.py WorkerDelta.test_one_conversion_and_conservative_admission WorkerDelta.test_typed_snapshot_owner_adopts_and_reopens_in_same_parent WorkerDelta.test_journal_typed_worker_adopts_with_ordinary_fallback WorkerDelta.test_journal_typed_worker_rechecks_write_after_serialized_receipt WorkerDelta.test_typed_post_pin_competing_publication_preserves_parent WorkerDelta.test_changed_overlay_does_not_reuse_other_root_fact WorkerDelta.test_failed_conversion_and_ninja_require_current_validation WorkerDelta.test_update_shell_does_not_inherit_private_descriptors WorkerDelta.test_worker_monitor_source_root_interval WorkerDelta.test_worker_monitor_topology_fallback_uses_ordinary_validation &&
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 out/sanitized/capsule_arena_snapshot_test &&
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 OMKTR_BINARY=/workspace/omktr-sanitized python tests/capsule_snapshot_no_native.py &&
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 OMKTR_BINARY=/workspace/omktr-sanitized python tests/capsule_snapshot_negatives.py &&
             out/sanitized/load_limit_test &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/portage.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/load_limits.py &&
@@ -86,6 +102,16 @@ jobs:
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/correctness.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/generated_recipe_reads.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/graph_optimizations.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/pinned_recipes.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/recipe_exports.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/shell_export_regeneration.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/evaluation_dictionary.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/vpath_resolution.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/incremental_emission.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/recipe_preparation.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/selection_queries.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/resolved_subgraphs.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/graph_capsules.py &&
             OMKTR_TEST_GRAPH_PROFILE=aggressive OMKTR_BINARY=/workspace/omktr-sanitized python tests/correctness.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/workspace.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/ninja_jobserver.py &&

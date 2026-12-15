@@ -1,11 +1,21 @@
 // FORK MODIFICATION NOTICE (2026)
-// Launch validation workers only when independent observations need checking.
-// Batch large ordinary file frontiers without sharing evaluator state.
-// Identify rejected import proofs in regeneration diagnostics.
-// Validate literal Kbuild compiler probes with owned scratch directories.
-// Retain shell diagnostics and stop replay at changed conditional boundaries.
-// Validate complete deferred environments and inherited jobserver identities.
-// Own invocation state and publish coherent generations with typed freshness.
+// Distinguish an empty PATH from an absent search path in regeneration.
+// Resolve the VPATH proof filename once per stamp validation.
+// Validate independent grouped probes in bounded batches.
+// Share VPATH probe names and namespaces in bounded regeneration proofs.
+// Release over-budget VPATH proofs before constructing recipes.
+// Stop recording or encoding VPATH proofs after capture is refused.
+// Revalidate VPATH proofs after recorded effects and imported graph checks.
+// Retain exact VPATH existence, kind and symlink probes in regeneration stamps.
+// Validate shell results in their captured Make environment and replay effects
+// once. Preserve ordered query results and stop effects beyond untracked
+// operations. Launch validation workers only when independent observations need
+// checking. Batch large ordinary file frontiers without sharing evaluator
+// state. Identify rejected import proofs in regeneration diagnostics. Validate
+// literal Kbuild compiler probes with owned scratch directories. Retain shell
+// diagnostics and stop replay at changed conditional boundaries. Validate
+// complete deferred environments and inherited jobserver identities. Own
+// invocation state and publish coherent generations with typed freshness.
 // Separate runtime services and preserve scoped resource ownership.
 // Track and validate incremental evaluation, include proofs and imported Ninja
 // graphs. Changed by the Openmktr fork, maintained by Rihards Paps and Haralds
@@ -37,17 +47,23 @@
 #include "generation.h"
 #include "session.h"
 
+#include <limits.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "file_cache.h"
 #include "fileutil.h"
 #include "find.h"
 #include "func.h"
@@ -59,11 +75,280 @@
 #include "monitor.h"
 #include "native_observation.h"
 #include "ninja.h"
+#include "observation.h"
 #include "process.h"
 #include "stats.h"
 #include "strutil.h"
 
 namespace {
+
+constexpr size_t kVpathProofByteLimit = 16 * 1024 * 1024;
+constexpr size_t kVpathProofCountLimit = 200000;
+
+// A probe records either a positive answer (1 for present/link or the actual
+// file kind) or -errno. Zero means this projection was never consulted.
+// Keep readlink independent: a dangling link and an absent name differ.
+struct VpathAnswers {
+  int exists = 0, kind = 0, link = 0;
+  std::string destination;
+
+  int& At(ObservationKind probe) {
+    if (probe == ObservationKind::Exists)
+      return exists;
+    if (probe == ObservationKind::FileKind)
+      return kind;
+    return link;
+  }
+};
+
+struct VpathNamespace {
+  std::string context;
+  uint64_t token = 0;
+
+  bool Bind(std::string_view path) {
+    // A file observation snapshot already fixes the working directory for
+    // ordinary lookups. Rebind at every new snapshot and after any effect.
+    const uint64_t current = ActiveFileObservationToken();
+    if (current && current == token)
+      return true;
+    std::string fresh = ObservationResolutionContext(path);
+    if (fresh.empty() || (!context.empty() && context != fresh))
+      return false;
+    token = current;
+    context = std::move(fresh);
+    return true;
+  }
+};
+
+struct VpathRegenState {
+  std::unordered_map<std::string, VpathAnswers> paths;
+  VpathNamespace relative, absolute;
+  size_t bytes = 0, count = 0;
+  bool complete = true;
+
+  VpathNamespace& Namespace(std::string_view path) {
+    return !path.empty() && path.front() == '/' ? absolute : relative;
+  }
+
+  // A tentative reuse touches only the affected entries. Copy the prior
+  // answers for those paths and merge them only after the whole block passes.
+  bool Add(std::string_view path,
+           ObservationKind probe,
+           int answer,
+           std::string_view destination = {},
+           const VpathRegenState* prior = nullptr) {
+    auto& ns = Namespace(path);
+    const bool new_context = ns.context.empty();
+    if (path.size() >= PATH_MAX || path.find('\0') != path.npos ||
+        !ns.Bind(path))
+      return false;
+    auto entry = paths.try_emplace(std::string(path));
+    auto& answers = entry.first->second;
+    bool new_path = entry.second;
+    if (new_path && prior) {
+      const auto existing = prior->paths.find(entry.first->first);
+      if (existing != prior->paths.end()) {
+        new_path = false;
+        answers = existing->second;
+      }
+    }
+    int& slot = answers.At(probe);
+    if (slot)
+      return slot == answer && (probe != ObservationKind::Readlink ||
+                                answers.destination == destination);
+
+    // Charge the key and link bytes in both the index and the wire image,
+    // plus node, bucket and framing overhead. Never raise the record ceiling
+    // by grouping different questions about the same name.
+    const size_t charge = (new_context ? 2 * ns.context.size() + 64 : 0) +
+                          (new_path ? 2 * path.size() + 192 : 0) +
+                          2 * destination.size();
+    if (count >= kVpathProofCountLimit ||
+        charge > kVpathProofByteLimit - bytes) {
+      if (!prior)
+        RecordStatCounter("regen.vpath_proof_budget_refusals");
+      return false;
+    }
+    bytes += charge;
+    ++count;
+    slot = answer;
+    if (probe == ObservationKind::Readlink)
+      answers.destination = destination;
+    return true;
+  }
+
+  void Refuse() {
+    *this = VpathRegenState{};
+    complete = false;
+  }
+};
+
+std::string VpathRegenProofPath() {
+  return GetNinjaStampFilename() + ".vpath";
+}
+
+std::string EncodeVpathProof(VpathRegenState& state) {
+  std::string proof;
+  // Keep small, individually inspectable observation records compatible
+  // with existing readers. Large sets share both namespace and path bytes.
+  if (state.count <= 512) {
+    AppendGraphString("vpath-regen-proof-v1", &proof);
+    for (const auto& entry : state.paths) {
+      const auto& path = entry.first;
+      const auto& answers = entry.second;
+      const auto& context = state.Namespace(path).context;
+      auto add = [&](const ObservationRecord& record) {
+        AppendGraphString(context, &proof);
+        AppendGraphString(record.Encode(), &proof);
+      };
+      auto stat_answer = [&](ObservationKind probe, int answer) {
+        if (answer)
+          add({probe,
+               {path, context, std::to_string(std::max(0, answer)),
+                std::to_string(std::max(0, -answer))}});
+      };
+      stat_answer(ObservationKind::Exists, answers.exists);
+      stat_answer(ObservationKind::FileKind, answers.kind);
+      if (answers.link)
+        add({ObservationKind::Readlink,
+             {path, std::to_string(PATH_MAX),
+              answers.link < 0 ? "-1"
+                               : std::to_string(answers.destination.size()),
+              std::to_string(std::max(0, -answers.link)),
+              answers.destination}});
+    }
+    return proof;
+  }
+  proof.reserve(state.bytes / 2);
+  AppendGraphString("vpath-regen-proof-v2", &proof);
+  AppendGraphString(state.relative.context, &proof);
+  AppendGraphString(state.absolute.context, &proof);
+  for (const auto& [path, answers] : state.paths) {
+    AppendGraphString(path, &proof);
+    AppendGraphString(std::to_string(answers.exists), &proof);
+    AppendGraphString(std::to_string(answers.kind), &proof);
+    AppendGraphString(std::to_string(answers.link), &proof);
+    AppendGraphString(answers.destination, &proof);
+  }
+  return proof;
+}
+
+bool CheckVpathBatch(std::string_view bytes,
+                     std::string_view relative,
+                     std::string_view absolute,
+                     size_t* count) {
+  std::string path;
+  while (!bytes.empty()) {
+    std::string_view name, exists, kind, link, destination;
+    if (!ConsumeGraphStringView(&bytes, &name) || name.size() >= PATH_MAX ||
+        name.find('\0') != name.npos ||
+        ((!name.empty() && name.front() == '/') ? absolute : relative)
+            .empty() ||
+        !ConsumeGraphStringView(&bytes, &exists) ||
+        !ConsumeGraphStringView(&bytes, &kind) ||
+        !ConsumeGraphStringView(&bytes, &link) ||
+        !ConsumeGraphStringView(&bytes, &destination))
+      return false;
+    const size_t probes = (exists != "0") + (kind != "0") + (link != "0");
+    if (!probes)
+      return false;
+    *count += probes;
+    path = name;
+    if (exists != "0" || kind != "0") {
+      struct stat metadata{};
+      const int error = stat(path.c_str(), &metadata) == 0 ? 0 : errno;
+      if ((error && error != ENOENT && error != ENOTDIR) ||
+          (exists != "0" && exists != std::to_string(error ? -error : 1)) ||
+          (kind != "0" &&
+           kind != std::to_string(
+                       error ? -error
+                             : static_cast<int>(metadata.st_mode & S_IFMT))))
+        return false;
+    }
+    if (link != "0") {
+      char target[PATH_MAX];
+      const ssize_t size = readlink(path.c_str(), target, sizeof(target));
+      const int error = size < 0 ? errno : 0;
+      if ((error && error != ENOENT && error != ENOTDIR && error != EINVAL) ||
+          link != std::to_string(error ? -error : 1) ||
+          destination != std::string_view(target, size < 0 ? 0 : size))
+        return false;
+    } else if (!destination.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateGroupedVpathProof(std::string_view bytes) {
+  std::string_view relative, absolute;
+  auto current = [&] {
+    return (relative.empty() || relative == ObservationResolutionContext({})) &&
+           (absolute.empty() || absolute == ObservationResolutionContext("/"));
+  };
+  if (!ConsumeGraphStringView(&bytes, &relative) ||
+      !ConsumeGraphStringView(&bytes, &absolute) || !current())
+    return false;
+  // Index only the batch boundaries. The bytes stay owned by this call.
+  // These are independent, deduplicated probes of a single namespace.
+  std::vector<std::string_view> blocks;
+  size_t paths = 0;
+  while (!bytes.empty()) {
+    if (paths == kVpathProofCountLimit)
+      return false;
+    if (paths++ % kFileBatch == 0)
+      blocks.push_back(bytes);
+    for (int i = 0; i < 5; ++i) {
+      std::string_view field;
+      if (!ConsumeGraphStringView(&bytes, &field))
+        return false;
+    }
+  }
+  std::atomic<size_t> checked{0};
+  VisitFileBatches(paths, [&](size_t begin, size_t end) {
+    size_t index = begin / kFileBatch;
+    auto block = blocks[index];
+    if (end != paths)
+      block.remove_suffix(blocks[index + 1].size());
+    size_t probes = 0;
+    if (!CheckVpathBatch(block, relative, absolute, &probes))
+      probes = kVpathProofCountLimit + 1;
+    checked.fetch_add(probes, std::memory_order_relaxed);
+  });
+  return paths && checked <= kVpathProofCountLimit && current();
+}
+
+bool ValidateVpathRegenProof(std::string_view bytes) {
+  if (bytes.size() > kVpathProofByteLimit || FilesystemEffectsActive())
+    return false;
+  const uint64_t epoch = FilesystemObservationEpoch();
+  std::string_view schema;
+  if (!ConsumeGraphStringView(&bytes, &schema))
+    return false;
+  if (schema == "vpath-regen-proof-v2")
+    return ValidateGroupedVpathProof(bytes) && !FilesystemEffectsActive() &&
+           epoch == FilesystemObservationEpoch();
+  if (schema != "vpath-regen-proof-v1")
+    return false;
+  size_t count = 0;
+  while (!bytes.empty()) {
+    std::string_view context, encoded;
+    ObservationRecord record;
+    if (++count > kVpathProofCountLimit ||
+        !ConsumeGraphStringView(&bytes, &context) ||
+        !ConsumeGraphStringView(&bytes, &encoded) ||
+        !ObservationRecord::Decode(std::string(encoded), &record) ||
+        (record.kind != ObservationKind::Exists &&
+         record.kind != ObservationKind::FileKind &&
+         record.kind != ObservationKind::Readlink) ||
+        record.fields.empty() || context.empty() ||
+        context != ObservationResolutionContext(record.fields[0]) ||
+        !record.Validate())
+      return false;
+  }
+  return count && !FilesystemEffectsActive() &&
+         epoch == FilesystemObservationEpoch();
+}
 
 #define RETURN_TRUE              \
   do {                           \
@@ -112,8 +397,19 @@ std::string NormalizeMakeFlags(std::string_view flags) {
   return normalized + " --effective-jobs=" + jobs;
 }
 
-bool StandardProbeUtilities() {
-  const char* search = getenv("PATH");
+const char* ShellEnvironmentValue(const char* name,
+                                  const std::vector<std::string>& environment,
+                                  const std::vector<std::string>& unsets) {
+  const std::string prefix = std::string(name) + "=";
+  for (const std::string& value : environment)
+    if (HasPrefix(value, prefix))
+      return value.c_str() + prefix.size();
+  if (std::find(unsets.begin(), unsets.end(), name) != unsets.end())
+    return nullptr;
+  return getenv(name);
+}
+
+bool StandardProbeUtilities(const char* search) {
   if (!search)
     return false;
   for (const char* name : {"mkdir", "rm"}) {
@@ -147,6 +443,8 @@ bool StandardProbeUtilities() {
 }
 
 bool NativeKbuildCompilerProbe(const std::string& command,
+                               const std::vector<std::string>& environment,
+                               const std::vector<std::string>& unsets,
                                std::string* result,
                                int* status) {
   if (!getenv("KATI_IMPORT_VALIDATE_ONLY") || !ImportObservationActive() ||
@@ -194,14 +492,19 @@ bool NativeKbuildCompilerProbe(const std::string& command,
       (!clang && program.find('/') == std::string::npos) ||
       !HasSuffix(compiler, " -o \"$TMP\""))
     return false;
-  if (getenv("ENV") || getenv("BASH_ENV"))
+  if (ShellEnvironmentValue("ENV", environment, unsets) ||
+      ShellEnvironmentValue("BASH_ENV", environment, unsets))
     return false;
   for (char** entry = environ; entry && *entry; ++entry)
     if (HasPrefix(*entry, "BASH_FUNC_"))
       return false;
+  for (const std::string& value : environment)
+    if (HasPrefix(value, "BASH_FUNC_"))
+      return false;
   // PATH wrappers can intentionally change probe status or effects. Native
   // directory operations are equivalent only to the installed system tools.
-  if (!StandardProbeUtilities())
+  if (!StandardProbeUtilities(
+          ShellEnvironmentValue("PATH", environment, unsets)))
     return false;
   const size_t output = compiler.size() - std::string_view("\"$TMP\"").size();
   if (compiler.substr(0, output).find_first_of("\"';|&<>$`\\\n\r(){}*?[]#~!") !=
@@ -216,8 +519,8 @@ bool NativeKbuildCompilerProbe(const std::string& command,
   compiler.replace(output, std::string::npos, directory + "/tmp");
   const std::string script = "set -e; TMP=" + directory + "/tmp; if " +
                              compiler + command.substr(condition_end + 1);
-  const int raw =
-      RunCommand("/bin/sh", "-c", script, RedirectStderr::NONE, result);
+  const int raw = RunCommand("/bin/sh", "-c", script, RedirectStderr::NONE,
+                             result, true, {}, -1, &environment, &unsets);
   FormatForCommandSubstitution(result);
   std::error_code error;
   std::filesystem::remove_all(directory, error);
@@ -237,6 +540,8 @@ class StampChecker {
     std::string shell;
     std::string shellflag;
     std::string cmd;
+    std::vector<std::string> environment, unset_environment;
+    std::string environment_observations;
     std::string result;
     int status = 0;
     std::vector<std::string> missing_dirs;
@@ -267,6 +572,16 @@ class StampChecker {
 
     if (CheckStep2())
       RETURN_TRUE;
+
+    // Shell validation and imported graphs may execute effects after the first
+    // proof check. Validate again before accepting the retained Ninja graph.
+    if (!vpath_proof_.empty() &&
+        (GetFileIdentity(vpath_proof_path_) != vpath_identity_ ||
+         !ValidateVpathRegenProof(vpath_proof_) ||
+         GetFileIdentity(vpath_proof_path_) != vpath_identity_)) {
+      RecordStatCounter("regen.vpath_proof_refusals");
+      RETURN_TRUE;
+    }
 
     if (!monitor_checkpoint_.empty() &&
         !MonitorCheckpointValid(monitor_checkpoint_)) {
@@ -340,14 +655,13 @@ class StampChecker {
 
     double gen_time = 0;
     size_t r = fread(&gen_time, sizeof(gen_time), 1, fp);
-    gen_time_ = gen_time;
     if (r != 1) {
       fprintf(stderr, "incomplete kati_stamp, regenerating...\n");
       RETURN_TRUE;
     }
     char magic[4];
     if (fread(magic, 1, sizeof(magic), fp) != sizeof(magic) ||
-        memcmp(magic, "KAT6", sizeof(magic)) != 0) {
+        memcmp(magic, "KAT9", sizeof(magic)) != 0) {
       fprintf(stderr, "obsolete kati_stamp, regenerating...\n");
       RETURN_TRUE;
     }
@@ -358,7 +672,7 @@ class StampChecker {
     if (requires_evaluation == 2) {
       std::string proof, configuration, arguments, path, identity;
       if (!g_flags.GraphOptimizationEnabled("includes") ||
-          !ReadGraphCache(GetNinjaStampFilename() + ".includes", &proof))
+          !ReadGraphCache(stamp_filename + ".includes", &proof))
         RETURN_TRUE;
       std::string_view view(proof);
       if (!ConsumeGraphString(&view, &configuration) ||
@@ -383,6 +697,8 @@ class StampChecker {
                 ? FileContentIdentityMatches(path, identity, &proof_metadata[i])
                 : proof_metadata[i].Identity() == identity;
         if (identity == "unreadable" || !matches) {
+          if (path == VpathRegenProofPath())
+            RecordStatCounter("regen.vpath_proof_refusals");
           if (getenv("KATI_IMPORT_VALIDATE_ONLY"))
             fprintf(stderr, "import include proof changed: %s\n", path.c_str());
           RETURN_TRUE;
@@ -434,12 +750,45 @@ class StampChecker {
     const auto metadata =
         monitored ? std::vector<FileMetadata>() : StatFiles(paths);
     const struct stat empty_metadata = {};
+    const std::filesystem::path proof_path(stamp_filename + ".vpath");
+    const std::string proof_name = proof_path.filename();
     for (int i = 0; i < num_files; i++) {
       s = paths[i];
       s2 = recorded[i];
       const bool generated_artifact = s2.compare(0, 10, "generated:") == 0;
       if (generated_artifact)
         s2.erase(0, 10);
+      bool is_vpath_proof = s == proof_path.native();
+      if (!is_vpath_proof &&
+          std::string_view(s).substr(s.rfind('/') + 1) == proof_name) {
+        const std::filesystem::path recorded_path(s);
+        std::error_code recorded_error, current_error;
+        const auto recorded_parent = std::filesystem::canonical(
+            recorded_path.parent_path(), recorded_error);
+        const auto current_parent =
+            std::filesystem::canonical(proof_path.parent_path(), current_error);
+        if (recorded_error || current_error)
+          RETURN_TRUE;
+        is_vpath_proof = recorded_parent == current_parent;
+      }
+      if (is_vpath_proof) {
+        std::string proof;
+        if (!generated_artifact || s2 == "missing" || s2 == "unreadable" ||
+            GetFileIdentity(s) != s2 ||
+            !ReadGraphCache(s, &proof, nullptr, nullptr,
+                            kVpathProofByteLimit) ||
+            GetFileIdentity(s) != s2 || !ValidateVpathRegenProof(proof)) {
+          RecordStatCounter("regen.vpath_proof_refusals");
+          if (g_flags.regen_debug)
+            printf("VPATH provider proof changed, regenerating...\n");
+          RETURN_TRUE;
+        }
+        vpath_proof_ = std::move(proof);
+        vpath_proof_path_ = s;
+        vpath_identity_ = s2;
+        RecordStatCounter("regen.vpath_proof_validations");
+        continue;
+      }
       const bool content_identity = s2.compare(0, 8, "content:") == 0;
       if (content_identity)
         s2.erase(0, 8);
@@ -523,7 +872,7 @@ class StampChecker {
       const bool changed =
           s.empty()          ? InvocationEnvironmentIdentity() != s2
           : s == "MAKEFLAGS" ? NormalizeMakeFlags(val) != NormalizeMakeFlags(s2)
-                             : val != s2;
+                             : val != s2 || (!val_c_str && s == "PATH");
       if (changed) {
         if (g_flags.dump_kati_stamp) {
           printf("env %s: dirty (%s => %.*s)\n", s.c_str(), s2.c_str(),
@@ -562,6 +911,13 @@ class StampChecker {
       LOAD_STRING(fp, &sr->shell);
       LOAD_STRING(fp, &sr->shellflag);
       LOAD_STRING(fp, &sr->cmd);
+      for (auto* entries : {&sr->environment, &sr->unset_environment}) {
+        const int count = LOAD_INT(fp);
+        entries->resize(count);
+        for (std::string& value : *entries)
+          LOAD_STRING(fp, &value);
+      }
+      LOAD_STRING(fp, &sr->environment_observations);
       LOAD_STRING(fp, &sr->result);
       sr->status = LOAD_INT(fp);
 
@@ -634,24 +990,40 @@ class StampChecker {
   }
 
   bool CheckShellResult(const ShellResult* sr, std::string* err) {
-    if (sr->op == CommandOp::READ_MISSING) {
-      struct stat metadata;
-      if (stat(sr->cmd.c_str(), &metadata) == 0 || errno != ENOENT) {
-        if (g_flags.dump_kati_stamp)
-          printf("file %s: dirty\n", sr->cmd.c_str());
-        else
-          *err = StringPrintf("$(file <%s) was changed, regenerating...\n",
-                              sr->cmd.c_str());
+    if (sr->op == CommandOp::GLOB) {
+      std::string current;
+      for (const std::string& match : Glob(sr->cmd))
+        AppendGraphString(match, &current);
+      if (current != sr->result && !ShouldIgnoreDirty(sr->cmd)) {
+        *err = StringPrintf("wildcard(%s) was changed, regenerating...\n",
+                            sr->cmd.c_str());
         return true;
       }
-      if (g_flags.dump_kati_stamp)
-        printf("file %s: clean\n", sr->cmd.c_str());
+      RememberValidatedQuery(CommandOp::GLOB, sr->cmd, current);
       return false;
     }
-
-    if (sr->op == CommandOp::READ) {
-      double ts = GetTimestamp(sr->cmd);
-      if (ts < 0 || gen_time_ < ts) {
+    if (sr->op == CommandOp::REALPATH) {
+      char path[PATH_MAX];
+      const std::string current = realpath(sr->cmd.c_str(), path) ? path : "";
+      if (current != sr->result) {
+        *err = StringPrintf("realpath(%s) was changed, regenerating...\n",
+                            sr->cmd.c_str());
+        return true;
+      }
+      RememberValidatedQuery(CommandOp::REALPATH, sr->cmd, current);
+      return false;
+    }
+    if (sr->op == CommandOp::READ || sr->op == CommandOp::READ_MISSING) {
+      std::string_view record(sr->result);
+      std::string version, identity, value;
+      const bool decoded =
+          ConsumeGraphString(&record, &version) &&
+          ConsumeGraphString(&record, &identity) &&
+          ((version == "file-observation-v1" && record.empty()) ||
+           (version == "file-read-v1" && ConsumeGraphString(&record, &value) &&
+            record.empty()));
+      if (!decoded || identity == "unreadable" ||
+          GetFileIdentity(sr->cmd) != identity) {
         if (g_flags.dump_kati_stamp)
           printf("file %s: dirty\n", sr->cmd.c_str());
         else
@@ -659,12 +1031,15 @@ class StampChecker {
                               sr->cmd.c_str());
         return true;
       }
+      if (version == "file-read-v1")
+        RememberValidatedQuery(CommandOp::READ, sr->cmd, sr->result);
       if (g_flags.dump_kati_stamp)
         printf("file %s: clean\n", sr->cmd.c_str());
       return false;
     }
 
     if (sr->op == CommandOp::WRITE || sr->op == CommandOp::APPEND) {
+      ScopedFilesystemEffect effect;
       FILE* f =
           fopen(sr->cmd.c_str(), (sr->op == CommandOp::WRITE) ? "wb" : "ab");
       if (f == NULL) {
@@ -679,10 +1054,31 @@ class StampChecker {
       if (fclose(f) != 0) {
         PERROR("fclose");
       }
+      RememberValidatedFileEffect(sr->op, sr->cmd, sr->result);
 
       if (g_flags.dump_kati_stamp)
         printf("file %s: clean (write)\n", sr->cmd.c_str());
       return false;
+    }
+
+    if (!sr->environment_observations.empty()) {
+      std::string_view observations(sr->environment_observations);
+      std::string version, complete;
+      bool valid = ConsumeGraphString(&observations, &version) &&
+                   version == "shell-environment-observations-v1" &&
+                   ConsumeGraphString(&observations, &complete) &&
+                   complete == "1";
+      while (valid && !observations.empty()) {
+        std::string encoded;
+        ObservationRecord observation;
+        valid = ConsumeGraphString(&observations, &encoded) &&
+                ObservationRecord::Decode(encoded, &observation) &&
+                observation.Validate();
+      }
+      if (!valid) {
+        *err = "shell environment requires evaluation, regenerating...\n";
+        return true;
+      }
     }
 
     FindCommand fc;
@@ -694,30 +1090,34 @@ class StampChecker {
 
     COLLECT_STATS_WITH_SLOW_REPORT("shell time (regen)", sr->cmd.c_str());
     std::string result;
+    std::string native_packet;
     int status = 0;
     if (sr->op == CommandOp::FIND) {
       // Reexecute only the native interpreter. Directory timestamps cannot
       // certify negative matches, top-level membership or symlink searches.
-      std::string packet;
       std::unique_ptr<FindCommand> descriptor;
-      if (!QueryNativeFind(sr->cmd, &packet) ||
-          !DecodeNativeFind(sr->cmd, packet, &result, &descriptor)) {
+      if (!QueryNativeFind(sr->cmd, &native_packet) ||
+          !DecodeNativeFind(sr->cmd, native_packet, &result, &descriptor)) {
         *err = "native find validation uncertain, regenerating...\n";
         return true;
       }
     } else if (sr->shell == "/bin/sh" && sr->shellflag == "-c" &&
-               NativeKbuildCompilerProbe(sr->cmd, &result, &status)) {
+               NativeKbuildCompilerProbe(sr->cmd, sr->environment,
+                                         sr->unset_environment, &result,
+                                         &status)) {
       // The native path already returns command-substitution text and the
       // literal branch's status; the compiler itself is always executed.
     } else {
-      const int raw_status = RunCommand(sr->shell, sr->shellflag, sr->cmd,
-                                        RedirectStderr::NONE, &result);
+      const int raw_status = RunCommand(
+          sr->shell, sr->shellflag, sr->cmd, RedirectStderr::NONE, &result,
+          true, {}, -1, &sr->environment, &sr->unset_environment);
       FormatForCommandSubstitution(&result);
       status = WIFEXITED(raw_status) ? WEXITSTATUS(raw_status) : 1;
     }
-    if (sr->op == CommandOp::SHELL)
-      RememberValidatedShellResult(sr->shell, sr->shellflag, sr->cmd, result,
-                                   status);
+    if (sr->op == CommandOp::SHELL || sr->op == CommandOp::FIND)
+      RememberValidatedShellResult(sr->shell, sr->shellflag, sr->cmd,
+                                   sr->environment, sr->unset_environment,
+                                   result, status, native_packet);
     if (sr->result != result || sr->status != status) {
       if (g_flags.dump_kati_stamp) {
         printf("shell %s: dirty\n", sr->cmd.c_str());
@@ -752,9 +1152,23 @@ class StampChecker {
 
     auto check_shells = [this, session = BuildSession::Active()]() {
       SessionBinding binding(session);
+      bool untracked = false;
       for (ShellResult* sr : commands_) {
+        if (sr->op == CommandOp::EVAL_BARRIER) {
+          untracked = true;
+          continue;
+        }
         std::string err;
-        if (CheckShellResult(sr, &err)) {
+        // An explicitly untracked operation need not run on a clean build.
+        // Its state cannot certify later effects, however: if one of those
+        // effects then requested evaluation it could be executed twice.
+        const bool requires_evaluation =
+            untracked &&
+            (sr->op == CommandOp::SHELL || sr->op == CommandOp::WRITE ||
+             sr->op == CommandOp::APPEND);
+        if (requires_evaluation)
+          err = "untracked operation precedes an effect, regenerating...\n";
+        if (requires_evaluation || CheckShellResult(sr, &err)) {
           std::unique_lock<std::mutex> lock(mu_);
           if (!needs_regen_) {
             needs_regen_ = true;
@@ -768,13 +1182,13 @@ class StampChecker {
       }
     };
 
-    if (!globs_.empty() && !commands_.empty()) {
-      auto glob_future = std::async(std::launch::async, check_globs);
-      check_shells();
-      glob_future.get();
-    } else if (!globs_.empty()) {
+    // An exported value or command can depend on a wildcard. Validate those
+    // observations before executing effects with the recorded environment;
+    // a dirty wildcard must re-evaluate the new branch first.
+    if (!globs_.empty()) {
       check_globs();
-    } else if (!commands_.empty()) {
+    }
+    if (!needs_regen_ && !commands_.empty()) {
       check_shells();
     }
     if (!needs_regen_) {
@@ -793,7 +1207,9 @@ class StampChecker {
   }
 
  private:
-  double gen_time_;
+  std::string vpath_proof_;
+  std::string vpath_proof_path_;
+  std::string vpath_identity_;
   std::vector<GlobResult*> globs_;
   std::vector<ShellResult*> commands_;
   std::vector<std::string> import_plans_;
@@ -804,6 +1220,140 @@ class StampChecker {
 };
 
 }  // namespace
+
+void RecordVpathExists(std::string_view path, bool exists, int error) {
+  if (!g_flags.generate_ninja)
+    return;
+  auto& state = SessionService<VpathRegenState>();
+  if (!state.complete)
+    return;
+  if ((!exists && error != ENOENT && error != ENOTDIR) ||
+      (exists && error != 0) ||
+      !state.Add(path, ObservationKind::Exists, exists ? 1 : -error))
+    state.Refuse();
+}
+
+void RecordVpathKind(std::string_view path, unsigned kind, int error) {
+  if (!g_flags.generate_ninja)
+    return;
+  auto& state = SessionService<VpathRegenState>();
+  if (!state.complete)
+    return;
+  if ((!kind && error != ENOENT && error != ENOTDIR) || (kind && error) ||
+      kind > S_IFMT ||
+      !state.Add(path, ObservationKind::FileKind,
+                 kind ? static_cast<int>(kind) : -error))
+    state.Refuse();
+}
+
+void RecordVpathReadlink(std::string_view path,
+                         long size,
+                         int error,
+                         std::string_view value) {
+  if (!g_flags.generate_ninja)
+    return;
+  auto& state = SessionService<VpathRegenState>();
+  if (!state.complete)
+    return;
+  if ((size < 0 &&
+       (size != -1 || !value.empty() ||
+        (error != EINVAL && error != ENOENT && error != ENOTDIR))) ||
+      (size >= 0 && (error || size >= PATH_MAX ||
+                     static_cast<size_t>(size) != value.size())) ||
+      !state.Add(path, ObservationKind::Readlink, size < 0 ? -error : 1, value))
+    state.Refuse();
+}
+
+bool RecordVpathObservationProof(const ObservationBlock& expected,
+                                 uint64_t capture_epoch) {
+  if (!g_flags.generate_ninja || FilesystemEffectsActive() ||
+      capture_epoch != FilesystemObservationEpoch())
+    return false;
+  auto& state = SessionService<VpathRegenState>();
+  if (!state.complete)
+    return false;
+  VpathRegenState staged;
+  staged.relative = state.relative;
+  staged.absolute = state.absolute;
+  staged.relative.token = staged.absolute.token = 0;
+  staged.count = state.count;
+  staged.bytes = state.bytes;
+  const auto stage = [&](const ObservationRecord& record) {
+    const bool link = record.kind == ObservationKind::Readlink;
+    if (record.kind != ObservationKind::Exists &&
+        record.kind != ObservationKind::FileKind && !link)
+      return false;
+    ObservationRecord current;
+    if (!record.Refresh(&current) || current.fields != record.fields)
+      return false;
+    // Refresh generated these fields from ordinary system calls. Decode
+    // only its canonical, bounded values, never untrusted numeric text.
+    const auto& fields = current.fields;
+    const int error = atoi(fields[3].c_str());
+    if (link && fields[4].size() >= PATH_MAX)
+      return false;
+    const int answer = error ? -error : link ? 1 : atoi(fields[2].c_str());
+    return answer &&
+           staged.Add(fields[0], record.kind, answer,
+                      link ? std::string_view(fields[4]) : std::string_view(),
+                      &state);
+  };
+
+  // Do not trust claimed block sizes or recursive depth from persisted input.
+  std::vector<std::pair<const ObservationBlock*, size_t>> stack{{&expected, 0}};
+  size_t visited = 0;
+  while (!stack.empty()) {
+    auto& frame = stack.back();
+    if (frame.second == frame.first->items.size()) {
+      stack.pop_back();
+      continue;
+    }
+    const auto& item = frame.first->items[frame.second++];
+    if (++visited > ObservationBlock::kRecordLimit)
+      return false;
+    if (item.child) {
+      if (stack.size() >= ObservationBlock::kDepthLimit)
+        return false;
+      stack.emplace_back(item.child.get(), 0);
+    } else if (!stage(item.record)) {
+      return false;
+    }
+  }
+  if (staged.paths.empty() || FilesystemEffectsActive() ||
+      capture_epoch != FilesystemObservationEpoch())
+    return false;
+  try {
+    state.paths.merge(staged.paths);
+    for (auto& entry : staged.paths)
+      state.paths.at(entry.first) = std::move(entry.second);
+    state.relative = std::move(staged.relative);
+    state.absolute = std::move(staged.absolute);
+    state.count = staged.count;
+    state.bytes = staged.bytes;
+  } catch (...) {
+    state.Refuse();
+    throw;
+  }
+  return true;
+}
+
+bool PublishVpathRegenProof() {
+  auto& state = SessionService<VpathRegenState>();
+  if (state.complete) {
+    if (state.paths.empty())
+      return true;
+    const std::string proof = EncodeVpathProof(state);
+    const std::string path = VpathRegenProofPath();
+    if (ValidateVpathRegenProof(proof) && WriteGraphCache(path, proof)) {
+      MakefileCacheManager::Get().AddGeneratedGraphDep(path);
+      RecordStatCounter("regen.vpath_proof_publications");
+      return true;
+    }
+  }
+  MakefileCacheManager::Get().RequireEvaluation();
+  RecordStatCounter("regen.vpath_proof_refusals");
+  return false;
+}
 
 bool NeedsRegen(double start_time, const std::string& orig_args) {
   GenerationReader generation;

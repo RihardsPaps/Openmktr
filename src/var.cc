@@ -1,5 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep visibility and diagnostic text only on annotated variables.
+// Prepare borrowed scope copies before publishing their bindings.
+// Invalidate frozen scope views on every binding/export mutation.
 // Give the invocation's undefined binding a fixed hot service slot.
+// Use non-repeating mutation tokens for exact fingerprint memoization.
 // Own invocation state and publish coherent generations with typed freshness.
 // Retain replaced recipe bindings through evaluator-owned storage.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -28,12 +32,19 @@
 
 #include "var.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <limits>
+#include <new>
+
 #include "eval.h"
 #include "expr.h"
 #include "log.h"
 #include "strutil.h"
 
 struct VariableSessionState {
+  std::atomic<uint64_t> next_fingerprint_revision{1};
+  std::atomic<uint64_t> next_scope_token{1};
   SymbolSet used_env_vars;
   bool is_set = false;
   int shell_status = 0;
@@ -78,16 +89,36 @@ Var::Var(VarOrigin origin, Frame* definition, Loc loc)
       readonly_(false),
       deprecated_(false),
       obsolete_(false),
-      self_referential_(false) {}
+      self_referential_(false) {
+  MarkFingerprintChanged();
+}
 
-namespace {
-struct VariableDiagnostics {
-  std::unordered_map<const Var*, std::string> messages;
-};
-}  // namespace
-Var::~Var() {
-  if ((deprecated_ || obsolete_) && !DrainingSession())
-    SessionService<VariableDiagnostics>().messages.erase(this);
+void Var::MarkFingerprintChanged() {
+  auto& next = SessionService<VariableSessionState>().next_fingerprint_revision;
+  uint64_t revision = next.load(std::memory_order_relaxed);
+  while (revision != std::numeric_limits<uint64_t>::max()) {
+    if (next.compare_exchange_weak(revision, revision + 1,
+                                   std::memory_order_relaxed)) {
+      fingerprint_revision_ = revision;
+      return;
+    }
+  }
+  // Never wrap and make a recycled address appear to be an old binding.
+  fingerprint_revision_ = 0;
+}
+
+uint64_t Var::FingerprintEpoch() {
+  const auto revision =
+      SessionService<VariableSessionState>().next_fingerprint_revision.load(
+          std::memory_order_relaxed);
+  return revision == UINT64_MAX ? 0 : revision;
+}
+
+Var::Diagnostics& Var::MutableDiagnostics() {
+  MarkFingerprintChanged();
+  if (!diagnostics_)
+    diagnostics_ = std::make_unique<Diagnostics>();
+  return *diagnostics_;
 }
 
 void Var::AppendVar(Evaluator*, Value*) {
@@ -95,22 +126,22 @@ void Var::AppendVar(Evaluator*, Value*) {
 }
 
 void Var::SetDeprecated(const std::string_view& msg) {
+  MutableDiagnostics().message = msg;
   deprecated_ = true;
-  SessionService<VariableDiagnostics>().messages[this] = std::string(msg);
 }
 
 void Var::SetObsolete(const std::string_view& msg) {
+  MutableDiagnostics().message = msg;
   obsolete_ = true;
-  SessionService<VariableDiagnostics>().messages[this] = std::string(msg);
 }
 
 void Var::Used(Evaluator* ev, const Symbol& sym) const {
   if (obsolete_) {
     ev->Error(StringPrintf("*** %s is obsolete%s.", sym.c_str(),
-                           diagnostic_message_text()));
+                           DeprecatedMessage().c_str()));
   } else if (deprecated_) {
     WARN_LOC(ev->loc(), "%s has been deprecated%s.", sym.c_str(),
-             diagnostic_message_text());
+             DeprecatedMessage().c_str());
   }
 }
 
@@ -118,43 +149,31 @@ void Var::SetVisibilityPrefix(const std::vector<std::string>& prefixes,
                               const char* name) {
   const std::vector<std::string>& current_prefixes = VisibilityPrefix();
   if (current_prefixes.size() == 0) {
-    visibility_prefix_ = prefixes;
+    MutableDiagnostics().prefixes = prefixes;
   } else if (current_prefixes != prefixes) {
     ERROR("Visibility prefix conflict on variable: %s", name);
   }
 }
 
 void Var::CheckCurrentReferencingFile(Loc loc, const char* name) {
-  const std::vector<std::string>& prefixes = VisibilityPrefix();
-  if (prefixes.size() == 0) {
+  if (!diagnostics_ || diagnostics_->prefixes.empty())
     return;
-  }
-  bool valid = false;
-  for (const std::string& prefix : prefixes) {
-    if (HasPathPrefix(loc.filename, prefix)) {
-      valid = true;
-      break;
-    }
-  }
-  if (!valid) {
-    std::string prefixesString;
-    for (const std::string& p : prefixes) {
-      prefixesString += (p + "\n");
-    }
-    prefixesString.pop_back();
-    ERROR(
-        "%s is not a valid file to reference variable %s. Line #%d.\nValid "
-        "file prefixes:\n%s",
-        loc.filename, name, loc.lineno, prefixesString.c_str());
-  }
-}
-
-const char* Var::diagnostic_message_text() const {
-  return DeprecatedMessage().c_str();
+  for (const auto& prefix : diagnostics_->prefixes)
+    if (HasPathPrefix(loc.filename, prefix))
+      return;
+  std::string list;
+  for (const auto& prefix : diagnostics_->prefixes)
+    list += prefix + "\n";
+  list.pop_back();
+  ERROR(
+      "%s is not a valid file to reference variable %s. Line #%d.\nValid "
+      "file prefixes:\n%s",
+      loc.filename, name, loc.lineno, list.c_str());
 }
 
 const std::string& Var::DeprecatedMessage() const {
-  return SessionService<VariableDiagnostics>().messages[this];
+  static const std::string empty;
+  return diagnostics_ ? diagnostics_->message : empty;
 }
 
 struct UndefinedVariableState {
@@ -167,20 +186,11 @@ Var* Var::Undefined() {
 SimpleVar::SimpleVar(VarOrigin origin, Frame* definition, Loc loc)
     : Var(origin, definition, loc) {}
 
-SimpleVar::SimpleVar(const std::string& v,
+SimpleVar::SimpleVar(std::string v,
                      VarOrigin origin,
                      Frame* definition,
                      Loc loc)
-    : Var(origin, definition, loc), v_(v) {}
-
-SimpleVar::SimpleVar(VarOrigin origin,
-                     Frame* definition,
-                     Loc loc,
-                     Evaluator* ev,
-                     Value* v)
-    : Var(origin, definition, loc) {
-  v->Eval(ev, &v_);
-}
+    : Var(origin, definition, loc), v_(std::move(v)) {}
 
 bool SimpleVar::IsFunc(Evaluator*) const {
   return false;
@@ -195,6 +205,8 @@ void SimpleVar::AppendVar(Evaluator* ev, Value* v) {
   std::string buf = ev->EvalOperand(v);
   if (buf.empty())
     return;
+  // Operand evaluation can observe this binding before changing it.
+  MarkFingerprintChanged();
   if (TargetAppend())
     SetTargetAppend(Value::NewExpr(v->Location(), TargetAppend(),
                                    Value::NewLiteral(" "),
@@ -231,6 +243,7 @@ void RecursiveVar::Eval(Evaluator* ev, std::string* s) const {
 
 void RecursiveVar::AppendVar(Evaluator* ev, Value* v) {
   ev->CheckStack();
+  MarkFingerprintChanged();
   if (TargetAppend())
     SetTargetAppend(Value::NewExpr(v->Location(), TargetAppend(),
                                    Value::NewLiteral(" "), v));
@@ -369,6 +382,70 @@ std::string ShellStatusVar::DebugString() const {
   return "*ShellStatusVar*";
 }
 
+Vars::Vars() {
+  auto& next = SessionService<VariableSessionState>().next_scope_token;
+  uint64_t token = next.load(std::memory_order_relaxed);
+  scope_token_ = 0;
+  while (token != UINT64_MAX) {
+    if (next.compare_exchange_weak(token, token + 1,
+                                   std::memory_order_relaxed)) {
+      scope_token_ = token;
+      break;
+    }
+  }
+}
+
+namespace {
+void FailBorrowedScopeCopyForTest(const Vars& source) {
+  const char* name = getenv("OMKTR_TEST_VARS_COPY_ALLOCATION");
+  if (name && source.find(FindSymbol(name)) != source.end()) {
+    unsetenv("OMKTR_TEST_VARS_COPY_ALLOCATION");
+    throw std::bad_alloc();
+  }
+}
+}  // namespace
+
+Vars::Vars(const Vars& other) : Vars() {
+  // A copied map borrows its values until all fallible copying has completed.
+  Map bindings(other.bindings_);
+  exported_ = other.exported_;
+  unexported_ = other.unexported_;
+  if (other.scope_tracking_)
+    scope_tracking_ = std::make_unique<ScopeTracking>(*other.scope_tracking_);
+  FailBorrowedScopeCopyForTest(other);
+  bindings_.swap(bindings);
+}
+
+Vars& Vars::operator=(const Vars& other) {
+  if (this != &other) {
+    Map bindings(other.bindings_);
+    SymbolSet exported(other.exported_), unexported(other.unexported_);
+    auto tracking =
+        other.scope_tracking_
+            ? std::make_unique<ScopeTracking>(*other.scope_tracking_)
+            : nullptr;
+    FailBorrowedScopeCopyForTest(other);
+    bindings_.swap(bindings);
+    exported_ = std::move(exported);
+    unexported_ = std::move(unexported);
+    Changed();
+    scope_tracking_ = std::move(tracking);
+  }
+  return *this;
+}
+
+void Vars::Changed() {
+  scope_tracking_.reset();
+  BumpRevision();
+}
+
+void Vars::BumpRevision() {
+  if (scope_revision_ == UINT64_MAX)
+    scope_token_ = 0;
+  else
+    ++scope_revision_;
+}
+
 Vars::~Vars() {
   if (DrainingSession())
     return;
@@ -436,7 +513,7 @@ void Vars::Assign(Symbol name,
       else
         delete orig;
     }
-    p.first->second = v;
+    Set(name, v);
   }
 }
 
@@ -450,13 +527,13 @@ ScopedVar::ScopedVar(Vars* vars, Symbol name, Var* var)
   iter_ = p.first;
   if (!p.second) {
     orig_ = iter_->second;
-    iter_->second = var;
+    vars_->Set(name, var);
   }
 }
 
 ScopedVar::~ScopedVar() {
   if (orig_) {
-    iter_->second = orig_;
+    vars_->Set(iter_->first, orig_);
   } else {
     vars_->erase(iter_);
   }

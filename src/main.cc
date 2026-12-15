@@ -1,5 +1,43 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid constructing the symbol table for unchanged regeneration requests.
+// Spawn supervised build stages in their own process groups without an
+// intermediate fork when they inherit the working directory.
+// Reuse command-line names, avoid unused invocation encodings and borrow
+// restart arguments. Share launch arguments, recipe dispatch and build
+// descriptor ownership. Finalize evaluation once after include remakes and
+// reuse assignment storage. Resolve command-line precedence once and retain
+// ordered export names. Share worker reconciliation fences and control reply
+// framing. Register include directory dependencies through the common file
+// cache. Share capsule test barriers and scope private channels to worker
+// requests. Index unconditional double-colon outputs once per include remake
+// pass. Route generation-bound contexts to runtime recipe evaluation. Preserve
+// verified conversion completion when its child exits unsuccessfully. Retain
+// bounded VPATH edge graphs only after ordinary worker admission. Use the
+// self-contained generation graph for alternate Ninja directories and tools
+// that may export commands for standalone execution. Hold the retained-refusal
+// selection through implicit reconciliation. Fence a useful publication when a
+// legacy worker refuses a scoped update. Limit the opt-in fact census to a
+// converter's fixed workspace. Bind diagnostic conversion receipts to the
+// actual worker request. Retain a shared capacity owner across each sealed
+// Ninja launch. Report opt-in resident controller phases independently of
+// execution. Permit an explicit ordinary-only worker when retained seed
+// acquisition refuses. Exercise receipt reconciliation after a worker child has
+// published. Keep checked generated shard bytes owned throughout Ninja loading.
+// Refuse unpinned sharded recipe authority.
+// Carry pinned recipe descriptor authority to Ninja recipe helpers.
+// Reject corrupt leased Ninja generations before launcher dispatch.
+// Report the number of changed pages in a typed worker adoption.
+// Adopt typed resident publications under the shared writer fence.
+// Stage optional resident deltas on a private close-on-exec worker channel.
+// Restore and release the request-owned alternate signal stack.
+// Carry tagged retained roots through Ninja generation.
+// Acquire refreshed advice in a checked fork of the leased resident seed.
+// Add a framed opt-in quiescent pure-capsule fork worker.
+// Add checked terminal graph capsules and direct Ninja consumer reuse.
+// Remove the nonpublishing cost-floor worker and proof bypasses.
 // Permit effect-observed speculative evaluation of dynamic imported graphs.
+// Keep exported-variable effects at actual recipe and import boundaries.
+// Dispatch build-only recipe guards from immutable sealed launch snapshots.
 // Keep held recipe admission out of independently launched child Ninja graphs.
 // Honor low-resolution outputs in native freshness and automatic-input helpers.
 // Capture caller environments and preflight effects before speculative imports.
@@ -56,10 +94,17 @@
 
 // +build ignore
 
+#include <sys/resource.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <sys/prctl.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,10 +115,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include "alternate_signal_stack.h"
+#include "capsule_admission.h"
+#include "capsule_worker_delta.h"
 #include "command.h"
+#include "graph_capsule.h"
+#include "vpath_graph.h"
 
 #include "eval.h"
 #include "exec.h"
@@ -100,6 +153,7 @@
 #include "regen.h"
 #include "regen_dump.h"
 #include "rule.h"
+#include "scoped_fd.h"
 #include "session.h"
 #include "stats.h"
 #include "stmt.h"
@@ -108,11 +162,6 @@
 #include "symtab.h"
 #include "timeutil.h"
 #include "var.h"
-
-struct InvocationArguments {
-  char** value = nullptr;
-};
-#define g_argv (SessionService<InvocationArguments>().value)
 
 static volatile sig_atomic_t build_child = 0;
 static volatile sig_atomic_t build_signal = 0;
@@ -123,17 +172,39 @@ static void ForwardBuildSignal(int sig) {
     kill(-build_child, sig);
 }
 
-// Keep the lock in the supervisor until the child (including Ninja's launcher)
-// has finished. Neither recipes nor restarted generation processes inherit it.
-static int BuildSubprocess(std::vector<char*> args, const char* directory) {
-  if (build_signal)
-    return 128 + build_signal;
-  sigset_t signals, previous;
-  sigemptyset(&signals);
+static void InstallBuildSignals(const char* role) {
+  struct sigaction action = {};
+  action.sa_handler = ForwardBuildSignal;
+  sigemptyset(&action.sa_mask);
   for (int sig : {SIGHUP, SIGINT, SIGTERM})
-    sigaddset(&signals, sig);
-  if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0)
-    PERROR("block build signals");
+    if (sigaction(sig, &action, nullptr) && role)
+      PERROR("install %s signal handler", role);
+}
+
+static pid_t StartBuildChild(char** args,
+                             const char* directory,
+                             const sigset_t& signals,
+                             const sigset_t& previous) {
+  // The supervisor keeps signals blocked until it can forward them. The
+  // child restores the original mask after establishing its own group.
+  posix_spawnattr_t attr;
+  if (!directory && posix_spawnattr_init(&attr) == 0) {
+    pid_t child;
+    const bool started =
+        posix_spawnattr_setpgroup(&attr, 0) == 0 &&
+        posix_spawnattr_setsigdefault(&attr, &signals) == 0 &&
+        posix_spawnattr_setsigmask(&attr, &previous) == 0 &&
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
+                                            POSIX_SPAWN_SETSIGDEF |
+                                            POSIX_SPAWN_SETSIGMASK) == 0 &&
+        posix_spawnp(&child, args[0], nullptr, &attr, args, environ) == 0;
+    posix_spawnattr_destroy(&attr);
+    if (started)
+      return child;
+  }
+
+  // Keep portable chdir support for -C and execvp's error handling if
+  // spawn cannot launch the requested program.
   pid_t child = fork();
   if (child < 0)
     PERROR("fork build");
@@ -145,14 +216,28 @@ static int BuildSubprocess(std::vector<char*> args, const char* directory) {
     sigprocmask(SIG_SETMASK, &previous, nullptr);
     if (directory && chdir(directory) != 0)
       PERROR("chdir build subprocess");
-    args.push_back(nullptr);
-    execvp(args[0], args.data());
+    execvp(args[0], args);
     PERROR("execute build subprocess");
   }
   // The child may reach exec before the parent; either side can establish the
   // same group. Signals target the whole build, including parse-time shells.
   if (setpgid(child, child) != 0 && errno != EACCES && errno != ESRCH)
     PERROR("set build process group");
+  return child;
+}
+
+// Keep the lock in the supervisor until the child (including Ninja's launcher)
+// has finished. Neither recipes nor restarted generation processes inherit it.
+static int BuildSubprocess(char** args, const char* directory) {
+  if (build_signal)
+    return 128 + build_signal;
+  sigset_t signals, previous;
+  sigemptyset(&signals);
+  for (int sig : {SIGHUP, SIGINT, SIGTERM})
+    sigaddset(&signals, sig);
+  if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0)
+    PERROR("block build signals");
+  const pid_t child = StartBuildChild(args, directory, signals, previous);
   build_child = child;
   sigprocmask(SIG_SETMASK, &previous, nullptr);
   int status;
@@ -171,9 +256,10 @@ static int RunGeneratedNinja(GenerationReader& generation,
 
 static int HandleBuild(int argc, char** argv) {
   std::string executable = GetExecutablePath();
-  std::vector<char*> generation = {executable.data(),
-                                   const_cast<char*>("--ninja"),
-                                   const_cast<char*>("--regen")};
+  std::vector<char*> generation = {
+      executable.data(), const_cast<char*>("--ninja"),
+      const_cast<char*>("--regen"),
+      const_cast<char*>("--internal-pinned-recipes")};
   generation.insert(generation.end(), argv + 2, argv + argc);
   generation.push_back(nullptr);
   g_flags.Parse(generation.size() - 1, generation.data());
@@ -191,66 +277,54 @@ static int HandleBuild(int argc, char** argv) {
     generation.push_back(const_cast<char*>("--ninja_dir=.openmktr"));
   }
   char invocation_dir[PATH_MAX];
-  if (!getcwd(invocation_dir, sizeof(invocation_dir)))
-    PERROR("getcwd build");
-  if (g_flags.working_dir && chdir(g_flags.working_dir) != 0)
-    PERROR("chdir build");
+  if (g_flags.working_dir) {
+    if (!getcwd(invocation_dir, sizeof(invocation_dir)))
+      PERROR("getcwd build");
+    if (chdir(g_flags.working_dir) != 0)
+      PERROR("chdir build");
+  }
 
   // One lock per recipe working directory also serializes Ninja's log files
   // and builds with different suffixes or output directories. Never unlink it:
   // waiters must continue locking the same inode after a previous build exits.
-  int lock_fd = open(".openmktr.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-  if (lock_fd < 0)
+  ScopedFd lock_fd(open(".openmktr.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0666));
+  if (lock_fd.get() < 0)
     PERROR("open build lock");
   struct flock lock = {};
   lock.l_type = F_WRLCK;
   lock.l_whence = SEEK_SET;
-  if (HANDLE_EINTR(fcntl(lock_fd, F_SETLKW, &lock)) < 0)
+  if (HANDLE_EINTR(fcntl(lock_fd.get(), F_SETLKW, &lock)) < 0)
     PERROR("lock build");
 
-  const int graph =
-      open(GetNinjaFilename().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  if (graph >= 0) {
+  if (ScopedFd graph(
+          open(GetNinjaFilename().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+      graph.get() >= 0) {
     struct stat metadata;
-    const int observed = fstat(graph, &metadata);
-    if (observed < 0 || !S_ISREG(metadata.st_mode)) {
-      const int error = errno;
-      close(graph);
-      if (observed < 0) {
-        errno = error;
-        PERROR("inspect existing build graph");
-      }
+    if (fstat(graph.get(), &metadata) < 0)
+      PERROR("inspect existing build graph");
+    if (!S_ISREG(metadata.st_mode))
       ERROR("refusing to overwrite nonregular graph: %s",
             GetNinjaFilename().c_str());
-    }
     char header[64];
-    const ssize_t length = HANDLE_EINTR(read(graph, header, sizeof(header)));
-    const int error = errno;
-    close(graph);
-    if (length < 0) {
-      errno = error;
+    const ssize_t length =
+        HANDLE_EINTR(read(graph.get(), header, sizeof(header)));
+    if (length < 0)
       PERROR("read existing build graph");
-    }
-    const bool generated =
-        HasPrefix(std::string_view(header, length), "# Generated by kati ");
-    if (!generated)
+    if (!HasPrefix(std::string_view(header, length), "# Generated by kati "))
       ERROR("refusing to overwrite unrelated graph: %s",
             GetNinjaFilename().c_str());
   } else if (errno != ENOENT) {
     PERROR("read existing build graph");
   }
 
-  struct sigaction action = {};
-  action.sa_handler = ForwardBuildSignal;
-  sigemptyset(&action.sa_mask);
-  for (int sig : {SIGHUP, SIGINT, SIGTERM})
-    if (sigaction(sig, &action, nullptr) != 0)
-      PERROR("install build signal handler");
+  InstallBuildSignals("build");
 
   int status;
   {
     ScopedTimeReporter tr("graph validation and generation time");
-    status = BuildSubprocess(generation, invocation_dir);
+    generation.push_back(nullptr);
+    status = BuildSubprocess(generation.data(),
+                             g_flags.working_dir ? invocation_dir : nullptr);
   }
   if (status == 0) {
     std::string jobs = "-j" + std::to_string(g_flags.num_jobs);
@@ -271,7 +345,8 @@ static int HandleBuild(int argc, char** argv) {
     if (g_flags.keep_going)
       ninja.push_back(const_cast<char*>("-k0"));
     ScopedTimeReporter tr("Ninja execution time");
-    GenerationReader reader(CurrentGenerationPointer());
+    GenerationReader reader(CurrentGenerationPointer(),
+                            GenerationReader::EmissionValidation::kOwnedLoader);
     if (!reader.valid())
       ERROR("invalid generation; regenerate the Ninja graph");
     status = RunGeneratedNinja(
@@ -283,29 +358,19 @@ static int HandleBuild(int argc, char** argv) {
     if (status == 0)
       unlink(dirty_marker.c_str());
   }
-  close(lock_fd);
   ReportAllStats();
   return status;
 }
 
 namespace {
 
-bool StatPath(const char* path, struct stat* result) {
-  int status;
-  do {
-    status = stat(path, result);
-  } while (status < 0 && errno == EINTR);
-  return status == 0;
-}
-
-bool IsNewer(const struct stat& input, const struct stat& output) {
-  return InputIsNewer(FileStamp::FromStat(input), FileStamp::FromStat(output));
-}
-
 // Pre-v8 saved graphs encoded prerequisite rounding in their helper arguments.
 // Retain that wire contract until regeneration replaces the graph. New graphs
 // always pass full precision inputs and encode resolution on the output only.
-FileStamp LegacyInputStamp(struct stat metadata, bool truncate) {
+FileStamp LiveStamp(const char* path, bool truncate = false) {
+  struct stat metadata;
+  if (HANDLE_EINTR(stat(path, &metadata)) < 0)
+    return FileStamp::Missing();
   if (truncate) {
 #if defined(__APPLE__)
     metadata.st_mtimespec.tv_nsec = 0;
@@ -336,10 +401,10 @@ int HandleNewerInputs(int argc,
         return 2;
     }
   }
-  FileStamp output = FileStamp::Read(argv[2]);
+  FileStamp output = LiveStamp(argv[2]);
   if (low_resolution_output)
     output = output.LowResolution();
-  std::unordered_set<std::string> legacy_low_inputs;
+  std::unordered_set<std::string_view> legacy_low_inputs;
   int separator = argc;
   for (int i = 3; !typed && i < argc; ++i) {
     if (strcmp(argv[i], "--") == 0) {
@@ -353,12 +418,8 @@ int HandleNewerInputs(int argc,
   bool first = true;
   for (int i = 3; i < separator; i += typed ? 2 : 1) {
     const char* name = argv[i + (typed ? 1 : 0)];
-    struct stat metadata;
-    FileStamp input =
-        StatPath(name, &metadata)
-            ? LegacyInputStamp(metadata, typed ? argv[i][1] == '1'
-                                               : legacy_low_inputs.count(name))
-            : FileStamp::Missing();
+    FileStamp input = LiveStamp(
+        name, typed ? argv[i][1] == '1' : legacy_low_inputs.count(name));
     if (typed && (argv[i][0] == 'p' ||
                   (argv[i][0] == 'l' && input == FileStamp::Missing())))
       input = FileStamp::Updated();
@@ -392,24 +453,18 @@ int HandleLowResolutionUpToDate(int argc,
     return 1;
 
   const int normal_end = 5 + (int)normal_count;
-  std::unordered_set<std::string> legacy_low_inputs;
-  for (int i = normal_end; i < argc; ++i)
-    legacy_low_inputs.insert(argv[i]);
-
-  struct stat output_stat;
-  if (!StatPath(argv[2], &output_stat))
+  std::unordered_set<std::string_view> legacy_low_inputs(argv + normal_end,
+                                                         argv + argc);
+  FileStamp output = LiveStamp(argv[2]);
+  if (!output.exists())
     return 1;
-  FileStamp output = FileStamp::FromStat(output_stat);
   if (low_resolution_output)
     output = output.LowResolution();
 
   for (int i = 5; i < normal_end; ++i) {
-    struct stat input_stat;
-    if (!StatPath(argv[i], &input_stat))
-      return 1;
-    if (InputIsNewer(
-            LegacyInputStamp(input_stat, legacy_low_inputs.count(argv[i])),
-            output))
+    const FileStamp input =
+        LiveStamp(argv[i], legacy_low_inputs.count(argv[i]));
+    if (!input.exists() || InputIsNewer(input, output))
       return 1;
   }
   return 0;
@@ -427,19 +482,16 @@ int HandleLowResolutionManifestCurrent(int argc, char** argv) {
       !ConsumeGraphStringView(&inputs, &field) || field != argv[2])
     return 1;
 
-  struct stat output_metadata;
-  if (!StatPath(argv[2], &output_metadata))
+  FileStamp output = LiveStamp(argv[2]);
+  if (!output.exists())
     return 1;
-  FileStamp output = FileStamp::FromStat(output_metadata);
   if (strcmp(argv[3], "1") == 0)
     output = output.LowResolution();
   while (!inputs.empty()) {
     if (!ConsumeGraphStringView(&inputs, &field))
       return 1;
-    const std::string path(field);
-    struct stat input_metadata;
-    if (!StatPath(path.c_str(), &input_metadata) ||
-        InputIsNewer(LegacyInputStamp(input_metadata, false), output))
+    const FileStamp input = LiveStamp(std::string(field).c_str());
+    if (!input.exists() || InputIsNewer(input, output))
       return 1;
   }
   return 0;
@@ -449,8 +501,7 @@ int HandleIntermediateCurrent(const char* output,
                               const char* path,
                               bool consumer = false) {
   const char* goal_environment = getenv("KATI_NINJA_GOALS");
-  struct stat ignored;
-  if (!goal_environment || StatPath(output, &ignored) != consumer)
+  if (!goal_environment || LiveStamp(output).exists() != consumer)
     return 1;
   std::unordered_set<std::string> goals;
   std::string_view encoded(goal_environment);
@@ -474,74 +525,84 @@ int HandleIntermediateCurrent(const char* output,
   }
   if (goals.empty())
     return 1;
-  std::string payload, version, roots, records, state_index;
+  std::string payload, state_index;
+  std::string_view version, roots, records;
   if (!ReadGraphCache(path, &payload))
     return 1;
   std::string_view data(payload);
-  if (!ConsumeGraphString(&data, &version) ||
+  if (!ConsumeGraphStringView(&data, &version) ||
       version != "intermediate-proof-v2" ||
-      !ConsumeGraphString(&data, &roots) ||
-      !ConsumeGraphString(&data, &records) ||
+      !ConsumeGraphStringView(&data, &roots) ||
+      !ConsumeGraphStringView(&data, &records) ||
       !ConsumeGraphString(&data, &state_index) || !data.empty())
     return 1;
   std::string state_records;
   if (!ReadGraphCache(state_index, &state_records))
     return 1;
-  std::unordered_map<std::string, std::string> states;
+  std::unordered_map<std::string_view, std::string> states;
   data = state_records;
-  if (!ConsumeGraphString(&data, &version) ||
+  if (!ConsumeGraphStringView(&data, &version) ||
       version != "intermediate-states-v1")
     return 1;
   while (!data.empty()) {
-    std::string name, state;
-    if (!ConsumeGraphString(&data, &name) ||
+    std::string_view name;
+    std::string state;
+    if (!ConsumeGraphStringView(&data, &name) ||
         !ConsumeGraphString(&data, &state) ||
-        !states.emplace(name, state).second)
+        !states.emplace(name, std::move(state)).second)
       return 1;
   }
   struct Node {
     bool intermediate;
     bool always;
-    std::vector<std::string> deps, order_only;
+    std::string_view deps, order_only;
+    bool visiting = false;
   };
-  std::unordered_map<std::string, Node> nodes;
-  data = records;
-  while (!data.empty()) {
-    std::string record, name, flags, deps, order_only;
-    if (!ConsumeGraphString(&data, &record))
+  std::unordered_map<std::string_view, Node> nodes;
+  while (!records.empty()) {
+    std::string_view fields, name, flags, deps, order_only;
+    if (!ConsumeGraphStringView(&records, &fields))
       return 1;
-    std::string_view fields(record);
-    if (!ConsumeGraphString(&fields, &name) ||
-        !ConsumeGraphString(&fields, &flags) || flags.size() != 2 ||
+    if (!ConsumeGraphStringView(&fields, &name) ||
+        !ConsumeGraphStringView(&fields, &flags) || flags.size() != 2 ||
         flags.find_first_not_of("01") != std::string::npos ||
-        !ConsumeGraphString(&fields, &deps) ||
-        !ConsumeGraphString(&fields, &order_only) || !fields.empty())
+        !ConsumeGraphStringView(&fields, &deps) ||
+        !ConsumeGraphStringView(&fields, &order_only) || !fields.empty())
       return 1;
-    Node node{flags[0] == '1', flags[1] == '1', {}, {}};
-    std::string normalized = name;
-    NormalizePath(&normalized);
-    if (node.intermediate && goals.count(normalized))
-      return 1;
-    for (auto pair : {std::make_pair(&deps, &node.deps),
-                      std::make_pair(&order_only, &node.order_only)}) {
-      std::string_view inputs(*pair.first);
-      while (!inputs.empty()) {
-        std::string input;
-        if (!ConsumeGraphString(&inputs, &input))
-          return 1;
-        pair.second->push_back(std::move(input));
-      }
+    Node node{flags[0] == '1', flags[1] == '1', deps, order_only};
+    if (node.intermediate) {
+      std::string normalized(name);
+      NormalizePath(&normalized);
+      if (goals.count(normalized))
+        return 1;
     }
-    if (!nodes.emplace(name, std::move(node)).second)
+    // Reject malformed lists even for unreachable nodes. Keep the validated
+    // slices in the payload instead of allocating two vectors per node.
+    for (auto inputs : {deps, order_only}) {
+      std::string_view input;
+      while (!inputs.empty())
+        if (!ConsumeGraphStringView(&inputs, &input))
+          return 1;
+    }
+    if (!nodes.emplace(name, node).second)
       return 1;
   }
-  std::unordered_set<std::string> visiting;
-  auto current = [&](auto&& self, const std::string& name,
-                     const struct stat& timestamp) -> bool {
+  auto current = [&](auto&& self, std::string_view name,
+                     const FileStamp* parent) -> bool {
     auto found = nodes.find(name);
-    if (found == nodes.end() || found->second.always ||
-        !visiting.insert(name).second)
+    if (found == nodes.end() || found->second.always || found->second.visiting)
       return false;
+    Node& node = found->second;
+    node.visiting = true;
+    FileStamp timestamp = LiveStamp(std::string(name).c_str());
+    if (!timestamp.exists()) {
+      if (!parent || !node.intermediate ||
+          (node.deps.empty() && !states.count(name)))
+        return false;
+      timestamp = *parent;
+    } else if (parent && InputIsNewer(timestamp, *parent)) {
+      return false;
+    }
     auto state = states.find(name);
     if (state != states.end()) {
       std::string expected, successful;
@@ -551,39 +612,23 @@ int HandleIntermediateCurrent(const char* output,
           expected != successful)
         return false;
     }
-    for (const std::string& input : found->second.deps) {
-      auto child = nodes.find(input);
-      if (child == nodes.end() || child->second.always)
-        return false;
-      struct stat input_timestamp;
-      if (!StatPath(input.c_str(), &input_timestamp)) {
-        if (!child->second.intermediate ||
-            (child->second.deps.empty() && !states.count(input)) ||
-            !self(self, input, timestamp))
+    for (const auto* list : {&node.deps, &node.order_only}) {
+      std::string_view inputs = *list, input;
+      while (!inputs.empty()) {
+        if (!ConsumeGraphStringView(&inputs, &input) ||
+            !self(self, input, list == &node.deps ? &timestamp : nullptr))
           return false;
-      } else if (IsNewer(input_timestamp, timestamp) ||
-                 !self(self, input, input_timestamp)) {
-        return false;
       }
     }
-    for (const std::string& input : found->second.order_only) {
-      struct stat input_timestamp;
-      if (!StatPath(input.c_str(), &input_timestamp) ||
-          !self(self, input, input_timestamp))
-        return false;
-    }
-    visiting.erase(name);
+    node.visiting = false;
     return true;
   };
-  data = roots;
-  if (data.empty())
+  if (roots.empty())
     return 1;
-  while (!data.empty()) {
-    std::string root;
-    struct stat timestamp;
-    if (!ConsumeGraphString(&data, &root) ||
-        !StatPath(root.c_str(), &timestamp) ||
-        !current(current, root, timestamp))
+  while (!roots.empty()) {
+    std::string_view root;
+    if (!ConsumeGraphStringView(&roots, &root) ||
+        !current(current, root, nullptr))
       return 1;
   }
   return 0;
@@ -600,11 +645,7 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
                                   std::vector<Stmt*>* stmts) {
   std::string bootstrap =
       ("CC?=cc\n"
-#if defined(__APPLE__)
        "CXX?=c++\n"
-#else
-       "CXX?=c++\n"
-#endif
        "AR?=ar\n"
        "ARFLAGS?=rv\n"
        "CPP?=$(CC) -E\n"
@@ -643,48 +684,19 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
         // TODO: Add more builtin rules.
     );
   }
-  // MAKE is a public GNU make variable and is commonly expanded both as
-  // ${MAKE} and as "${MAKE}". It must always be one executable pathname.
-  // Recursive options belong in MAKEFLAGS; putting them in MAKE makes the
-  // quoted form try to execute a pathname containing spaces, and makes
-  // deferred Kbuild recursion lose its environment. This applies equally to
-  // direct Kati execution and to generated Ninja recipes.
-  const std::string& make_command = g_flags.executable_path;
-
-  // MAKE is a public GNU make variable and is frequently expanded by a shell
-  // script as either ${MAKE} or "${MAKE}".  It must therefore contain one
-  // executable command, not an environment-assignment prefix: shell parameter
-  // expansion does not re-parse assignment words, and a multi-word value also
-  // fails when quoted.  Recursive Kati commands inherit KATI_JOBS and the
-  // shared jobserver from the invoking wrapper at run time.
-  //
-  // In Ninja mode recursive Kati invocations are executed later, outside the
-  // evaluator that is currently processing this makefile. Preserve the local
-  // compiler flags on the recursive command, as recursive make does.
-  // Keep MAKE exactly executable-shaped.  Appending MAKEOVERRIDES here not
-  // only mixed command-line arguments into a public command variable, it also
-  // left a trailing space when MAKEOVERRIDES was empty.  Both forms are
-  // observable with shell scripts: ${MAKE} is reparsed as words, while
-  // "${MAKE}" is one pathname and must name the executable exactly.
-  bootstrap += StringPrintf("MAKE = %s\n", make_command.c_str());
-
-  // GNU make propagates command-line variable assignments through
-  // MAKEOVERRIDES and MAKEFLAGS when invoking a recursive make.
-  //
-  // The command-line assignments have not been evaluated yet at this point,
-  // so the effective values cannot be constructed here.  They are installed
-  // after bootstrap evaluation below.
+  // Quoted "${MAKE}" must name one executable. UpdateMakeFlags propagates
+  // options and overrides separately after evaluating argv assignments.
+  bootstrap += StringPrintf("MAKE = %s\n", g_flags.executable_path.c_str());
 
   // GNU make normalizes leading "./" in command-line goals when exposing
   // them through MAKECMDGOALS.
-  std::vector<Symbol> makecmdgoals;
-  makecmdgoals.reserve(targets.size());
+  std::string goals;
   for (Symbol target : targets) {
-    makecmdgoals.push_back(Intern(TrimLeadingCurdir(target.str())));
+    if (!goals.empty())
+      goals += ' ';
+    goals += TrimLeadingCurdir(target.str());
   }
-
-  bootstrap += StringPrintf("MAKECMDGOALS?=%s\n",
-                            JoinSymbols(makecmdgoals, " ").c_str());
+  bootstrap += "MAKECMDGOALS?=" + goals + "\n";
   bootstrap += StringPrintf("MAKELEVEL:=%d\n", g_flags.make_level);
 
   char cwd[PATH_MAX];
@@ -696,121 +708,50 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
   Parse(Intern(bootstrap).str(), Loc("*bootstrap*", 0), stmts);
 }
 
-static void SetVar(std::string_view l,
+static void SetVar(std::string_view name,
+                   std::string_view value,
                    VarOrigin origin,
-                   Frame* definition,
                    Loc loc) {
-  size_t found = l.find('=');
-  CHECK(found != std::string::npos);
-  Symbol lhs = Intern(l.substr(0, found));
-  std::string_view rhs = Intern(l.substr(found + 1)).str();
+  Symbol lhs = Intern(name);
+  std::string_view rhs = Intern(value).str();
   lhs.SetGlobalVar(
-      new RecursiveVar(Value::NewLiteral(rhs), origin, definition, loc, rhs));
+      new RecursiveVar(Value::NewLiteral(rhs), origin, nullptr, loc, rhs));
 }
 
-static std::string EscapeMakeOverrideValue(std::string_view value) {
-  std::string result;
-  result.reserve(value.size());
-
+static void AppendMakeOverrideValue(std::string_view value,
+                                    bool simple,
+                                    std::string* result) {
   for (char c : value) {
-    if (c == '\\' || c == ' ' || c == '\t') {
-      result += '\\';
-    }
-    result += c;
+    if (c == '\\' || c == ' ' || c == '\t')
+      *result += '\\';
+    // Preserve literal dollars when a child parses a simple assignment.
+    if (simple && c == '$')
+      *result += '$';
+    *result += c;
   }
-
-  return result;
 }
 
-static std::string BuildMakeOverrides(Evaluator* ev) {
-  std::vector<Symbol> names;
-  std::unordered_set<Symbol> seen;
-
-  for (std::string_view assignment : g_flags.cl_vars) {
-    size_t equal = assignment.find('=');
-    if (equal == std::string_view::npos || equal == 0)
-      continue;
-
-    std::string_view lhs = assignment.substr(0, equal);
-
-    // Strip the assignment operator from :=, +=, and ?=.
-    if (!lhs.empty() &&
-        (lhs.back() == ':' || lhs.back() == '+' || lhs.back() == '?')) {
-      lhs.remove_suffix(1);
-    }
-
-    lhs = TrimSpace(lhs);
-    if (lhs.empty())
-      continue;
-
-    // These two variables are the transport used to propagate command-line
-    // state.  They are not user overrides.  Treating them as overrides makes
-    // a recursive invocation serialize its already-expanded MAKEFLAGS back
-    // into MAKEFLAGS, so every recursion level accumulates compiler options
-    // and eventually re-tokenizes values such as -m64 as --64.
-    if (lhs == "MAKEFLAGS" || lhs == "MAKEOVERRIDES")
-      continue;
-
-    Symbol name = Intern(lhs);
-    if (seen.insert(name).second)
-      names.push_back(name);
-  }
-
+static std::string BuildMakeOverrides(Evaluator* ev,
+                                      const std::vector<Symbol>& names) {
   std::string result;
-
   for (Symbol name : names) {
-    // MAKEOVERRIDES carries the command-line override, not the variable's
-    // value after the makefile has modified it.  For example, a makefile may
-    // define FOO from another variable and then use "FOO += x". Serializing
-    // ev->LookupVar(FOO)->Eval() would include x in the recursive command
-    // line; the recursive makefile would append x again at every level.
-    // Preserve the original assignment text so command-line-origin
-    // semantics survive recursive Kati invocations.
-    for (std::string_view assignment : g_flags.cl_vars) {
-      size_t equal = assignment.find('=');
-      if (equal == std::string_view::npos || equal == 0)
-        continue;
+    Var* var = ev->LookupVar(name);
+    if (!var->IsDefined() || var->Origin() != VarOrigin::COMMAND_LINE)
+      continue;
 
-      std::string_view lhs = assignment.substr(0, equal);
-      if (!lhs.empty() &&
-          (lhs.back() == ':' || lhs.back() == '+' || lhs.back() == '?')) {
-        lhs.remove_suffix(1);
-      }
-      lhs = TrimSpace(lhs);
-      if (lhs != name.str())
-        continue;
-
-      Var* var = ev->LookupVar(name);
-      if (!var->IsDefined() || var->Origin() != VarOrigin::COMMAND_LINE)
-        break;
-
-      if (!result.empty())
-        result += ' ';
-
-      // GNU make transports the resulting unevaluated value as an ordinary
-      // override. Replaying += in a child would append to the already
-      // exported environment value (and may evaluate a deferred expression
-      // before the child's makefile has defined its variables).
-      const bool simple = std::string_view(var->Flavor()) == "simple";
-      result += name.str();
-      result += simple ? ":=" : "=";
-      std::string value(var->String());
-      if (simple) {
-        // A simply expanded override must remain literal when a child
-        // parses it from MAKEFLAGS.
-        for (size_t pos = 0; (pos = value.find('$', pos)) != std::string::npos;
-             pos += 2)
-          value.insert(pos, 1, '$');
-      }
-      result += EscapeMakeOverrideValue(value);
-      break;
-    }
+    // Transport the resulting unevaluated value once. Replaying += in a
+    // child would append to the already exported environment value.
+    if (!result.empty())
+      result += ' ';
+    const bool simple = std::string_view(var->Flavor()) == "simple";
+    result += name.str();
+    result += simple ? ":=" : "=";
+    AppendMakeOverrideValue(var->String(), simple, &result);
   }
-
   return result;
 }
 
-static void UpdateMakeFlags(Evaluator* ev) {
+static void UpdateMakeFlags(Evaluator* ev, const std::vector<Symbol>& names) {
   // MAKEOVERRIDES is special in GNU make: a makefile may clear it to stop
   // command-line assignments from propagating to recursive makes.  The
   // automatically generated value must therefore have default origin, so a
@@ -823,17 +764,10 @@ static void UpdateMakeFlags(Evaluator* ev) {
        existing_overrides->Origin() == VarOrigin::COMMAND_LINE);
   const std::string overrides = explicit_overrides
                                     ? existing_overrides->Eval(ev)
-                                    : BuildMakeOverrides(ev);
+                                    : BuildMakeOverrides(ev, names);
 
-  if (!overrides.empty()) {
-    SetVar("MAKEOVERRIDES=" + overrides, VarOrigin::DEFAULT, nullptr,
-           Loc("*bootstrap*", 0));
-    setenv("MAKEOVERRIDES", overrides.c_str(), 1);
-  } else {
-    SetVar("MAKEOVERRIDES=", VarOrigin::DEFAULT, nullptr,
-           Loc("*bootstrap*", 0));
-    setenv("MAKEOVERRIDES", "", 1);
-  }
+  SetVar("MAKEOVERRIDES", overrides, VarOrigin::DEFAULT, Loc("*bootstrap*", 0));
+  setenv("MAKEOVERRIDES", overrides.c_str(), 1);
 
   Var* makeflags = ev->LookupVar(Intern("MAKEFLAGS"));
   std::string makeflags_value;
@@ -844,99 +778,43 @@ static void UpdateMakeFlags(Evaluator* ev) {
   // variable overrides.  A makefile may append options after an inherited
   // separator (Kbuild appends -rR this way), but recursive invocations must
   // see those options before the separator.
-  size_t separator = std::string::npos;
-  for (size_t candidate = makeflags_value.find("--");
-       candidate != std::string::npos;
-       candidate = makeflags_value.find("--", candidate + 2)) {
-    const bool at_start =
-        candidate == 0 ||
-        isspace(static_cast<unsigned char>(makeflags_value[candidate - 1]));
-    const size_t end = candidate + 2;
-    const bool at_end =
-        end == makeflags_value.size() ||
-        isspace(static_cast<unsigned char>(makeflags_value[end]));
-    if (at_start && at_end) {
-      separator = candidate;
-      break;
+  for (std::string_view word : WordScanner(makeflags_value)) {
+    if (word != "--")
+      continue;
+    const size_t separator = word.data() - makeflags_value.data();
+    // Usually the tail contains only assignments. Do not reconstruct an
+    // argv vector unless there might be options after the separator.
+    if (makeflags_value.find('-', separator + 2) == std::string::npos) {
+      makeflags_value.erase(separator);
+    } else {
+      auto tail = SplitMakeFlags(
+          std::string_view(makeflags_value).substr(separator + 2));
+      makeflags_value.erase(separator);
+      for (const auto& token : tail)
+        if (token.front() == '-')
+          makeflags_value += " " + token;
     }
-  }
-  if (separator != std::string::npos) {
-    const std::string inherited_tail = makeflags_value.substr(separator + 2);
-    makeflags_value.erase(separator);
-
-    // MAKEFLAGS/MAKEOVERRIDES escape whitespace inside assignments.  Use the
-    // same escape-aware tokenization as Flags::Parse; WordScanner would split
-    // CFLAGS=-O2\ -m64 into a bogus top-level -m64 option on the second
-    // normalization pass.
-    std::string token;
-    bool escaped = false;
-    auto keep_option = [&makeflags_value](const std::string& value) {
-      if (!value.empty() && value[0] == '-') {
-        if (!makeflags_value.empty())
-          makeflags_value += ' ';
-        makeflags_value += value;
-      }
-    };
-    for (char c : inherited_tail) {
-      if (escaped) {
-        token += c;
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (isspace(static_cast<unsigned char>(c))) {
-        if (!token.empty()) {
-          keep_option(token);
-          token.clear();
-        }
-      } else {
-        token += c;
-      }
-    }
-    if (escaped)
-      token += '\\';
-    if (!token.empty())
-      keep_option(token);
+    break;
   }
 
-  while (!makeflags_value.empty() &&
-         (makeflags_value.back() == ' ' || makeflags_value.back() == '\n')) {
-    makeflags_value.pop_back();
-  }
-
-  // Recursive make invocations inherit execution modes through MAKEFLAGS.
-  // Keep these options in the normalized option section so a child Kati
-  // process observes the same dry-run, question, keep-going, touch, and
-  // silent behavior as GNU make.  Command-line assignments remain after the
-  // separator below and are handled independently.
-  auto append_option = [&makeflags_value](const char* option) {
-    for (std::string_view token : WordScanner(makeflags_value)) {
-      if (token == option)
-        return;
-    }
-    if (!makeflags_value.empty())
-      makeflags_value += ' ';
-    makeflags_value += option;
-  };
-  if (g_flags.is_dry_run)
-    append_option("-n");
-  if (g_flags.is_question && !g_flags.explain)
-    append_option("-q");
-  if (g_flags.keep_going)
-    append_option("-k");
-  if (g_flags.is_touch)
-    append_option("-t");
-  if (g_flags.is_silent_mode)
-    append_option("-s");
-  if (g_flags.no_builtin_rules)
-    append_option("-r");
-  if (g_flags.environment_overrides)
-    append_option("-e");
-  if (g_flags.strict_compat)
-    append_option("--strict-compat");
+  // Normalize the inherited modes once, preserving the order of any
+  // switches already present. Append only modes the child still needs.
+  struct Mode {
+    const char* option;
+    bool append;
+  } modes[] = {{"-n", g_flags.is_dry_run},
+               {"-q", g_flags.is_question && !g_flags.explain},
+               {"-k", g_flags.keep_going},
+               {"-t", g_flags.is_touch},
+               {"-s", g_flags.is_silent_mode},
+               {"-r", g_flags.no_builtin_rules},
+               {"-e", g_flags.environment_overrides},
+               {"--strict-compat", g_flags.strict_compat}};
 
   // Wrappers such as QEMU's Makefile forward this option to Ninja. Replace
   // inherited job limits with the effective limit selected for this process.
-  std::string without_jobs;
+  std::string normalized;
+  WordWriter options(&normalized);
   bool skip_job_count = false;
   bool skip_load_count = false;
   for (std::string_view token : WordScanner(makeflags_value)) {
@@ -965,13 +843,17 @@ static void UpdateMakeFlags(Evaluator* ev) {
     }
     if (HasPrefix(token, "-j") || HasPrefix(token, "--jobs="))
       continue;
-    if (!without_jobs.empty())
-      without_jobs += ' ';
-    without_jobs += token;
+    options.Write(token);
+    if (token.front() == '-')
+      for (Mode& mode : modes)
+        if (mode.append && token == mode.option)
+          mode.append = false;
   }
-  makeflags_value = std::move(without_jobs);
-  const std::string jobs_option = "-j" + std::to_string(g_flags.num_jobs);
-  append_option(jobs_option.c_str());
+  for (const Mode& mode : modes)
+    if (mode.append)
+      options.Write(mode.option);
+  options.Write("-j" + std::to_string(g_flags.num_jobs));
+  makeflags_value = std::move(normalized);
   if (g_flags.load_limit_set) {
     // Append even if an older clustered option contains the same limit:
     // the effective setting, including a bare -l reset, must come last.
@@ -990,23 +872,17 @@ static void UpdateMakeFlags(Evaluator* ev) {
   // Add only directories supplied on this command line, preserving their
   // order and escaping whitespace for the next invocation's option parser.
   for (const std::string& dir : g_flags.command_line_include_dirs) {
-    if (!makeflags_value.empty())
-      makeflags_value += ' ';
-    makeflags_value += "-I";
-    makeflags_value += EscapeMakeOverrideValue(dir);
+    makeflags_value += " -I";
+    AppendMakeOverrideValue(dir, false, &makeflags_value);
   }
 
   if (g_flags.no_print_directory &&
       makeflags_value.find("--no-print-directory") == std::string::npos) {
-    if (!makeflags_value.empty())
-      makeflags_value += ' ';
-    makeflags_value += "--no-print-directory";
+    makeflags_value += " --no-print-directory";
   }
 
   if (!overrides.empty()) {
-    if (!makeflags_value.empty())
-      makeflags_value += ' ';
-    makeflags_value += "-- ";
+    makeflags_value += " -- ";
     makeflags_value += overrides;
   }
 
@@ -1021,10 +897,10 @@ static void UpdateMakeFlags(Evaluator* ev) {
   Var* mflags = Intern("MFLAGS").PeekGlobalVar();
   if (!mflags->IsDefined() || mflags->Origin() == VarOrigin::DEFAULT ||
       mflags->Origin() == VarOrigin::ENVIRONMENT) {
-    SetVar("MFLAGS=" + mflags_value, VarOrigin::ENVIRONMENT, nullptr,
+    SetVar("MFLAGS", mflags_value, VarOrigin::ENVIRONMENT,
            Loc("*bootstrap*", 0));
   }
-  SetVar("MAKEFLAGS=" + makeflags_value, VarOrigin::COMMAND_LINE, nullptr,
+  SetVar("MAKEFLAGS", makeflags_value, VarOrigin::COMMAND_LINE,
          Loc("*bootstrap*", 0));
   setenv("MAKEFLAGS", makeflags_value.c_str(), 1);
 }
@@ -1067,26 +943,25 @@ class SegfaultHandler {
 
   Evaluator* ev_;
 
+  AlternateSignalStack alternate_stack_;
   struct sigaction orig_action_;
   struct sigaction new_action_;
+  bool action_installed_ = false;
 };
 
 SegfaultHandler* SegfaultHandler::global_handler = nullptr;
 
 SegfaultHandler::SegfaultHandler(Evaluator* ev) : ev_(ev) {
   CHECK(global_handler == nullptr);
-  global_handler = this;
 
-  // Construct an alternate stack, so that we can handle stack overflows.
-  stack_t ss;
-  ss.ss_sp = malloc(SIGSTKSZ * 2);
-  CHECK(ss.ss_sp != nullptr);
-  ss.ss_size = SIGSTKSZ * 2;
-  ss.ss_flags = 0;
-  if (sigaltstack(&ss, nullptr) == -1) {
+  // The owned stack preserves the previously installed stack, including one
+  // supplied by a sanitizer, and restores it when this request ends.
+  CHECK(alternate_stack_.allocated());
+  if (!alternate_stack_.installed()) {
     PERROR("sigaltstack");
   }
 
+  global_handler = this;
   // Register our segfault handler using the alternate stack, falling
   // back to the default handler.
   sigemptyset(&new_action_.sa_mask);
@@ -1098,7 +973,12 @@ SegfaultHandler::SegfaultHandler(Evaluator* ev) : ev_(ev) {
 
     raise(SIGSEGV);
   };
-  sigaction(SIGSEGV, &new_action_, &orig_action_);
+  if (sigaction(SIGSEGV, &new_action_, &orig_action_) == 0)
+    action_installed_ = true;
+  else {
+    global_handler = nullptr;
+    PERROR("sigaction");
+  }
 }
 
 void SegfaultHandler::handle(int sig, siginfo_t* info, void* context) {
@@ -1118,14 +998,15 @@ void SegfaultHandler::handle(int sig, siginfo_t* info, void* context) {
 }
 
 SegfaultHandler::~SegfaultHandler() {
-  sigaction(SIGSEGV, &orig_action_, nullptr);
+  if (action_installed_ && sigaction(SIGSEGV, &orig_action_, nullptr) != 0)
+    perror("sigaction restore");
   global_handler = nullptr;
 }
 
-static int Run(const std::vector<Symbol>& targets,
-               const std::vector<std::string_view>& cl_vars,
+static int Run(char** argv,
                const std::string& orig_args,
-               const std::string& invocation_dir) {
+               const char* invocation_dir,
+               std::vector<std::string_view> goals) {
   double start_time = GetWallTime();
   InvocationEnvironmentIdentity();
   if (g_flags.import_root && getenv("KATI_IMPORT_VALIDATE_ONLY")) {
@@ -1179,17 +1060,16 @@ static int Run(const std::vector<Symbol>& targets,
     printf("Explanation uses Make freshness decisions; recipes are not run.\n");
   }
 
+  // A clean stamp and the build supervisor need only the original argv.
+  // Intern in argument order before the bootstrap creates any other symbols.
+  auto& targets = g_flags.targets;
+  targets.reserve(goals.size());
+  for (auto goal : goals)
+    targets.push_back(Intern(goal));
+  std::vector<std::string_view>().swap(goals);
   std::vector<Stmt*> bootstrap_asts;
   ReadBootstrapMakefile(targets, &bootstrap_asts);
-
-  for (;;) {
-    Evaluator ev;
-    if (!ev.Start()) {
-      for (Stmt* stmt : bootstrap_asts)
-        delete stmt;
-      return 1;
-    }
-
+  if (Evaluator ev; ev.Start()) {
     Intern("MAKEFILE_LIST")
         .SetGlobalVar(new SimpleVar(StringPrintf(" %s", g_flags.makefiles[0]),
                                     VarOrigin::FILE, ev.CurrentFrame(),
@@ -1206,14 +1086,14 @@ static int Run(const std::vector<Symbol>& targets,
           name == "MAKEFLAGS" || name == "MAKEOVERRIDES" ||
           name == "MAKELEVEL" || name == "MFLAGS" || name == "SHELL" ||
           name == "CURDIR" || name == "MAKECMDGOALS" || name == "MAKEFILE_LIST";
-      SetVar(*p,
+      CHECK(equal_pos != std::string_view::npos);
+      SetVar(name, entry.substr(equal_pos + 1),
              g_flags.environment_overrides && !internal_make_variable
                  ? VarOrigin::ENVIRONMENT_OVERRIDE
                  : VarOrigin::ENVIRONMENT,
-             nullptr, Loc());
-      const char* equal = strchr(*p, '=');
-      if (equal != nullptr && strncmp(*p, "VPATH=", 6) == 0)
-        ev.SetVpath("%", equal + 1);
+             Loc());
+      if (name == "VPATH")
+        ev.SetVpath("%", *p + equal_pos + 1);
     }
 
     SegfaultHandler segfault(&ev);
@@ -1222,22 +1102,33 @@ static int Run(const std::vector<Symbol>& targets,
       ScopedFrame frame(ev.Enter(FrameType::PHASE, "*bootstrap*", Loc()));
       ev.in_bootstrap();
 
-      for (Stmt* stmt : bootstrap_asts) {
-        LOG("%s", stmt->DebugString().c_str());
+      for (Stmt* stmt : bootstrap_asts)
         stmt->Eval(&ev);
-      }
     }
 
+    std::vector<Symbol> override_names;
     {
       ScopedFrame frame(ev.Enter(FrameType::PHASE, "*command line*", Loc()));
       ev.in_command_line();
 
-      for (std::string_view l : cl_vars) {
-        std::vector<Stmt*> asts;
+      // Values may change during parsing, but the names and their order
+      // are fixed by argv. Keep one entry for repeated appends.
+      SymbolSet seen;
+      std::vector<Stmt*> asts;
+      for (std::string_view l : g_flags.cl_vars) {
+        asts.clear();
         // Hashes and preceding backslashes in argv assignments are literal.
         ParseArgvAssignment(l, Loc("*bootstrap*", 0), &asts);
         CHECK(asts.size() == 1);
         asts[0]->Eval(&ev);
+        const auto lhs = CommandLineVariableName(l);
+        if (!lhs.empty()) {
+          Symbol name = Intern(lhs);
+          if (!seen.exists(name)) {
+            seen.insert(name);
+            override_names.push_back(name);
+          }
+        }
       }
     }
 
@@ -1248,7 +1139,7 @@ static int Run(const std::vector<Symbol>& targets,
     // through MAKEFLAGS, and command-line variable overrides after "--".
     // Keep the option section separate from the override section so recursive
     // invocations do not accumulate duplicate assignments.
-    UpdateMakeFlags(&ev);
+    UpdateMakeFlags(&ev, override_names);
 
     ev.in_toplevel_makefile();
 
@@ -1268,17 +1159,15 @@ static int Run(const std::vector<Symbol>& targets,
             strcmp(makefile, "-") == 0
                 ? MakefileCacheManager::Get().ReadStdinMakefile()
                 : MakefileCacheManager::Get().ReadMakefile(makefile);
-        for (Stmt* stmt : mk.stmts()) {
-          LOG("%s", stmt->DebugString().c_str());
+        for (Stmt* stmt : mk.stmts())
           stmt->Eval(&ev);
-        }
       }
     }
 
     // Makefiles may modify MAKEFLAGS while they are parsed. Rebuild the
     // recursive propagation value after parsing so deferred Ninja recipes and
     // normal Kati recipes receive the normalized final option/override split.
-    UpdateMakeFlags(&ev);
+    UpdateMakeFlags(&ev, override_names);
 
     for (ParseErrorStmt* err : GetParseErrors()) {
       WARN_LOC(err->loc(), "warning for parse error in an unevaluated line: %s",
@@ -1291,15 +1180,15 @@ static int Run(const std::vector<Symbol>& targets,
      * Makefiles named directly or reached by include are remade before
      * ordinary goals. If one changes, restart the entire evaluation.
      */
-    if (!g_flags.makefiles.empty() || !ev.missing_includes().empty() ||
-        !ev.included_makefiles().empty()) {
+    {
       std::vector<Symbol> include_targets;
 
       auto is_phony_makefile = [&](std::string_view filename) {
         filename = TrimLeadingCurdir(filename);
+        const Symbol phony = Intern(".PHONY");
         for (const Rule* rule : ev.rules()) {
-          if (std::find(rule->outputs.begin(), rule->outputs.end(),
-                        Intern(".PHONY")) != rule->outputs.end()) {
+          if (std::find(rule->outputs.begin(), rule->outputs.end(), phony) !=
+              rule->outputs.end()) {
             for (Symbol input : rule->inputs)
               if (TrimLeadingCurdir(input.str()) == filename)
                 return true;
@@ -1307,45 +1196,36 @@ static int Run(const std::vector<Symbol>& targets,
         }
         return false;
       };
-      auto has_unconditional_double_colon = [&](std::string_view filename) {
-        filename = TrimLeadingCurdir(filename);
-        for (const Rule* rule : ev.rules()) {
-          if (!rule->is_double_colon || rule->cmds.empty() ||
-              !rule->inputs.empty() || !rule->order_only_inputs.empty())
-            continue;
-          for (Symbol output : rule->outputs)
-            if (TrimLeadingCurdir(output.str()) == filename)
-              return true;
-        }
-        return false;
-      };
-
-      for (const char* makefile : g_flags.makefiles) {
-        if (std::string_view(makefile) == "-" ||
-            has_unconditional_double_colon(makefile))
+      // Only explicit rules can remake a named makefile. Never use .DEFAULT
+      // or a catch-all pattern. Scan once even with multiple -f arguments.
+      std::unordered_map<std::string_view, bool> named;
+      for (const char* file : g_flags.makefiles)
+        if (std::string_view(file) != "-")
+          named.emplace(TrimLeadingCurdir(file), false);
+      std::unordered_set<std::string_view> unconditional_outputs;
+      for (const Rule* rule : ev.rules()) {
+        const bool empty =
+            rule->inputs.empty() && rule->order_only_inputs.empty();
+        if (empty && rule->cmds.empty())
           continue;
-        // Phony makefiles are rebuilt once, but must not trigger a restart.
-        // An arbitrary .DEFAULT or catch-all pattern must not try to remake
-        // the parser input. Explicit Makefile rules are the common Autotools
-        // case and are safe to execute before ordinary goals.
-        const std::string_view filename = TrimLeadingCurdir(makefile);
-        bool has_explicit_rule = false;
-        for (const Rule* rule : ev.rules()) {
-          for (Symbol output : rule->outputs) {
-            if (TrimLeadingCurdir(output.str()) == filename &&
-                !(rule->is_double_colon && rule->inputs.empty() &&
-                  rule->order_only_inputs.empty()) &&
-                (!rule->cmds.empty() || !rule->inputs.empty() ||
-                 !rule->order_only_inputs.empty())) {
-              has_explicit_rule = true;
-              break;
-            }
+        for (Symbol output : rule->outputs) {
+          const auto name = TrimLeadingCurdir(output.str());
+          if (empty && rule->is_double_colon) {
+            unconditional_outputs.insert(name);
+          } else if (auto it = named.find(name); it != named.end()) {
+            it->second = true;
           }
-          if (has_explicit_rule)
-            break;
         }
-        if (has_explicit_rule)
-          include_targets.push_back(Intern(makefile));
+      }
+      auto has_unconditional_double_colon = [&](std::string_view filename) {
+        return unconditional_outputs.count(TrimLeadingCurdir(filename)) != 0;
+      };
+      for (const char* file : g_flags.makefiles) {
+        if (std::string_view(file) == "-")
+          continue;
+        const auto name = TrimLeadingCurdir(file);
+        if (named.at(name) && !unconditional_outputs.count(name))
+          include_targets.push_back(Intern(file));
       }
 
       for (const auto& include : ev.missing_includes()) {
@@ -1353,12 +1233,13 @@ static int Run(const std::vector<Symbol>& targets,
           continue;
         include_targets.push_back(Intern(include.filename));
       }
+      std::unordered_set<Symbol> seen_includes(include_targets.begin(),
+                                               include_targets.end());
       for (const auto& include : ev.included_makefiles()) {
         if (has_unconditional_double_colon(include))
           continue;
         Symbol target = Intern(include);
-        if (std::find(include_targets.begin(), include_targets.end(), target) ==
-            include_targets.end()) {
+        if (seen_includes.insert(target).second) {
           include_targets.push_back(target);
         }
       }
@@ -1402,17 +1283,12 @@ static int Run(const std::vector<Symbol>& targets,
         // The next invocation must remake includes before it can establish
         // graph validity, even if the include itself has not changed yet.
         MakefileCacheManager::Get().RequireIncludeEvaluation();
-        const DepNode* makefile_node = include.second;
-        bool unconditional = false;
-        for (size_t group = 0;
-             group < makefile_node->DoubleColon().has_prerequisites.size();
-             ++group) {
-          if (!makefile_node->DoubleColon().has_prerequisites[group] &&
-              std::find(makefile_node->DoubleColon().for_cmd.begin(),
-                        makefile_node->DoubleColon().for_cmd.end(),
-                        group) != makefile_node->DoubleColon().for_cmd.end())
-            unconditional = true;
-        }
+        const auto& groups = include.second->DoubleColon();
+        const bool unconditional = std::any_of(
+            groups.for_cmd.begin(), groups.for_cmd.end(), [&](size_t group) {
+              return group < groups.has_prerequisites.size() &&
+                     !groups.has_prerequisites[group];
+            });
         // Secondary expansion can turn a syntactically nonempty list into
         // an unconditional double-colon recipe. Do not remake parser inputs
         // with such recipes, just as for a literal empty prerequisite list.
@@ -1436,12 +1312,10 @@ static int Run(const std::vector<Symbol>& targets,
             ready = false;
             break;
           }
-          for (const auto& dep : node->deps)
-            pending.push_back(dep.second);
-          for (const auto& dep : node->order_onlys)
-            pending.push_back(dep.second);
-          for (const auto& dep : node->validations)
-            pending.push_back(dep.second);
+          for (const auto* edges :
+               {&node->deps, &node->order_onlys, &node->validations})
+            for (const auto& edge : *edges)
+              pending.push_back(edge.second);
         }
         (ready ? include_remake_nodes : deferred_include_nodes)
             .push_back(include);
@@ -1492,11 +1366,12 @@ static int Run(const std::vector<Symbol>& targets,
         // restarting for any recipe in the include graph would loop forever.
         bool includes_changed = false;
         for (size_t i = 0; i < include_remake_nodes.size(); ++i) {
-          if (is_phony_makefile(include_remake_nodes[i].first.str()))
-            continue;
-          if (GetTimestamp(include_remake_nodes[i].first.str()) !=
-              include_timestamps[i])
+          const auto& name = include_remake_nodes[i].first.str();
+          if (GetTimestamp(name) != include_timestamps[i] &&
+              !is_phony_makefile(name)) {
             includes_changed = true;
+            break;
+          }
         }
         if (!includes_changed) {
           // A complete, unchanged explicit include graph can certify that
@@ -1509,56 +1384,55 @@ static int Run(const std::vector<Symbol>& targets,
               !include_result.needs_build && include_observations_valid &&
               deferred_include_nodes.empty() &&
               !MakefileCacheManager::Get().has_observable_evaluation()) {
-            std::vector<const DepNode*> pending;
+            // Only inputs below a recipe need a freshness check. A shared
+            // node reached later through a recipe propagates the stronger
+            // requirement without observing the same files twice.
+            std::vector<std::pair<const DepNode*, bool>> pending;
             for (const auto& root : include_remake_nodes)
-              pending.push_back(root.second);
-            std::unordered_set<const DepNode*> visited;
-            std::vector<std::string> tracked_paths;
-            std::vector<const DepNode*> freshness_roots;
+              pending.emplace_back(root.second, false);
+            std::unordered_map<const DepNode*, bool> freshness;
+            std::vector<std::pair<const DepNode*, Symbol>> tracked_paths;
             bool eligible = true;
             while (!pending.empty() && eligible) {
-              const DepNode* node = pending.back();
+              const DepNode* node = pending.back().first;
+              const bool inherited = pending.back().second;
               pending.pop_back();
-              if (!visited.insert(node).second)
-                continue;
-              const std::string path = node->vpath_provider.IsValid()
-                                           ? node->vpath_provider.str()
-                                           : node->output.str();
-              struct stat st;
-              eligible = !node->is_phony && !node->is_notparallel &&
-                         node->validations.empty() &&
-                         node->DoubleColon().for_cmd.empty() &&
-                         !node->low_resolution &&
-                         stat(path.c_str(), &st) == 0 &&
-                         (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
-              if (!eligible)
-                break;
-              if (!node->cmds.empty())
-                freshness_roots.push_back(node);
-              // Directory prerequisites often receive generated objects
-              // during the build, changing their mtimes without changing
-              // include resolution. The included files themselves and VPATH
-              // search directories are tracked separately.
-              if (S_ISREG(st.st_mode))
-                tracked_paths.push_back(path);
-              // A grouped include producer is current only as one complete
-              // group. Bind every peer output so disappearance or replacement
-              // invalidates the certificate before reusing the frontend.
-              for (Symbol output : node->implicit_outputs) {
-                struct stat metadata;
-                if (stat(output.c_str(), &metadata) != 0 ||
-                    (!S_ISREG(metadata.st_mode) &&
-                     !S_ISDIR(metadata.st_mode))) {
-                  eligible = false;
+              const bool required = inherited || !node->cmds.empty();
+              auto [entry, first] = freshness.emplace(node, required);
+              if (!first) {
+                if (!required || entry->second)
+                  continue;
+                entry->second = true;
+              } else {
+                // Directories gain generated objects during a build. Track
+                // regular files and every grouped peer, leaving directory
+                // resolution to the include and VPATH checks below.
+                auto track = [&](Symbol output) {
+                  struct stat metadata;
+                  if (stat(output.c_str(), &metadata) != 0)
+                    return false;
+                  if (S_ISREG(metadata.st_mode))
+                    tracked_paths.emplace_back(node, output);
+                  else if (!S_ISDIR(metadata.st_mode))
+                    return false;
+                  return true;
+                };
+                eligible =
+                    !node->is_phony && !node->is_notparallel &&
+                    node->validations.empty() &&
+                    node->DoubleColon().for_cmd.empty() &&
+                    !node->low_resolution &&
+                    track(node->vpath_provider.IsValid() ? node->vpath_provider
+                                                         : node->output) &&
+                    std::all_of(node->implicit_outputs.begin(),
+                                node->implicit_outputs.end(), track);
+                if (!eligible)
                   break;
-                }
-                if (S_ISREG(metadata.st_mode))
-                  tracked_paths.emplace_back(output.str());
               }
               for (const auto& input : node->deps)
-                pending.push_back(input.second);
+                pending.emplace_back(input.second, required);
               for (const auto& input : node->order_onlys)
-                pending.push_back(input.second);
+                pending.emplace_back(input.second, required);
             }
             for (const auto& observation : include_observations)
               if (observation.second == "unreadable" ||
@@ -1578,30 +1452,12 @@ static int Run(const std::vector<Symbol>& targets,
               for (const auto& observation : include_observations)
                 cache.AddExtraFileDep(observation.first);
               for (const std::string& directory : vpath_directories)
-                cache.AddIncludeDirectoryDep(directory);
-              for (const std::string& path : tracked_paths)
-                cache.AddExtraFileDep(path);
-              const std::unordered_set<std::string> regular_paths(
-                  tracked_paths.begin(), tracked_paths.end());
-              pending = std::move(freshness_roots);
-              visited.clear();
-              while (!pending.empty()) {
-                const DepNode* node = pending.back();
-                pending.pop_back();
-                if (!visited.insert(node).second)
-                  continue;
-                const std::string path = node->vpath_provider.IsValid()
-                                             ? node->vpath_provider.str()
-                                             : node->output.str();
-                if (regular_paths.count(path))
-                  cache.AddIncludeFreshnessDep(path);
-                for (Symbol peer : node->implicit_outputs)
-                  if (regular_paths.count(peer.str()))
-                    cache.AddIncludeFreshnessDep(peer.str());
-                for (const auto& input : node->deps)
-                  pending.push_back(input.second);
-                for (const auto& input : node->order_onlys)
-                  pending.push_back(input.second);
+                cache.AddExtraFileDep(directory);
+              for (const auto& [node, path] : tracked_paths) {
+                if (freshness.at(node))
+                  cache.AddIncludeFreshnessDep(path.str());
+                else
+                  cache.AddExtraFileDep(path.str());
               }
               cache.CertifyIncludeEvaluation();
               LOG_STAT("include certificate: %zu paths", tracked_paths.size());
@@ -1620,7 +1476,6 @@ static int Run(const std::vector<Symbol>& targets,
               return 1;
             }
           }
-          ev.Finish();
           goto includes_done;
         }
 
@@ -1642,7 +1497,7 @@ static int Run(const std::vector<Symbol>& targets,
         // execvp preserves that directory, so replaying the original argv
         // would apply -C relative to itself (for example, subdir/subdir).
         // Restart from the directory in which this Kati invocation began.
-        if (chdir(invocation_dir.c_str()) != 0) {
+        if (chdir(invocation_dir) != 0) {
           ERROR(
               "*** failed to restore working directory before restarting Kati: "
               "%s",
@@ -1651,9 +1506,7 @@ static int Run(const std::vector<Symbol>& targets,
         // A pipe cannot be reread after exec. Preserve a stdin Makefile in an
         // anonymous temporary file so the restarted evaluator sees the same
         // input after rebuilding an include.
-        for (const char* makefile : g_flags.makefiles) {
-          if (strcmp(makefile, "-") != 0)
-            continue;
+        if (has_stdin_makefile) {
           const std::string& contents =
               MakefileCacheManager::Get().ReadStdinMakefile().buf();
           FILE* input = tmpfile();
@@ -1666,9 +1519,8 @@ static int Run(const std::vector<Symbol>& targets,
             PERROR("preserving stdin Makefile failed");
           if (fclose(input) != 0)
             PERROR("close stdin Makefile copy failed");
-          break;
         }
-        execvp(g_argv[0], g_argv);
+        execvp(argv[0], argv);
         ERROR(
             "*** failed to restart Kati after remaking included makefiles: %s",
             strerror(errno));
@@ -1681,8 +1533,15 @@ static int Run(const std::vector<Symbol>& targets,
     if (g_flags.dump_include_graph != nullptr)
       ev.DumpIncludeJSON(std::string(g_flags.dump_include_graph));
 
+    struct CapsuleBuilderLifetime {
+      ~CapsuleBuilderLifetime() {
+        if (g_flags.graph_capsules != Flags::IncrementalEmission::kOff)
+          graph_capsule::Current().builder_owners.clear();
+      }
+    } capsule_builder_lifetime;
     std::vector<std::unique_ptr<DepNode>> node_storage;
     std::vector<NamedDepNode> nodes;
+    std::vector<ResolvedRoot> resolved_roots;
 
     {
       ScopedFrame frame(
@@ -1693,17 +1552,22 @@ static int Run(const std::vector<Symbol>& targets,
           g_flags.GraphOptimizationEnabled("evaluation"));
 
       ev.RefreshVpath();
-      MakeDep(&ev, ev.rules(), ev.rule_vars(), targets, &nodes, &node_storage);
+      if (g_flags.generate_ninja && !g_flags.explain)
+        MakeDep(&ev, ev.rules(), ev.rule_vars(), targets, &resolved_roots,
+                &node_storage);
+      else
+        MakeDep(&ev, ev.rules(), ev.rule_vars(), targets, &nodes,
+                &node_storage);
     }
 
-    if (g_flags.is_syntax_check_only) {
+    auto finish = [&](int status) {
+      if (!g_flags.is_syntax_check_only && !g_flags.explain)
+        ev.DumpStackStats();
       ev.Finish();
-
-      for (Stmt* stmt : bootstrap_asts)
-        delete stmt;
-
-      return 0;
-    }
+      return status;
+    };
+    if (g_flags.is_syntax_check_only)
+      return finish(0);
 
     if (g_flags.generate_ninja && !g_flags.explain) {
       ScopedFrame frame(
@@ -1722,33 +1586,10 @@ static int Run(const std::vector<Symbol>& targets,
           setenv("r", cwd, 1);
       }
 
-      GenerateNinja(nodes, &ev, orig_args, start_time);
+      GenerateNinja(resolved_roots, &ev, orig_args, start_time);
+      RecordStatCounter("converter.completed_ninja_generations");
 
-      ev.DumpStackStats();
-      ev.Finish();
-
-      for (Stmt* stmt : bootstrap_asts)
-        delete stmt;
-
-      return 0;
-    }
-
-    for (const auto& p : ev.exports()) {
-      const Symbol name = p.first;
-      if (name.str() == "KATI_GRAPH_SETTINGS")
-        continue;
-
-      if (p.second) {
-        // LookupVar can still expose the environment-origin object that was
-        // present before a makefile assignment replaced the effective value.
-        // EvalVar resolves the current scope, matching what recipes and the
-        // Ninja environment snapshot observe.
-        const std::string value = ev.EvalVar(name);
-        setenv(name.c_str(), value.c_str(), 1);
-      } else {
-        LOG("unsetenv(%s)", name.c_str());
-        unsetenv(name.c_str());
-      }
+      return finish(0);
     }
 
     {
@@ -1761,58 +1602,31 @@ static int Run(const std::vector<Symbol>& targets,
 
       if (g_flags.explain) {
         ev.set_avoid_io(false);
-        ev.Finish();
-        for (Stmt* stmt : bootstrap_asts)
-          delete stmt;
-        return execution.failed ? 1 : 0;
+        return finish(execution.failed ? 1 : 0);
       }
-
-      if (g_flags.is_question) {
-        ev.DumpStackStats();
-        ev.Finish();
-
-        for (Stmt* stmt : bootstrap_asts)
-          delete stmt;
-
-        return execution.failed ? 2 : execution.needs_build ? 1 : 0;
-      }
-
-      if (execution.failed) {
-        ev.DumpStackStats();
-        ev.Finish();
-
-        for (Stmt* stmt : bootstrap_asts)
-          delete stmt;
-
-        return 1;
-      }
+      if (g_flags.is_question)
+        return finish(execution.failed ? 2 : execution.needs_build ? 1 : 0);
+      if (execution.failed)
+        return finish(1);
       recursive_cache.Save(nodes, &ev);
     }
-
-    ev.DumpStackStats();
-    ev.Finish();
-
-    for (Stmt* stmt : bootstrap_asts)
-      delete stmt;
-
-    return 0;
+    return finish(0);
   }
+  return 1;
 }
 
-static void FindFirstMakefie() {
+static void FindFirstMakefile() {
   if (!g_flags.makefiles.empty())
     return;
   if (Exists("GNUmakefile")) {
-    g_flags.makefile = "GNUmakefile";
+    g_flags.makefiles.push_back("GNUmakefile");
 #if !defined(__APPLE__)
   } else if (Exists("makefile")) {
-    g_flags.makefile = "makefile";
+    g_flags.makefiles.push_back("makefile");
 #endif
   } else if (Exists("Makefile")) {
-    g_flags.makefile = "Makefile";
+    g_flags.makefiles.push_back("Makefile");
   }
-  if (g_flags.makefile != nullptr)
-    g_flags.makefiles.push_back(g_flags.makefile);
 }
 
 namespace {
@@ -1881,14 +1695,30 @@ struct NinjaLaunchResources {
 };
 }  // namespace
 
-static int HandleRunNinja(int argc, char** argv, bool supervise = false) {
+static std::string_view NinjaShortOptionWithOperand(std::string_view arg) {
+  if (arg.size() < 2 || arg.front() != '-' || arg[1] == '-')
+    return {};
+  // The first option with an operand owns the rest of the short-option group.
+  const size_t flag = arg.find_first_not_of("hnv", 1);
+  if (flag == std::string_view::npos ||
+      std::string_view("Cdfjkltw").find(arg[flag]) == std::string_view::npos)
+    return {};
+  return arg.substr(flag);
+}
+
+static bool NinjaLoadOperand(const char* arg) {
+  return isdigit(static_cast<unsigned char>(arg[0])) || arg[0] == '.';
+}
+
+static int HandleRunNinja(const char* load,
+                          char* ninja,
+                          int argc,
+                          char** argv,
+                          bool supervise = false,
+                          const std::string& owned_graph = {},
+                          const std::string& original_graph = {}) {
   NinjaLaunchResources resources;
-  struct sigaction action = {};
-  action.sa_handler = ForwardBuildSignal;
-  sigemptyset(&action.sa_mask);
-  for (int sig : {SIGHUP, SIGINT, SIGTERM})
-    if (sigaction(sig, &action, nullptr) != 0)
-      PERROR("install Ninja signal handler");
+  InstallBuildSignals("Ninja");
   if (const char* lease = getenv("OMKTR_GENERATION_LEASE_FD")) {
     char* end = nullptr;
     const long fd = strtol(lease, &end, 10);
@@ -1900,34 +1730,37 @@ static int HandleRunNinja(int argc, char** argv, bool supervise = false) {
     unsetenv("OMKTR_GENERATION_LEASE_FD");
   }
   resources.CreateJobserver();
-  // argv: tool, helper, generation-time limit (empty means disabled), Ninja,
-  // then Ninja arguments. Keep targets after -- completely opaque.
-  double limit = *argv[2] ? ParseLoadLimit(argv[2]) : -1;
-  bool load_set = *argv[2];
-  std::vector<std::string> arguments;
+  // Keep targets after -- completely opaque.
+  double limit = *load ? ParseLoadLimit(load) : -1;
+  bool load_set = *load;
+  std::vector<char*> arguments;
+  arguments.reserve(argc + 5);
+  arguments.push_back(ninja);
   bool options = true;
   bool known_goals = true;
   std::string ninja_file = "build.ninja";
   std::string goals;
   size_t option_end = static_cast<size_t>(-1);
-  for (int i = 4; i < argc; ++i) {
+  for (int i = 0; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     const bool separator = options && arg == "--";
-    if (options && (arg == "--" || HasPrefix(arg, "-t"))) {
-      if (HasPrefix(arg, "-t"))
+    const std::string_view short_option =
+        options ? NinjaShortOptionWithOperand(arg) : std::string_view();
+    const bool tool = HasPrefix(short_option, "t");
+    if (separator || tool) {
+      if (tool)
         known_goals = false;
       option_end = arguments.size();
       options = false;
     }
-    if (options && (arg == "-f" || arg == "-C" || arg == "-j" || arg == "-k" ||
-                    arg == "-d" || arg == "-w")) {
-      if (arg == "-C")
-        known_goals = false;
-      arguments.emplace_back(arg);
+    if (HasPrefix(short_option, "C"))
+      known_goals = false;
+    if (options && short_option.size() == 1 && arg != "-l") {
+      arguments.push_back(argv[i]);
       if (++i == argc)
-        ERROR("Missing Ninja option operand: %s", arguments.back().c_str());
-      arguments.emplace_back(argv[i]);
-      if (arg == "-f")
+        ERROR("Missing Ninja option operand: %s", arguments.back());
+      arguments.push_back(argv[i]);
+      if (short_option == "f")
         ninja_file = argv[i];
       continue;
     }
@@ -1935,9 +1768,7 @@ static int HandleRunNinja(int argc, char** argv, bool supervise = false) {
         (arg == "-l" || arg == "--load-average" || arg == "--max-load")) {
       limit = -1;
       load_set = true;
-      if (arg == "-l" && i + 1 < argc &&
-          (isdigit(static_cast<unsigned char>(argv[i + 1][0])) ||
-           argv[i + 1][0] == '.'))
+      if (arg == "-l" && i + 1 < argc && NinjaLoadOperand(argv[i + 1]))
         limit = ParseLoadLimit(argv[++i]);
       continue;
     }
@@ -1950,11 +1781,9 @@ static int HandleRunNinja(int argc, char** argv, bool supervise = false) {
     }
     if (!separator && (!options || arg.empty() || arg.front() != '-'))
       goals += std::to_string(arg.size()) + ":" + std::string(arg);
-    if (options && HasPrefix(arg, "-C"))
-      known_goals = false;
-    if (options && HasPrefix(arg, "-f") && arg.size() > 2)
-      ninja_file = std::string(arg.substr(2));
-    arguments.emplace_back(arg);
+    if (HasPrefix(short_option, "f"))
+      ninja_file = std::string(short_option.substr(1));
+    arguments.push_back(argv[i]);
   }
   const char* defaults = getenv("KATI_NINJA_DEFAULT_GOALS");
   if (goals.empty()) {
@@ -2008,35 +1837,34 @@ static int HandleRunNinja(int argc, char** argv, bool supervise = false) {
     // Load admission belongs to our helpers. Disable Ninja's independent
     // sampler so a failed sample cannot evade our fallback and so helpers
     // waiting for load do not count as active recipes in a second scheduler.
-    arguments.insert(arguments.begin() + option_end++, "-l0");
+    arguments.insert(arguments.begin() + option_end++,
+                     const_cast<char*>("-l0"));
     if (limit == 0)
-      arguments.insert(arguments.begin() + option_end++, "-j1");
+      arguments.insert(arguments.begin() + option_end++,
+                       const_cast<char*>("-j1"));
   } else {
     unsetenv("KATI_NINJA_LOAD_STATE");
   }
   if (const char* reserved = getenv("KATI_JOBSERVER_RESERVED")) {
     if (!strcmp(reserved, "1"))
-      arguments.insert(arguments.begin() + option_end, "-j1");
+      arguments.insert(arguments.begin() + option_end,
+                       const_cast<char*>("-j1"));
   }
+  if (!owned_graph.empty() && ninja_file == owned_graph)
+    ninja_file = original_graph;
   if (known_goals)
     PrepareRuntimeContexts(
         RuntimeContextManifestPath(ResolveGenerationArtifact(ninja_file)));
   else
     unsetenv("KATI_RUNTIME_CONTEXT_FD");
+  arguments.push_back(nullptr);
   if (!supervise && resources.recursion_state.empty() && state.empty() &&
       resources.fifo.empty() && resources.lease < 0) {
     // The ordinary path needs no additional supervisor or process boundary.
-    std::vector<char*> child = {argv[3]};
-    for (std::string& arg : arguments)
-      child.push_back(arg.data());
-    child.push_back(nullptr);
-    execvp(child.front(), child.data());
+    execvp(arguments.front(), arguments.data());
     PERROR("exec Ninja failed");
   }
-  std::vector<char*> child = {argv[3]};
-  for (const std::string& arg : arguments)
-    child.push_back(const_cast<char*>(arg.c_str()));
-  return BuildSubprocess(child, nullptr);
+  return BuildSubprocess(arguments.data(), nullptr);
 }
 
 static int RunGeneratedNinja(GenerationReader& generation,
@@ -2052,26 +1880,66 @@ static int RunGeneratedNinja(GenerationReader& generation,
     ERROR("invalid generation launch plan; regenerate the Ninja graph");
   plan.ApplyEnvironment(argc, argv);
   std::string graph = generation.directory() + "/" + plan.graph;
+  if (HasSuffix(plan.graph, ".pinned.ninja")) {
+    for (int i = 0; i < argc; ++i) {
+      const std::string_view arg(argv[i]);
+      if (arg == "--")
+        break;
+      const std::string_view option = NinjaShortOptionWithOperand(arg);
+      if (HasPrefix(option, "C") || HasPrefix(option, "t")) {
+        graph = generation.directory() + "/" +
+                std::string(Basename(plan.public_graph));
+        break;
+      }
+      // The launcher accepts a bare -l to clear the generation's limit.
+      if (option.size() == 1 &&
+          (arg != "-l" || (i + 1 < argc && NinjaLoadOperand(argv[i + 1]))))
+        ++i;
+    }
+  }
   // Preserve caller-created regular wrappers while pinning generated aliases.
   struct stat metadata;
   if (lstat(plan.public_graph.c_str(), &metadata) == 0 &&
       S_ISREG(metadata.st_mode))
     graph = plan.public_graph;
-  std::vector<std::string> arguments = {GetExecutablePath(),
-                                        "--internal-run-ninja",
-                                        plan.load,
-                                        plan.ninja,
-                                        "-f",
-                                        graph};
+  // A caller-owned wrapper does not consume the sealed loader. Preserve the
+  // eager generation check for that pre-existing launcher contract.
+  std::unique_ptr<GenerationReader> eager;
+  if (graph == plan.public_graph) {
+    eager = std::make_unique<GenerationReader>(generation.directory());
+    if (!eager->valid())
+      ERROR("invalid generation; regenerate the Ninja graph");
+  }
+  const std::string original_graph = graph;
+  std::shared_ptr<const GenerationOwnedEmissionGraph> owned;
+  if (graph != plan.public_graph && generation.has_emission_shards()) {
+    owned = generation.OpenOwnedEmissionGraph(plan.graph);
+    if (!owned)
+      ERROR("cannot own generated shard inputs; regenerate the Ninja graph");
+    graph = "/proc/" + std::to_string(getpid()) + "/fd/" +
+            std::to_string(owned->descriptor());
+  }
+  if (generation.recipe_manifest_identity().empty() ||
+      graph == plan.public_graph) {
+    unsetenv("OMKTR_RECIPE_AUTHORITY_PATH");
+    unsetenv("OMKTR_RECIPE_AUTHORITY_ID");
+  } else {
+    const std::string authority =
+        generation.directory() + "/.omktr-recipe-descriptors";
+    if (setenv("OMKTR_RECIPE_AUTHORITY_PATH", authority.c_str(), 1) != 0 ||
+        setenv("OMKTR_RECIPE_AUTHORITY_ID",
+               generation.recipe_manifest_identity().c_str(), 1) != 0)
+      PERROR("set recipe descriptor authority");
+  }
+  std::vector<char*> arguments = {const_cast<char*>("-f"), graph.data()};
   if (!plan.remote_jobs.empty())
-    arguments.push_back(plan.remote_jobs);
-  for (int i = 0; i < argc; ++i)
-    arguments.emplace_back(argv[i]);
-  std::vector<char*> pointers;
-  for (auto& argument : arguments)
-    pointers.push_back(argument.data());
+    arguments.push_back(plan.remote_jobs.data());
+  if (argc)
+    arguments.insert(arguments.end(), argv, argv + argc);
   // The same native parent keeps the reader lease until Ninja has exited.
-  return HandleRunNinja(pointers.size(), pointers.data(), true);
+  return HandleRunNinja(plan.load.c_str(), plan.ninja.data(), arguments.size(),
+                        arguments.data(), true, owned ? graph : "",
+                        original_graph);
 }
 
 static void HandleRealpath(int argc, char** argv) {
@@ -2130,21 +1998,49 @@ static bool IsWorkspaceAction(const char* argument) {
   return false;
 }
 
-static std::unique_ptr<GenerationReader> PinGeneration(const char* directory) {
-  auto generation = std::make_unique<GenerationReader>(directory);
-  if (!generation->valid()) {
+static std::unique_ptr<GenerationReader> PinGeneration(
+    const char* directory,
+    GenerationReader::EmissionValidation emission =
+        GenerationReader::EmissionValidation::kEager) {
+  auto generation = std::make_unique<GenerationReader>(directory, emission);
+  if (!generation->valid() && !generation->has_lease()) {
     // Collection can win before a reader acquires its lease. Restore the
     // previous binding before trying the currently published bundle.
     const std::string current = std::string(Dirname(directory)) + "/current";
     generation.reset();
-    generation = std::make_unique<GenerationReader>(current);
+    generation = std::make_unique<GenerationReader>(current, emission);
   }
   if (!generation->valid())
     ERROR("invalid generation; regenerate the Ninja graph");
   return generation;
 }
 
-static int Main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
+  std::string_view helper = argc >= 2 ? argv[1] : "";
+  if (!HasPrefix(helper, "--internal-")) {
+    unsetenv("OMKTR_RECIPE_AUTHORITY_PATH");
+    unsetenv("OMKTR_RECIPE_AUTHORITY_ID");
+  }
+  const bool recipe_file = HasSuffix(helper, "-file");
+  if (recipe_file)
+    helper.remove_suffix(5);
+  const bool recursive_recipe = helper == "--internal-run-recursive-recipe";
+  const bool admitted_recipe = helper == "--internal-run-admitted-recipe";
+  const bool recipe =
+      recursive_recipe || admitted_recipe || helper == "--internal-run-recipe";
+  if (recipe && !recipe_file && argc == 7 &&
+      !strcmp(argv[4], "@omktr-pinned-recipe")) {
+    std::vector<std::string> arguments{GetExecutablePath()};
+    if (!ReadPinnedRecipe(argv[5], argv[6], &arguments) ||
+        arguments[1] != argv[1] || arguments[2] != argv[2] ||
+        arguments[3] != argv[3] || arguments[5] != argv[5])
+      ERROR("missing or invalid pinned recipe; run through omktr build");
+    std::vector<char*> pointers;
+    for (std::string& argument : arguments)
+      pointers.push_back(argument.data());
+    pointers.push_back(nullptr);
+    return Main(pointers.size() - 1, pointers.data(), route);
+  }
   if (argc >= 4 && !strcmp(argv[1], "--internal-pin-generation")) {
     auto generation = PinGeneration(argv[2]);
     const std::string directory = generation->directory();
@@ -2159,14 +2055,15 @@ static int Main(int argc, char* argv[]) {
     execv(arguments[0], arguments.data());
     PERROR("execute pinned generation launcher");
   }
-  if (argc == 3 && (!strcmp(argv[1], "--internal-evaluate-recipe") ||
-                    !strcmp(argv[1], "--internal-evaluate-recipe-admitted")))
+  if ((argc == 3 || argc == 4) &&
+      (!strcmp(argv[1], "--internal-evaluate-recipe") ||
+       !strcmp(argv[1], "--internal-evaluate-recipe-admitted")))
     return RunRuntimeRecipe(
-        argv[2], !strcmp(argv[1], "--internal-evaluate-recipe-admitted"));
+        argv[2], !strcmp(argv[1], "--internal-evaluate-recipe-admitted"),
+        argc == 4 ? argv[3] : nullptr);
   if (argc == 4 && strcmp(argv[1], "--internal-native-find") == 0 &&
       (strcmp(argv[3], "0") == 0 || strcmp(argv[3], "1") == 0))
     return NativeFindWorker(argv[2], strcmp(argv[3], "1") == 0);
-  g_argv = argv;
   // This is live per-recipe supervision state, never a recursive make input.
   unsetenv("KATI_RECIPE_CHANGED");
   unsetenv("KATI_RECIPE_STATE_PATH");
@@ -2209,32 +2106,19 @@ static int Main(int argc, char* argv[]) {
       execvp(arguments.front(), arguments.data());
       PERROR("execute workspace frontend");
     } else if (!strcmp(argv[1], "--internal-launch-generation") && argc >= 4) {
-      auto generation = PinGeneration(argv[2]);
+      auto generation = PinGeneration(
+          argv[2], GenerationReader::EmissionValidation::kOwnedLoader);
       return RunGeneratedNinja(*generation, argv[3], argc - 4, argv + 4);
     } else if (!strcmp(argv[1], "--internal-run-ninja") && argc >= 4) {
-      return HandleRunNinja(argc, argv);
-    } else if ((!strcmp(argv[1], "--internal-run-recipe") ||
-                !strcmp(argv[1], "--internal-run-recursive-recipe") ||
-                !strcmp(argv[1], "--internal-run-admitted-recipe") ||
-                !strcmp(argv[1], "--internal-run-recipe-file") ||
-                !strcmp(argv[1], "--internal-run-admitted-recipe-file") ||
-                !strcmp(argv[1], "--internal-run-recursive-recipe-file")) &&
-               (argc == 5 || argc == 6 || argc == 7)) {
+      return HandleRunNinja(argv[2], argv[3], argc - 4, argv + 4);
+    } else if (recipe && argc >= 5 && argc <= 7) {
       std::string script;
-      if (!strcmp(argv[1], "--internal-run-recipe-file") ||
-          !strcmp(argv[1], "--internal-run-admitted-recipe-file") ||
-          !strcmp(argv[1], "--internal-run-recursive-recipe-file")) {
+      if (recipe_file) {
         if (!ReadGraphCache(argv[4], &script))
           ERROR("missing or corrupt recipe script; regenerate the Ninja graph");
         argv[4] = script.data();
       }
       ScopedBuildSignals signals;
-      const bool recursive_recipe =
-          !strcmp(argv[1], "--internal-run-recursive-recipe") ||
-          !strcmp(argv[1], "--internal-run-recursive-recipe-file");
-      const bool admitted_recipe =
-          !strcmp(argv[1], "--internal-run-admitted-recipe") ||
-          !strcmp(argv[1], "--internal-run-admitted-recipe-file");
       unsetenv("KATI_RECIPE_ADMISSION_FD");
       RecipeAdmission recursion(recursive_recipe || admitted_recipe);
       if (GetBuildSignal())
@@ -2246,6 +2130,10 @@ static int Main(int argc, char* argv[]) {
       const int load_slot = AcquireNinjaLoadSlot();
       std::string recipe_state;
       if (argc == 7) {
+        if (getenv("OMKTR_REQUIRE_RECIPE_AUTHORITY") &&
+            (!getenv("OMKTR_RECIPE_AUTHORITY_PATH") ||
+             !getenv("OMKTR_RECIPE_AUTHORITY_ID")))
+          ERROR("sharded recipe requires the generation launcher");
         if (!ReadNinjaRecipeState(argv[6], &recipe_state))
           ERROR(
               "missing or invalid workspace recipe state; regenerate the Ninja "
@@ -2262,9 +2150,10 @@ static int Main(int argc, char* argv[]) {
                recorded && previous != recipe_state ? "1" : "0", 1);
         setenv("KATI_RECIPE_STATE_PATH", owner.c_str(), 1);
         unlink((owner + ".reads-pending").c_str());
-      } else {
-        unsetenv("KATI_RECIPE_STATE_PATH");
       }
+      unsetenv("OMKTR_RECIPE_AUTHORITY_PATH");
+      unsetenv("OMKTR_RECIPE_AUTHORITY_ID");
+      unsetenv("OMKTR_REQUIRE_RECIPE_AUTHORITY");
       // A recursive recipe helper owns neither output cleanup nor workspace
       // state when invoked with the plain five-argument form. Replace the
       // helper process with its shell instead of forking a shell and waiting
@@ -2327,6 +2216,9 @@ static int Main(int argc, char* argv[]) {
       return HandleIntermediateCurrent(argv[2], argv[3], true);
     } else if (!strcmp(argv[1], "--file-read")) {
       return HandleFileRead(argc - 2, argv + 2);
+    } else if (!strcmp(argv[1], "--internal-expand-import-environment") &&
+               argc == 4) {
+      return WriteRuntimeImportEnvironment(argv[2], argv[3]);
     } else if (!strcmp(argv[1], "build")) {
       return HandleBuild(argc, argv);
     } else if (!strcmp(argv[1], "--dump_stamp_tool")) {
@@ -2337,60 +2229,1212 @@ static int Main(int argc, char* argv[]) {
       return stamp_dump_main(argc, argv);
     }
   }
-  g_flags.Parse(argc, argv);
-  std::string orig_args;
-  for (int i = 0; i < argc; i++) {
+  auto goals = g_flags.Parse(argc, argv);
+  const bool capsules = g_flags.GraphOptimizationEnabled("graph_capsules");
+  if (capsules && (g_flags.GraphOptimizationEnabled("resolved_subgraphs") ||
+                   g_flags.GraphOptimizationEnabled("recipe_preparation") ||
+                   g_flags.GraphOptimizationEnabled("incremental_emission")))
+    ERROR("graph capsules require resolved/preparation/emission reuse off");
+  std::string orig_args, model_args;
+  bool bounded_model_args = capsules;
+  auto diagnostic = g_flags.diagnostic_arg_indices.begin();
+  auto admission_arg = g_flags.capsule_admission_arg_indices.begin();
+  const bool need_arguments =
+      g_flags.generate_ninja || capsules || getenv("OMKTR_RECURSIVE_CACHE");
+  for (int i = 0; need_arguments && i < argc; i++) {
     // An explanation checks the same invocation's regeneration stamp.
-    if (std::find(g_flags.diagnostic_arg_indices.begin(),
-                  g_flags.diagnostic_arg_indices.end(),
-                  i) != g_flags.diagnostic_arg_indices.end())
+    if (diagnostic != g_flags.diagnostic_arg_indices.end() &&
+        *diagnostic == i) {
+      ++diagnostic;
       continue;
-    if (std::find(g_flags.explain_arg_indices.begin(),
-                  g_flags.explain_arg_indices.end(),
-                  i) != g_flags.explain_arg_indices.end())
-      continue;
+    }
     if (!orig_args.empty())
       orig_args += ' ';
     // Preserve argument boundaries: ["A=x y", "B=z"] and
     // ["A=x", "y B=z"] must invalidate each other's graph.
-    orig_args += std::to_string(strlen(argv[i]));
+    const std::string_view arg(argv[i]);
+    orig_args += std::to_string(arg.size());
     orig_args += ':';
-    orig_args += argv[i];
+    orig_args += arg;
+    if (admission_arg != g_flags.capsule_admission_arg_indices.end() &&
+        i == *admission_arg) {
+      ++admission_arg;
+      continue;
+    }
+    if (!bounded_model_args)
+      continue;
+    const size_t room =
+        capsule_admission::kCompatibilityLimit - model_args.size();
+    if (room < 8 || arg.size() > room - 8) {
+      bounded_model_args = false;
+      model_args.clear();
+      continue;
+    }
+    AppendGraphString(arg, &model_args);
   }
+  if (capsules)
+    graph_capsule::SetInvocation(orig_args, std::move(model_args));
   char invocation_dir_buf[PATH_MAX];
   if (!getcwd(invocation_dir_buf, sizeof(invocation_dir_buf)))
     PERROR("getcwd");
-  const std::string invocation_dir(invocation_dir_buf);
   // Direct recursive invocations must inherit the effective local job limit,
   // including a command-line -j override. Ninja's launcher supplies its own
   // shared jobserver; KATI_JOBS also bounds children launched by configure.
   const std::string job_limit = std::to_string(g_flags.num_jobs);
   setenv("KATI_JOBS", job_limit.c_str(), 1);
+  if (graph_capsule::Store::ResidentRequest() && g_flags.working_dir)
+    ERROR("capsule worker accepts only its fixed workspace");
   if (g_flags.working_dir) {
     int ret = chdir(g_flags.working_dir);
     if (ret != 0)
       ERROR("*** %s: %s", g_flags.working_dir, strerror(errno));
   }
-  FindFirstMakefie();
-  if (g_flags.makefile == NULL)
+  if (g_flags.stats_json && g_flags.generate_ninja && !g_flags.import_root &&
+      (std::string_view(route.role) == "external" ||
+       std::string_view(route.role) == "update"))
+    BuildSession::Current().EnableFactCensus();
+  FindFirstMakefile();
+  if (g_flags.makefiles.empty() || !g_flags.makefiles.front())
     ERROR("*** No targets specified and no makefile found.");
 
   // This depends on command line flags.
   if (g_flags.use_find_emulator)
     InitFindEmulator();
-  int r = Run(g_flags.targets, g_flags.cl_vars, orig_args, invocation_dir);
-  ReportAllStats();
+  int r = Run(argv, orig_args, invocation_dir_buf, std::move(goals));
+  ReportAllStats(r == 0 ? &route : nullptr);
   return r;
 }
 
-int main(int argc, char* argv[]) {
-  BuildSession session;
+static int RunMain(int argc,
+                   char** argv,
+                   const ConverterRouteStats& route = {}) {
   try {
-    return Main(argc, argv);
+    return Main(argc, argv, route);
   } catch (const BuildExit& e) {
     return e.status;
   } catch (const std::exception& e) {
     fprintf(stderr, "%s\n", e.what());
     return 1;
   }
+}
+
+static bool CapsuleWorkerFixedEnvironment(std::string_view name) {
+  return HasPrefix(name, "LD_") || HasPrefix(name, "DYLD_") ||
+         HasPrefix(name, "MALLOC_") || name == "ASAN_OPTIONS" ||
+         name == "UBSAN_OPTIONS" || name == "LSAN_OPTIONS" ||
+         name == "MSAN_OPTIONS" || name == "TSAN_OPTIONS" ||
+         name == "LLVM_PROFILE_FILE" || name == "MUSL_LOCPATH" ||
+         name == "LOCPATH" || name == "GCONV_PATH";
+}
+static bool CapsuleWorkerDescriptorBinding(std::string_view name) {
+  return name == "KATI_RUNTIME_CONTEXT_FD" ||
+         name == "OMKTR_GENERATION_LEASE_FD" ||
+         name == "OMKTR_RECIPE_AUTHORITY_PATH" ||
+         name == "OMKTR_RECIPE_AUTHORITY_ID" ||
+         name == "KATI_RECIPE_ADMISSION_FD" || name == "KATI_IMPORT_OBSERVED" ||
+         name == "KATI_JOBSERVER_RESERVED" ||
+         name == "KATI_RECIPE_STATE_PATH" || name == "KATI_RECIPE_CHANGED";
+}
+static std::string CapsuleWorkerLoader(
+    const std::vector<std::string>& exports) {
+  std::vector<std::string> selected;
+  for (const auto& value : exports)
+    if (CapsuleWorkerFixedEnvironment(
+            std::string_view(value).substr(0, value.find('='))))
+      selected.push_back(value);
+  std::sort(selected.begin(), selected.end());
+  std::string bytes;
+  for (const auto& value : selected)
+    AppendGraphString(value, &bytes);
+  return bytes;
+}
+static bool CapsuleWorkerProc(const char* path, std::string* bytes) {
+  FILE* file = fopen(path, "r");
+  if (!file)
+    return false;
+  char buffer[4096];
+  size_t count;
+  while ((count = fread(buffer, 1, sizeof(buffer), file))) {
+    if (bytes->size() + count > 65536) {
+      fclose(file);
+      return false;
+    }
+    bytes->append(buffer, count);
+  }
+  const bool valid = !ferror(file);
+  fclose(file);
+  return valid;
+}
+static std::string CapsuleWorkerProcessProfile() {
+#if defined(__linux__)
+  std::string status, limits, maps, scheduler, profile;
+  if (!CapsuleWorkerProc("/proc/self/status", &status) ||
+      !CapsuleWorkerProc("/proc/self/limits", &limits) ||
+      !CapsuleWorkerProc("/proc/self/maps", &maps) ||
+      !CapsuleWorkerProc("/proc/self/sched", &scheduler)) {
+    fprintf(stderr, "capsule worker proc profile unavailable\n");
+    return {};
+  }
+  auto lines = [](std::string_view bytes) {
+    std::vector<std::string_view> result;
+    while (!bytes.empty()) {
+      const auto end = bytes.find('\n');
+      result.push_back(bytes.substr(0, end));
+      if (end == std::string_view::npos)
+        break;
+      bytes.remove_prefix(end + 1);
+    }
+    return result;
+  };
+  for (auto line : lines(status)) {
+    const auto key = line.substr(0, line.find(':'));
+    for (const auto wanted :
+         {"Uid", "Gid", "Groups", "CapInh", "CapPrm", "CapEff", "CapBnd",
+          "CapAmb", "NoNewPrivs", "Seccomp", "Seccomp_filters",
+          "Cpus_allowed_list", "Mems_allowed_list"})
+      if (key == wanted)
+        AppendGraphString(line, &profile);
+  }
+  AppendGraphString(limits, &profile);
+  errno = 0;
+  const int priority = getpriority(PRIO_PROCESS, 0);
+  if (errno) {
+    fprintf(stderr, "capsule worker priority profile unavailable: %d\n", errno);
+    return {};
+  }
+  AppendGraphString(std::to_string(priority), &profile);
+  unsigned scheduler_found = 0;
+  for (auto line : lines(scheduler)) {
+    const auto key = TrimSpace(line.substr(0, line.find(':')));
+    if (key == "policy" || key == "prio") {
+      AppendGraphString(line, &profile);
+      scheduler_found |= key == "policy" ? 1 : 2;
+    }
+  }
+  if (scheduler_found != 3)
+    return {};
+  for (const char* name :
+       {"mnt", "user", "net", "pid", "pid_for_children", "uts", "cgroup", "ipc",
+        "time", "time_for_children"}) {
+    char target[256];
+    const std::string path = std::string("/proc/self/ns/") + name;
+    const ssize_t count = readlink(path.c_str(), target, sizeof(target));
+    if (count < 0 && errno == ENOENT)
+      AppendGraphString("missing", &profile);
+    else if (count < 0 || count == static_cast<ssize_t>(sizeof(target))) {
+      fprintf(stderr, "capsule worker namespace unavailable: %s (%d)\n", name,
+              errno);
+      return {};
+    } else
+      AppendGraphString(std::string_view(target, count), &profile);
+  }
+  std::set<std::string> modules;
+  for (auto line : lines(maps)) {
+    size_t position = 0;
+    for (size_t field = 0; field < 5; ++field) {
+      position = line.find_first_not_of(" \t", position);
+      if (position == std::string_view::npos)
+        break;
+      position = line.find_first_of(" \t", position);
+    }
+    if (position == std::string_view::npos)
+      continue;
+    position = line.find_first_not_of(" \t", position);
+    if (position != std::string_view::npos && line[position] == '/')
+      modules.emplace(line.substr(position));
+  }
+  for (const auto& module : modules) {
+    const auto identity = GetFileIdentity(module);
+    if (identity == "missing" || identity == "unreadable") {
+      fprintf(stderr, "capsule worker module identity unavailable: %s\n",
+              module.c_str());
+      return {};
+    }
+    AppendGraphString(module, &profile);
+    AppendGraphString(identity, &profile);
+  }
+  return profile;
+#else
+  return {};
+#endif
+}
+
+// Internal bounded prototype: one fixed workspace, immutable initial advice,
+// fresh language/flags/environment/filesystem/producer state for every fork.
+// The protocol never mixes user stdout with control frames. It does not run a
+// seed evaluation or retain its effects. Normal conversion acquires advice.
+static bool CapsuleWorkerRead(int fd, void* output, size_t count) {
+  char* bytes = static_cast<char*>(output);
+  while (count) {
+    const ssize_t n = read(fd, bytes, count);
+    if (n < 0 && errno == EINTR && !build_signal)
+      continue;
+    if (n <= 0)
+      return false;
+    bytes += n;
+    count -= n;
+  }
+  return true;
+}
+static bool CapsuleWorkerWrite(std::string_view bytes) {
+  while (!bytes.empty()) {
+    const ssize_t n = write(STDOUT_FILENO, bytes.data(), bytes.size());
+    if (n < 0 && errno == EINTR && !build_signal)
+      continue;
+    if (n <= 0)
+      return false;
+    bytes.remove_prefix(n);
+  }
+  return true;
+}
+static bool CapsuleWorkerFrame(const std::string& bytes) {
+  char size[4];
+  for (size_t i = 0; i < 4; ++i)
+    size[i] = (bytes.size() >> ((3 - i) * 8)) & 255;
+  return CapsuleWorkerWrite(std::string_view(size, 4)) &&
+         CapsuleWorkerWrite(bytes);
+}
+static std::shared_ptr<const GenerationAdviceOwner> CapsuleWorkerPinDelta(
+    const std::string& advice,
+    const std::string& directory,
+    std::string_view manifest_identity,
+    std::string* payload) {
+  // The parent's original advice selection is pinned to the old generation.
+  // A fresh selection validates this publication without replacing that lease.
+  BuildSession selection;
+  g_flags.generate_ninja = true;
+  g_flags.graph_capsules = Flags::IncrementalEmission::kReuse;
+  g_flags.capsule_full_context = true;
+  const std::string name = std::string(Basename(advice));
+  if (ReadGenerationAdvicePath(advice) != directory + "/" + name)
+    return {};
+  const std::string manifest = directory + "/manifest";
+  std::string checked;
+  GraphCacheIo before, after;
+  if (!ReadGraphCache(manifest, &checked, nullptr, &before, 256 * 1024) ||
+      before.file_identity != manifest_identity)
+    return {};
+  const std::string path = directory + "/" + name + ".chunk-paged-worker-delta";
+  std::string bytes;
+  GraphCacheIo io;
+  if (!ReadGraphCache(path, &bytes, nullptr, &io, 2 * 1024 * 1024))
+    return {};
+  auto owner = PinCommittedGenerationPage(path, io.file_identity);
+  if (!owner ||
+      !ReadGraphCache(manifest, &checked, nullptr, &after, 256 * 1024) ||
+      after.file_identity != manifest_identity)
+    return {};
+  *payload = std::move(bytes);
+  return owner;
+}
+struct CapsuleWorkerLifecycle {
+  CapsuleWorkerLifecycle(uint64_t request, bool reconcile)
+      : request(request), parent(getpid()), reconcile(reconcile) {}
+
+  void CaptureSelection(std::string_view directory, std::string_view identity) {
+    try {
+      publication_directory = directory;
+      manifest_identity = identity;
+    } catch (const std::bad_alloc&) {
+      publication_directory.clear();
+      manifest_identity.clear();
+    }
+  }
+
+  void Append(std::string* response) const {
+    const auto number = [](const auto& value) {
+      return value ? std::to_string(*value) : std::string();
+    };
+    std::string info;
+    for (const auto& field :
+         {std::string("capsule-worker-lifecycle-v1"), std::to_string(request),
+          std::to_string(parent),
+          std::string(reconcile ? "reconcile" : "update"),
+          number(related_update), number(child), number(useful_converter),
+          number(child_exit), std::string(publication), publication_directory,
+          manifest_identity, std::string(delta_stage), std::string(delta_unit),
+          number(delta_count), number(implicit_reconcile_seconds),
+          number(monitor_begin_seconds), number(converter_wait_seconds),
+          number(parent_followup_seconds), number(reconcile_seconds)})
+      AppendGraphString(field, &info);
+    AppendGraphString(info, response);
+  }
+
+  const uint64_t request;
+  const pid_t parent;
+  const bool reconcile;
+  std::optional<uint64_t> related_update;
+  std::optional<pid_t> child, useful_converter;
+  std::optional<int> child_exit;
+  std::string_view publication = "not-run";
+  std::string publication_directory, manifest_identity;
+  std::string_view delta_stage = "not-run", delta_unit;
+  std::optional<size_t> delta_count;
+  std::optional<double> implicit_reconcile_seconds, monitor_begin_seconds,
+      converter_wait_seconds, parent_followup_seconds, reconcile_seconds;
+};
+
+static void CapsuleWorkerDiagnosticMarker(FILE* channel, char marker) {
+  if (!channel)
+    return;
+  ssize_t written;
+  do {
+    written = pwrite(fileno(channel), &marker, 1, 0);
+  } while (written < 0 && errno == EINTR);
+}
+
+// Reconciliation and pre-conversion refusals have no child usage, stdout,
+// publication or delta. Keep their field order identical to update replies.
+static bool CapsuleWorkerControlFrame(std::string_view base,
+                                      uint64_t current,
+                                      std::string_view admission,
+                                      std::string_view detail,
+                                      const CapsuleWorkerLifecycle* trace,
+                                      std::string_view error = {}) {
+  std::string response;
+  AppendGraphString(
+      trace ? "capsule-worker-response-v4" : "capsule-worker-response-v3",
+      &response);
+  AppendGraphString(error.empty() ? "0" : "2", &response);
+  for (int i = 0; i < 4; ++i)
+    AppendGraphString("0", &response);
+  AppendGraphString({}, &response);
+  AppendGraphString(error, &response);
+  AppendGraphString(base, &response);
+  AppendGraphString({}, &response);
+  AppendGraphString(std::to_string(current), &response);
+  AppendGraphString(admission, &response);
+  for (int i = 0; i < 5; ++i)
+    AppendGraphString("0", &response);
+  AppendGraphString(detail, &response);
+  if (trace)
+    trace->Append(&response);
+  return CapsuleWorkerFrame(response);
+}
+
+static std::unique_ptr<FILE, decltype(&fclose)> OpenWorkerChannel(
+    bool enabled = true) {
+  std::unique_ptr<FILE, decltype(&fclose)> channel(
+      enabled ? tmpfile() : nullptr, &fclose);
+  if (channel && fcntl(fileno(channel.get()), F_SETFD, FD_CLOEXEC) < 0)
+    channel.reset();
+  return channel;
+}
+
+static int CapsuleWorker(const char* advice, bool allow_ordinary) {
+#if !defined(__linux__)
+  fprintf(stderr, "capsule worker prototype requires Linux\n");
+  return 2;
+#endif
+  constexpr off_t kOutputLimit = 32 * 1024 * 1024;
+  BuildSession parent;
+  std::vector<std::string> initial_environment;
+  for (char** entry = environ; entry && *entry; ++entry) {
+    const std::string value(*entry);
+    if (CapsuleWorkerDescriptorBinding(
+            std::string_view(value).substr(0, value.find('=')))) {
+      fprintf(stderr,
+              "capsule worker refuses inherited recipe/descriptor authority\n");
+      return 2;
+    }
+    initial_environment.push_back(value);
+  }
+  const std::string loader = CapsuleWorkerLoader(initial_environment);
+#if defined(__linux__)
+  DIR* descriptors = opendir("/proc/self/fd");
+  if (!descriptors)
+    return 2;
+  bool inherited = false;
+  while (const dirent* entry = readdir(descriptors)) {
+    char* end;
+    const long fd = strtol(entry->d_name, &end, 10);
+    if (!*end && fd > 2 && fd != dirfd(descriptors))
+      inherited = true;
+  }
+  closedir(descriptors);
+  if (inherited) {
+    fprintf(stderr, "capsule worker does not forward inherited descriptors\n");
+    return 2;
+  }
+#endif
+  for (int sig : {SIGHUP, SIGINT, SIGTERM, SIGCHLD}) {
+    struct sigaction disposition;
+    if (sigaction(sig, nullptr, &disposition) != 0 ||
+        disposition.sa_handler == SIG_IGN) {
+      fprintf(stderr, "capsule worker requires ordinary control signals\n");
+      return 2;
+    }
+  }
+  g_flags.generate_ninja = true;
+  g_flags.graph_capsules = Flags::IncrementalEmission::kReuse;
+  g_flags.capsule_full_context = true;
+  char cwd[PATH_MAX];
+  if (!getcwd(cwd, sizeof(cwd)))
+    return 2;
+  const std::string workspace(cwd), executable = GetExecutablePath();
+  struct stat workspace_owner;
+  if (stat(".", &workspace_owner) != 0)
+    return 2;
+  const std::string binary_identity = GetFileIdentity(executable);
+  const double start = GetMonotonicTime();
+  std::string ordinary_reason;
+  const bool prior_offset_snapshot = g_flags.capsule_offset_snapshot;
+  const bool primed = graph_capsule::Store::PrimeResident(
+      advice, allow_ordinary ? &ordinary_reason : nullptr);
+  if (!primed && !allow_ordinary) {
+    fprintf(stderr,
+            "no valid capsule advice; run a normal acquisition first\n");
+    return 2;
+  }
+  const bool ordinary = !primed;
+  if (ordinary) {
+    auto& rejected = graph_capsule::Current();
+    const bool had_values = static_cast<bool>(rejected.values);
+    rejected.preparation_views.clear();
+    rejected.preparation_names.clear();
+    rejected.preparation_read_sets.clear();
+    rejected.values.reset();
+    g_flags.capsule_offset_snapshot = prior_offset_snapshot;
+    ReleaseGenerationAdviceSelection();
+    // Test-only assertion that a checked outer seed reached the legacy
+    // candidate state and that none of that state survives fallback.
+    if (getenv("OMKTR_WORKER_TEST_REJECTED_CONTEXT") &&
+        (!had_values || rejected.values ||
+         !rejected.preparation_views.empty() ||
+         !rejected.preparation_names.empty() ||
+         !rejected.preparation_read_sets.empty() ||
+         g_flags.capsule_offset_snapshot != prior_offset_snapshot))
+      return 2;
+  }
+  struct rusage acquisition_usage;
+  if (getrusage(RUSAGE_SELF, &acquisition_usage) != 0 ||
+      acquisition_usage.ru_maxrss > 512 * 1024) {
+    fprintf(
+        stderr,
+        "capsule worker acquisition exceeds 512 MiB; use normal conversion\n");
+    return 2;
+  }
+  const std::string process_profile = CapsuleWorkerProcessProfile();
+  if (process_profile.empty()) {
+    fprintf(stderr, "capsule worker cannot certify its process profile\n");
+    return 2;
+  }
+  InstallBuildSignals(nullptr);
+  signal(SIGPIPE, SIG_IGN);
+  std::string ready;
+  AppendGraphString(
+      allow_ordinary ? "capsule-worker-ready-v4" : "capsule-worker-ready-v3",
+      &ready);
+  AppendGraphString(std::to_string(GetMonotonicTime() - start), &ready);
+  AppendGraphString(process_profile, &ready);
+  if (allow_ordinary)
+    AppendGraphString(ordinary ? ordinary_reason
+                      : graph_capsule::Store::ResidentReadOnly()
+                          ? "legacy-resident"
+                          : "typed-resident",
+                      &ready);
+  if (!CapsuleWorkerFrame(ready))
+    return 2;
+  uint64_t resident_revision = 0;
+  vpath_graph::Owner vpath_base;
+  uint64_t diagnostic_sequence = 0;
+  std::optional<uint64_t> last_diagnostic_update;
+  const bool test_old_accounting =
+      getenv("OMKTR_WORKER_TEST_OLD_OWNER_PRESSURE") != nullptr;
+  bool test_old_pressure = test_old_accounting;
+  // A resident update can be refused after its child has published a
+  // useful graph. Track that selection separately from the resident reader.
+  struct Publication {
+    std::string directory, identity;
+    bool failed = false;
+  } accepted, refused;
+  bool test_ordinary_precommit_failure =
+      getenv("OMKTR_WORKER_TEST_ORDINARY_PRECOMMIT_FAILURE") != nullptr;
+  bool reconcile_before_request = false;
+  for (;;) {
+    unsigned char header[4];
+    if (!CapsuleWorkerRead(STDIN_FILENO, header, 4))
+      return build_signal ? 128 + build_signal : 0;
+    size_t count = 0;
+    for (auto byte : header)
+      count = (count << 8) | byte;
+    if (!count)
+      return 0;
+    if (count > 2 * 1024 * 1024 ||
+        GetFileIdentity(executable) != binary_identity)
+      return 2;
+    std::string request(count, '\0');
+    if (!CapsuleWorkerRead(STDIN_FILENO, request.data(), count))
+      return 2;
+    std::string_view input(request), schema, directory, args, environment,
+        profile, mask, requested_base, execution_status;
+    if (!ConsumeGraphStringView(&input, &schema))
+      return 2;
+    const bool update = schema == "capsule-worker-update-v1" ||
+                        schema == "capsule-worker-update-v2";
+    const bool reconcile = schema == "capsule-worker-reconcile-v1" ||
+                           schema == "capsule-worker-reconcile-v2";
+    const bool acquire = schema == "capsule-worker-acquire-v1";
+    const bool diagnostic = schema == "capsule-worker-update-v2" ||
+                            schema == "capsule-worker-reconcile-v2";
+    if ((!update && !reconcile && !acquire &&
+         schema != "capsule-worker-request-v2") ||
+        !ConsumeGraphStringView(&input, &directory) || directory != workspace ||
+        !ConsumeGraphStringView(&input, &args) ||
+        !ConsumeGraphStringView(&input, &environment) ||
+        !ConsumeGraphStringView(&input, &profile) ||
+        profile != process_profile || !ConsumeGraphStringView(&input, &mask) ||
+        ((update || reconcile) &&
+         !ConsumeGraphStringView(&input, &requested_base)) ||
+        (reconcile &&
+         (!ConsumeGraphStringView(&input, &execution_status) ||
+          (execution_status != "succeeded" && execution_status != "failed" &&
+           execution_status != "interrupted" &&
+           execution_status != "unknown"))) ||
+        !input.empty())
+      return 2;
+    std::optional<CapsuleWorkerLifecycle> lifecycle;
+    if (diagnostic) {
+      if (diagnostic_sequence == UINT64_MAX)
+        return 2;
+      lifecycle.emplace(++diagnostic_sequence, reconcile);
+    }
+    auto* trace = lifecycle ? &*lifecycle : nullptr;
+    auto reject = [&](std::string_view reason) {
+      return CapsuleWorkerControlFrame(requested_base, resident_revision,
+                                       "refused-before-conversion", reason,
+                                       trace, reason);
+    };
+    if (ordinary && !update && !reconcile)
+      return 2;
+    if ((update || reconcile) &&
+        requested_base != std::to_string(resident_revision)) {
+      if (!reject("stale resident generation"))
+        return 2;
+      continue;
+    }
+    if (update && resident_revision == UINT64_MAX) {
+      if (!reject("resident generation exhausted"))
+        return 2;
+      continue;
+    }
+    struct stat current_owner;
+    if (!getcwd(cwd, sizeof(cwd)) || workspace != cwd ||
+        stat(workspace.c_str(), &current_owner) != 0 ||
+        current_owner.st_dev != workspace_owner.st_dev ||
+        current_owner.st_ino != workspace_owner.st_ino ||
+        CapsuleWorkerProcessProfile() != process_profile) {
+      fprintf(stderr,
+              "capsule worker workspace/process profile changed; restart\n");
+      return 2;
+    }
+    unsigned long requested_mask = 0;
+    for (char digit : mask) {
+      if (digit < '0' || digit > '9' || requested_mask > 0777)
+        return 2;
+      requested_mask = requested_mask * 10 + digit - '0';
+    }
+    if (requested_mask > 0777 || std::to_string(requested_mask) != mask)
+      return 2;
+    std::vector<std::string> arguments{executable}, exports;
+    while (!args.empty()) {
+      std::string arg;
+      if (arguments.size() == 1024 || !ConsumeGraphString(&args, &arg) ||
+          arg.find('\0') != std::string::npos)
+        return 2;
+      arguments.push_back(std::move(arg));
+    }
+    if (arguments.size() < 2 || arguments[1] != "--ninja")
+      return 2;
+    // Fixed workspace; Makefile stdin and -C would conflict with framing and
+    // ownership. Other invocation controls and assignments are fresh per fork.
+    for (const auto& arg : arguments)
+      if (arg == "-C" || HasPrefix(arg, "-C") || arg == "-")
+        return 2;
+    if ((update || reconcile) &&
+        std::any_of(arguments.begin(), arguments.end(), [](const auto& arg) {
+          return HasPrefix(arg, "--ninja_dir") ||
+                 HasPrefix(arg, "--ninja_suffix");
+        })) {
+      if (!reject("custom Ninja output is unsupported"))
+        return 2;
+      continue;
+    }
+    std::unordered_set<std::string> names;
+    while (!environment.empty()) {
+      std::string value;
+      if (exports.size() == 4096 || !ConsumeGraphString(&environment, &value) ||
+          value.find('\0') != std::string::npos)
+        return 2;
+      const auto equal = value.find('=');
+      if (equal == std::string::npos || !equal ||
+          !names.insert(value.substr(0, equal)).second)
+        return 2;
+      const auto name = std::string_view(value).substr(0, equal);
+      if (CapsuleWorkerDescriptorBinding(name) ||
+          ((name == "MAKEFLAGS" || name == "MFLAGS") &&
+           value.find("--jobserver-auth=") != std::string::npos &&
+           value.find("--jobserver-auth=fifo:") == std::string::npos)) {
+        fprintf(
+            stderr,
+            "capsule worker refuses inherited recipe/descriptor authority\n");
+        return 2;
+      }
+      exports.push_back(std::move(value));
+    }
+    if (CapsuleWorkerLoader(exports) != loader) {
+      fprintf(stderr, "capsule worker loader settings changed; restart\n");
+      return 2;
+    }
+    if (update)
+      reconcile_before_request = true;
+    const bool pending_refusal = !refused.directory.empty();
+    if (reconcile ||
+        (reconcile_before_request && (!ordinary || pending_refusal))) {
+      const double start = trace ? GetMonotonicTime() : 0;
+      auto record_elapsed = [&] {
+        if (trace) {
+          auto& seconds = reconcile ? trace->reconcile_seconds
+                                    : trace->implicit_reconcile_seconds;
+          seconds = GetMonotonicTime() - start;
+        }
+      };
+      // Hold a refused publication through reconciliation and any explicit
+      // acknowledgement. Always release it before forking.
+      std::optional<GenerationSelectionFence> selection;
+      if (pending_refusal || ordinary) {
+        const auto& binding = pending_refusal ? refused : accepted;
+        selection.emplace(binding.directory, binding.identity);
+        if (!selection->valid()) {
+          record_elapsed();
+          if (!reject(pending_refusal
+                          ? "refused publication no longer current"
+                          : "ordinary publication no longer current"))
+            return 2;
+          continue;
+        }
+        if (!pending_refusal)
+          selection.reset();
+      }
+      if (!reconcile && pending_refusal &&
+          !capsule_admission::WaitAtTestBarrier(
+              "OMKTR_WORKER_TEST_RECONCILE_BARRIER"))
+        return 2;
+      if (!ordinary && !graph_capsule::Store::ReconcileResident())
+        return 2;
+      if (reconcile) {
+        if (trace)
+          trace->related_update = last_diagnostic_update;
+        record_elapsed();
+        if (!CapsuleWorkerControlFrame(
+                requested_base, resident_revision,
+                ordinary ? "ordinary-reconciled" : "reconciled-unchecked",
+                execution_status, trace))
+          return 2;
+        // Repeated acknowledgements must recheck a failed converter's receipt.
+        if (!refused.failed)
+          refused = {};
+        reconcile_before_request = true;
+        continue;
+      }
+      if (!ordinary)
+        refused = {};
+      record_elapsed();
+    }
+    auto output = OpenWorkerChannel();
+    auto errors = OpenWorkerChannel();
+    if (!output || !errors)
+      return 2;
+    auto delta = OpenWorkerChannel(update);
+    if (update && !delta) {
+      if (!reject("private update channel unavailable"))
+        return 2;
+      continue;
+    }
+    sigset_t signals, previous;
+    sigemptyset(&signals);
+    for (int sig : {SIGHUP, SIGINT, SIGTERM})
+      sigaddset(&signals, sig);
+    if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0)
+      return 2;
+    if (build_signal)
+      return 128 + build_signal;
+    fflush(nullptr);
+    const double request_start = GetMonotonicTime();
+    const pid_t supervisor = getpid();
+    auto diagnostic_channel = OpenWorkerChannel(trace != nullptr);
+    MonitorAdoptionFence adoption_fence;
+    bool monitor_started = false;
+    const double monitor_start =
+        trace && delta && !ordinary ? GetMonotonicTime() : 0;
+    try {
+      const char* configured_root = getenv("OMKTR_WORKER_MONITOR_ROOT");
+      const std::string monitor_root =
+          configured_root && *configured_root ? configured_root : workspace;
+      monitor_started = delta && !ordinary &&
+                        adoption_fence.Begin({monitor_root}, {"namespace"});
+    } catch (const std::exception&) {
+      // The optional journal cannot prevent the ordinary validation path.
+    }
+    if (trace && delta && !ordinary)
+      trace->monitor_begin_seconds = GetMonotonicTime() - monitor_start;
+    vpath_graph::Owner vpath_draft;
+    if (ordinary && delta)
+      vpath_draft.Prepare();
+    const double converter_start = trace ? GetMonotonicTime() : 0;
+    const pid_t child = fork();
+    if (child < 0)
+      return 2;
+    if (!child) {
+      adoption_fence.DisownAfterFork();
+      setpgid(0, 0);
+#ifdef __linux__
+      prctl(PR_SET_PDEATHSIG, SIGTERM);
+      if (getppid() != supervisor)
+        _exit(2);
+#endif
+      for (int sig : {SIGHUP, SIGINT, SIGTERM, SIGPIPE})
+        signal(sig, SIG_DFL);
+      sigprocmask(SIG_SETMASK, &previous, nullptr);
+      int null = open("/dev/null", O_RDONLY);
+      if (null < 0 || dup2(null, STDIN_FILENO) < 0 ||
+          dup2(fileno(output.get()), STDOUT_FILENO) < 0 ||
+          dup2(fileno(errors.get()), STDERR_FILENO) < 0)
+        _exit(2);
+      close(null);
+      if (clearenv() != 0)
+        _exit(2);
+      umask(requested_mask);
+      for (const auto& value : exports) {
+        const auto equal = value.find('=');
+        if (setenv(value.substr(0, equal).c_str(), value.c_str() + equal + 1,
+                   1))
+          _exit(2);
+      }
+      std::vector<char*> argv;
+      for (auto& arg : arguments)
+        argv.push_back(arg.data());
+      argv.push_back(nullptr);
+      int result;
+      {
+        GenerationPublicationPhase publication_phase =
+            GenerationPublicationPhase::kNotAttempted;
+        BuildSession fresh;
+        graph_capsule::Current().ordinary_worker = ordinary;
+        if (vpath_draft.get())
+          SessionService<vpath_graph::Request>() = {vpath_base.get(),
+                                                    vpath_draft.get()};
+        if (acquire)
+          graph_capsule::Store::AcquireResident();
+        else if (update) {
+          if (!ordinary)
+            graph_capsule::Store::AcquireResident(requested_base);
+          EnableGenerationPublicationReceipt();
+        }
+        if (diagnostic_channel) {
+          // Keep a marker for Main entry if a fatal child exit removes its
+          // chance to report the final publication phase.
+          ObserveGenerationPublication(&publication_phase);
+          CapsuleWorkerDiagnosticMarker(diagnostic_channel.get(), 'm');
+        }
+        const char* role = update ? "update" : acquire ? "acquire" : "request";
+        result =
+            RunMain(argv.size() - 1, argv.data(),
+                    {role, supervisor, trace ? trace->request : 0, ordinary});
+        if (diagnostic_channel) {
+          CapsuleWorkerDiagnosticMarker(
+              diagnostic_channel.get(),
+              publication_phase == GenerationPublicationPhase::kActivated ? 'c'
+              : publication_phase == GenerationPublicationPhase::kAttempted
+                  ? 'a'
+                  : 'n');
+        }
+        if (!result && delta) {
+          try {
+            std::string directory, identity;
+            if (GenerationPublicationReceipt(&directory, &identity)) {
+              std::string completion, monitor_receipt;
+              try {
+                MonitorChildReceipt observed;
+                if (monitor_started &&
+                    adoption_fence.CaptureChildAfterReads(&observed))
+                  EncodeMonitorChildReceipt(observed, &monitor_receipt);
+              } catch (const std::exception&) {
+                monitor_receipt.clear();
+              }
+              AppendGraphString("worker-update-completion-v2", &completion);
+              AppendGraphString(directory, &completion);
+              AppendGraphString(identity, &completion);
+              AppendGraphString(graph_capsule::Current().resident_delta_staged
+                                    ? "staged"
+                                    : "not-staged",
+                                &completion);
+              AppendGraphString(monitor_receipt, &completion);
+              if (fwrite(completion.data(), 1, completion.size(),
+                         delta.get()) != completion.size() ||
+                  fflush(delta.get())) {
+                ftruncate(fileno(delta.get()), 0);
+              } else if (!capsule_admission::WaitAtTestBarrier(
+                             "OMKTR_WORKER_TEST_COMPLETION_BARRIER")) {
+                _exit(2);
+              }
+            }
+          } catch (const std::exception&) {
+            // Delta adoption is optional after the useful graph publication.
+            ftruncate(fileno(delta.get()), 0);
+          }
+        }
+      }
+      fflush(nullptr);
+      _exit(result);
+    }
+    setpgid(child, child);
+    build_child = child;
+    last_diagnostic_update.reset();
+    sigprocmask(SIG_SETMASK, &previous, nullptr);
+    if (build_signal)
+      kill(-child, build_signal);
+    int status;
+    struct rusage usage;
+    double cancel_started = 0;
+    for (;;) {
+      const pid_t waited = wait4(child, &status, WNOHANG, &usage);
+      if (waited == child)
+        break;
+      if (waited < 0 && errno != EINTR)
+        return 2;
+      struct pollfd control = {STDIN_FILENO, POLLHUP, 0};
+      if (poll(&control, 1, 0) < 0 && errno != EINTR)
+        build_signal = SIGTERM;
+      if (build_signal || (control.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        if (!cancel_started) {
+          cancel_started = GetMonotonicTime();
+          kill(-child, build_signal ? build_signal : SIGTERM);
+        }
+        if (GetMonotonicTime() - cancel_started > 2)
+          kill(-child, SIGKILL);
+      }
+      struct stat out_stat, err_stat;
+      if (GetMonotonicTime() - request_start > 120 ||
+          fstat(fileno(output.get()), &out_stat) != 0 ||
+          fstat(fileno(errors.get()), &err_stat) != 0 ||
+          out_stat.st_size > kOutputLimit || err_stat.st_size > kOutputLimit)
+        kill(-child, SIGKILL);
+      struct timespec pause = {0, 1000000};
+      nanosleep(&pause, nullptr);
+    }
+    build_child = 0;
+    const int child_exit =
+        WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    const bool child_succeeded = WIFEXITED(status) && child_exit == 0;
+    const double followup_start = trace ? GetMonotonicTime() : 0;
+    if (trace) {
+      trace->child = child;
+      trace->child_exit = child_exit;
+      trace->converter_wait_seconds = followup_start - converter_start;
+      trace->publication = "unobserved";
+      trace->delta_stage = ordinary ? "inapplicable" : "unobserved";
+      char marker;
+      if (diagnostic_channel &&
+          pread(fileno(diagnostic_channel.get()), &marker, 1, 0) == 1) {
+        trace->useful_converter = child;
+        if (marker == 'c')
+          trace->publication = "activated";
+        else if (marker == 'a')
+          trace->publication = "failed";
+        else if (marker == 'n')
+          trace->publication = "not-attempted";
+      }
+      if (!ordinary && (trace->publication == "failed" ||
+                        trace->publication == "not-attempted"))
+        trace->delta_stage = "not-run";
+    }
+    std::string published_generation;
+    std::string_view admission = "not-staged";
+    std::string admission_detail = ordinary ? "ordinary-no-publication" : "";
+    size_t delta_bytes = 0, delta_roots = 0, delta_values = 0, delta_atoms = 0,
+           delta_tuples = 0;
+    std::optional<GenerationSelectionFence> resident_selection;
+    bool scope_publication_unverified = false;
+    graph_capsule::TypedRetirementReceipt test_retirement;
+    if (delta) {
+      try {
+        struct stat metadata;
+        if (fstat(fileno(delta.get()), &metadata) == 0 &&
+            metadata.st_size > 0 && metadata.st_size <= 8192 &&
+            !fseek(delta.get(), 0, SEEK_SET)) {
+          std::string completion(metadata.st_size, '\0');
+          std::string_view input, schema, directory, identity, staged,
+              monitor_receipt;
+          if (fread(completion.data(), 1, completion.size(), delta.get()) ==
+              completion.size()) {
+            input = completion;
+            if (ConsumeGraphStringView(&input, &schema) &&
+                schema == "worker-update-completion-v2" &&
+                ConsumeGraphStringView(&input, &directory) &&
+                ConsumeGraphStringView(&input, &identity) &&
+                ConsumeGraphStringView(&input, &staged) &&
+                (staged == "staged" || staged == "not-staged") &&
+                ConsumeGraphStringView(&input, &monitor_receipt) &&
+                input.empty()) {
+              if (trace && !ordinary)
+                trace->delta_stage =
+                    staged == "staged" ? "staged" : "not-staged";
+              bool monitor_ok = !monitor_started;
+              bool facts_unchecked = true;
+              if (monitor_started) {
+                try {
+                  MonitorChildReceipt observed;
+                  MonitorAdoptionResult interval;
+                  // The graph completion was decoded even if the journal
+                  // receipt is unavailable and reconciliation must fall back.
+                  monitor_ok =
+                      child_succeeded &&
+                      capsule_admission::WaitAtTestBarrier(
+                          "OMKTR_WORKER_TEST_RECEIPT_BARRIER") &&
+                      DecodeMonitorChildReceipt(monitor_receipt, &observed) &&
+                      adoption_fence.FinishAfterChild(observed, {}, false,
+                                                      &interval) &&
+                      interval.ordinary_validation_required;
+                } catch (const std::exception&) {
+                  monitor_ok = false;
+                }
+                // This invalidates the complete resident fact ledger, covering
+                // both event batches even if transport or coverage failed.
+                facts_unchecked = graph_capsule::Store::ReconcileResident();
+              }
+              admission_detail = "receipt";
+              GenerationReader current;
+              std::string manifest;
+              GraphCacheIo manifest_io;
+              if (current.valid() && current.directory() == directory &&
+                  ReadGraphCache(current.directory() + "/manifest", &manifest,
+                                 nullptr, &manifest_io, 256 * 1024) &&
+                  manifest_io.file_identity == identity) {
+                published_generation = current.directory();
+                if (trace)
+                  trace->CaptureSelection(published_generation, identity);
+                admission_detail =
+                    staged == "staged" ? "strict-pin" : "stage-refused";
+                if (!child_succeeded) {
+                  admission = "refused";
+                  // Completion can identify a usable graph, but a failed
+                  // converter cannot authorize resident state or freshness.
+                  GenerationSelectionFence selection(published_generation,
+                                                     identity);
+                  if (selection.valid()) {
+                    refused = {published_generation, std::string(identity),
+                               true};
+                    admission_detail = "conversion-exit-after-publication";
+                  } else {
+                    published_generation.clear();
+                    if (trace)
+                      trace->CaptureSelection({}, {});
+                    admission_detail = "current-selection-refused";
+                  }
+                } else if (ordinary) {
+                  GenerationSelectionFence selection(published_generation,
+                                                     identity);
+                  if (staged == "not-staged" && selection.valid()) {
+                    std::string detail = "ordinary-no-resident-reseed-required";
+                    if (test_ordinary_precommit_failure) {
+                      test_ordinary_precommit_failure = false;
+                      throw std::bad_alloc();
+                    }
+                    accepted = {published_generation, std::string(identity)};
+                    refused = {};
+                    vpath_base.Commit(vpath_draft);
+                    admission = "ordinary";
+                    admission_detail.swap(detail);
+                    ++resident_revision;
+                  } else {
+                    published_generation.clear();
+                    admission = "refused";
+                    admission_detail = "ordinary-publication-not-current";
+                  }
+                } else {
+                  if (staged == "staged")
+                    admission = "refused";
+                  capsule_worker_delta::Delta decoded;
+                  std::string payload;
+                  auto owner =
+                      staged == "staged" && facts_unchecked
+                          ? CapsuleWorkerPinDelta(advice, current.directory(),
+                                                  identity, &payload)
+                          : nullptr;
+                  if (owner && !payload.empty() &&
+                      capsule_worker_delta::Decode(payload, &decoded) &&
+                      decoded.base == requested_base &&
+                      decoded.published == directory &&
+                      decoded.manifest_identity == "pending") {
+                    admission_detail = "decoded";
+                    delta_bytes = payload.size();
+                    delta_roots = decoded.roots.size();
+                    delta_values = decoded.values.size();
+                    delta_atoms = decoded.atoms.size();
+                    delta_tuples = decoded.tuples.size();
+                    if (trace && decoded.typed_target.empty()) {
+                      trace->delta_unit = "legacy-staged-roots";
+                      trace->delta_count = delta_roots;
+                    }
+                    admission = "refused";
+                    const bool post_pin = capsule_admission::WaitAtTestBarrier(
+                        "OMKTR_WORKER_TEST_PIN_BARRIER");
+                    resident_selection.emplace(published_generation, identity);
+                    if (!post_pin || !resident_selection->valid()) {
+                      admission_detail = "current-selection-refused";
+                    } else if (!decoded.typed_target.empty()) {
+                      // Reserve diagnostics before changing the resident owner.
+                      std::string adopted_detail = "typed-owner-adopted";
+                      std::string unchanged_detail = "typed-owner-current";
+                      std::shared_ptr<
+                          capsule_arena::ComponentSnapshot::Reservation>
+                          test_pressure;
+                      if (test_old_pressure)
+                        test_pressure =
+                            graph_capsule::OldOwnerBudget()->Reserve(
+                                capsule_admission::kOldOwnerLimit);
+                      const auto changed =
+                          graph_capsule::Store::AdoptTypedResidentDelta(
+                              requested_base, payload, identity, owner,
+                              test_old_accounting ? &test_retirement : nullptr);
+                      if (test_pressure && !changed)
+                        test_old_pressure = false;
+                      test_pressure.reset();
+                      if (changed) {
+                        if (trace) {
+                          trace->delta_unit = "typed-dirty-pages";
+                          trace->delta_count = *changed;
+                        }
+                        admission = *changed ? "adopted" : "unchanged";
+                        admission_detail.swap(*changed ? adopted_detail
+                                                       : unchanged_detail);
+                        if (*changed) {
+                          ++resident_revision;
+                          delta_roots = *changed;
+                        }
+                      } else {
+                        admission_detail = "typed-owner-refused";
+                      }
+                    } else if (graph_capsule::Store::AdoptResidentDelta(
+                                   requested_base, payload, std::move(owner),
+                                   &admission_detail)) {
+                      ++resident_revision;
+                      admission = "adopted";
+                    } else if (allow_ordinary &&
+                               admission_detail == "atom-scope-unsupported") {
+                      // Keep the old reader. Only the current child publication
+                      // is usable, and reconciliation must check it again.
+                      scope_publication_unverified = true;
+                      refused = {published_generation, std::string(identity)};
+                      scope_publication_unverified = false;
+                      if (trace) {
+                        try {
+                          admission_detail += ":publication-verified";
+                        } catch (const std::bad_alloc&) {
+                          // Telemetry is optional; authority is already pinned.
+                        }
+                      }
+                    }
+                  }
+                  if (monitor_started) {
+                    try {
+                      admission_detail += monitor_ok ? ":monitor-ordinary"
+                                                     : ":monitor-fallback";
+                    } catch (const std::exception&) {
+                      // Diagnostics cannot undo a committed resident update.
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (const std::exception&) {
+        // No optional admission failure may undo a published graph.
+        admission = "refused";
+        if (!child_succeeded) {
+          published_generation.clear();
+          if (trace)
+            trace->CaptureSelection({}, {});
+          admission_detail = "current-selection-refused";
+        } else if (ordinary) {
+          published_generation.clear();
+          admission_detail = "ordinary-publication-not-accepted";
+        }
+      }
+      delta.reset();
+    }
+    if (scope_publication_unverified) {
+      published_generation.clear();
+      if (trace)
+        trace->CaptureSelection({}, {});
+      admission_detail = "atom-scope-unsupported:publication-refused";
+    }
+    if (refused.directory.empty())
+      resident_selection.reset();
+    if (test_old_accounting) {
+      try {
+        admission_detail +=
+            ":test-old-owner-bytes=" +
+            std::to_string(graph_capsule::OldOwnerBudget()->retained_bytes());
+        admission_detail +=
+            ":test-retired-pages=" + std::to_string(test_retirement.pages) +
+            ":test-retired-bytes=" + std::to_string(test_retirement.bytes);
+      } catch (const std::exception&) {
+        // Test diagnostics cannot undo a resident update.
+      }
+    }
+    if (trace) {
+      trace->parent_followup_seconds = GetMonotonicTime() - followup_start;
+      if (!published_generation.empty() && !trace->manifest_identity.empty())
+        last_diagnostic_update = trace->request;
+    }
+    std::string response;
+    for (const auto& value :
+         {std::string(trace    ? "capsule-worker-response-v4"
+                      : update ? "capsule-worker-response-v3"
+                               : "capsule-worker-response-v1"),
+          std::to_string(child_exit),
+          std::to_string(GetMonotonicTime() - request_start),
+          std::to_string(usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6),
+          std::to_string(usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6),
+          std::to_string(usage.ru_maxrss)})
+      AppendGraphString(value, &response);
+    for (FILE* stream : {output.get(), errors.get()}) {
+      struct stat metadata;
+      if (fstat(fileno(stream), &metadata) != 0 || metadata.st_size < 0 ||
+          metadata.st_size > kOutputLimit || fseek(stream, 0, SEEK_SET))
+        return 2;
+      std::string bytes(metadata.st_size, '\0');
+      if (fread(bytes.data(), 1, bytes.size(), stream) != bytes.size())
+        return 2;
+      AppendGraphString(bytes, &response);
+    }
+    if (update) {
+      AppendGraphString(requested_base, &response);
+      AppendGraphString(published_generation, &response);
+      AppendGraphString(std::to_string(resident_revision), &response);
+      AppendGraphString(admission, &response);
+      for (size_t count :
+           {delta_bytes, delta_roots, delta_values, delta_atoms, delta_tuples})
+        AppendGraphString(std::to_string(count), &response);
+      AppendGraphString(admission_detail, &response);
+    }
+    if (trace)
+      trace->Append(&response);
+    if (!CapsuleWorkerFrame(response))
+      return 2;
+    if (build_signal)
+      return 128 + build_signal;
+  }
+}
+
+int main(int argc, char* argv[]) {
+  if (argc == 3 && !strcmp(argv[1], "--internal-capsule-worker"))
+    return CapsuleWorker(argv[2], false);
+  if (argc == 3 && !strcmp(argv[1], "--internal-capsule-worker-auto"))
+    return CapsuleWorker(argv[2], true);
+  BuildSession session;
+  return RunMain(argc, argv);
 }

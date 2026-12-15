@@ -1,6 +1,18 @@
 // FORK MODIFICATION NOTICE (2026)
+// Unwind iterative graph visits in scope order on errors.
+// Borrow frame names until tracing needs an owned copy.
+// Track active references by symbol number, including export recursion.
+// Drop the write-only runtime export flag and uncalled shell joiner.
+// Expose invocation-wide target-update presence for bounded safety proof.
+// Fence prepared replay plans with evaluator lifetime identity.
+// Expose exact VPATH provider observations and validation.
+// Share checked capsule guards and compiled preparation obligations.
+// Admit prepared commands only before targets with no pending scope updates.
+// Initialize evaluation phases for restored runtime recipe evaluators.
 // Own invocation state and publish coherent generations with typed freshness.
+// Reuse VPATH results only within the same valid filesystem snapshot.
 // Expose scoped lookup observation for successful runtime recipe identities.
+// Bound recursive export expansion and retain recipe-local export-all state.
 // Own replaced recipe-time target bindings until dependent scopes expire.
 // Track and validate incremental evaluation, include proofs and imported Ninja
 // graphs. Changed by the Openmktr fork, maintained by Rihards Paps and Haralds
@@ -29,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stack>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -43,6 +56,8 @@ class IncrementalEvaluator;
 class Rule;
 class Var;
 class Vars;
+struct ObservationRecord;
+struct ObservationBlock;
 
 class IncludeGraph;
 
@@ -63,9 +78,7 @@ enum FrameType {
 class Frame {
  public:
   // for the top-level Makefile
-  Frame(FrameType type, Frame* parent, Loc loc, const std::string& name);
-
-  ~Frame();
+  Frame(FrameType type, Frame* parent, Loc loc, std::string_view name);
 
   FrameType Type() const { return type_; }
   Frame* Parent() const { return parent_; }
@@ -104,6 +117,16 @@ class ScopedFrame {
   Frame* frame_;
 };
 
+// Containers need not destroy their elements in LIFO order. A failed visit
+// must still pop evaluator frames and restore nested variable scopes in order.
+template <class T, class Storage = std::vector<T>>
+struct ScopedVisitStack final : std::stack<T, Storage> {
+  ~ScopedVisitStack() {
+    while (!this->empty())
+      this->pop();
+  }
+};
+
 class IncludeGraphNode {
   friend IncludeGraph;
 
@@ -136,6 +159,8 @@ class Evaluator {
  public:
   Evaluator();
   ~Evaluator();
+  // A weak identity fences request-local plans across evaluator destruction.
+  std::weak_ptr<const void> ReplayLifetime() const { return replay_lifetime_; }
 
   IncrementalEvaluator* incremental_evaluator() { return incremental_.get(); }
   bool Start();
@@ -160,8 +185,18 @@ class Evaluator {
   };
 
   const std::vector<Vpath>& vpaths() const { return vpaths_; }
+  uint64_t vpath_revision() const { return vpath_revision_; }
   void RefreshVpath();
   std::string ResolveVpath(Symbol target) const;
+  const std::string& VpathProviderCatalogue() const;
+  bool CurrentProviderObservation(
+      std::string_view lexical,
+      std::string_view expected_context,
+      ObservationRecord* current,
+      bool record_regen = false,
+      std::shared_ptr<const ObservationBlock>* ordered_reads = nullptr) const;
+  bool ProviderObservationCurrent(const ObservationRecord& observation,
+                                  bool record_regen = false) const;
 
   struct MissingInclude {
     std::string filename;
@@ -176,11 +211,10 @@ class Evaluator {
   }
   void EvalExport(const ExportStmt* stmt);
 
-  Var* LookupVarForEval(Symbol name);
+  void EvalReference(Symbol name, std::string* out);
   Var* LookupVar(Symbol name);
   // For target specific variables.
   Var* LookupVarInCurrentScope(Symbol name);
-  void VarEvalComplete(Symbol name);
 
   // Equivalent to LookupVar, but doesn't mark as used.
   Var* PeekVar(Symbol name);
@@ -200,14 +234,31 @@ class Evaluator {
   }
   const std::unordered_map<Symbol, bool>& exports() const { return exports_; }
   uint64_t recipe_snapshot_epoch() const { return recipe_snapshot_epoch_; }
+  bool CanSummarizePreparedOperations() const;
+  bool PreparedReadSetSeen(const void* owner,
+                           const void* scope,
+                           const void* read_set);
   void set_recipe_reads(std::unordered_set<Symbol>* reads) {
     recipe_reads_ = reads;
   }
   void RestoreRecipeExport(Symbol name, bool exported) {
     exports_[name] = exported;
-    runtime_recipe_exports_ = true;
   }
-  bool runtime_recipe_exports() const { return runtime_recipe_exports_; }
+  bool BeginExport(Symbol name) {
+    const size_t index = name.val();
+    return (index >= symbols_for_eval_.size() || !symbols_for_eval_[index]) &&
+           exporting_.insert(name).second;
+  }
+  void EndExport(Symbol name) { exporting_.erase(name); }
+  bool recipe_export_all() const { return recipe_export_all_; }
+  void set_recipe_export_all(bool value) { recipe_export_all_ = value; }
+  bool export_all_variables() const { return export_all_variables_; }
+  const std::unordered_set<Symbol>& cancelled_inherited_exports() const {
+    return cancelled_inherited_exports_;
+  }
+  void RestoreCancelledInheritedExport(Symbol name) {
+    cancelled_inherited_exports_.insert(name);
+  }
 
   void PrintIncludeStack();
   void Error(const std::string& msg);
@@ -218,6 +269,12 @@ class Evaluator {
 
   void set_current_scope(Vars* v) { current_scope_ = v; }
   void ApplyRecipeTargetUpdates(Symbol target);
+  bool HasRecipeTargetUpdates(Symbol target) const {
+    return recipe_target_updates_.count(target) != 0;
+  }
+  bool HasAnyRecipeTargetUpdates() const {
+    return !recipe_target_updates_.empty();
+  }
   Vars* current_scope() const { return current_scope_; }
 
   bool avoid_io() const { return avoid_io_; }
@@ -237,14 +294,13 @@ class Evaluator {
   void IncrementEvalDepth() { eval_depth_++; }
   void DecrementEvalDepth() { eval_depth_--; }
 
-  ScopedFrame Enter(FrameType frame_type, const std::string& name, Loc loc);
+  ScopedFrame Enter(FrameType frame_type, std::string_view name, Loc loc);
   Frame* CurrentFrame() const {
     return stack_.empty() ? nullptr : stack_.back();
   };
 
   std::string GetShell();
   std::string GetShellFlag();
-  std::string GetShellAndFlag();
 
   // Parse the current value of .KATI_ALLOW_RULES
   RulesAllowed GetAllowRules();
@@ -300,13 +356,17 @@ class Evaluator {
                               const RuleStmt* stmt,
                               const std::string_view& lhs_string,
                               size_t separator_pos);
+  void SetExport(Symbol name, bool exported);
 
   std::unordered_map<Symbol, Vars*> rule_vars_;
   std::vector<Symbol> rule_vars_order_;
   std::vector<const Rule*> rules_;
   std::unordered_map<Symbol, bool> exports_;
-  std::set<Symbol> symbols_for_eval_;
+  std::unordered_set<Symbol> cancelled_inherited_exports_;
+  bool export_all_variables_ = false;
+  std::vector<bool> symbols_for_eval_;
 
+  std::shared_ptr<const void> replay_lifetime_ = std::make_shared<const int>(0);
   std::unique_ptr<IncrementalEvaluator> incremental_;
   std::vector<std::unique_ptr<Var>> retired_recipe_variables_;
   std::unordered_map<Symbol, std::unordered_map<Symbol, Var*>>
@@ -315,8 +375,9 @@ class Evaluator {
   Vars* current_scope_;
 
   Loc loc_;
-  bool is_bootstrap_;
-  bool is_commandline_;
+  // Runtime recipe helpers do not run the main bootstrap/command-line phases.
+  bool is_bootstrap_ = false;
+  bool is_commandline_ = false;
 
   bool trace_;
   std::vector<Frame*> stack_;
@@ -332,6 +393,17 @@ class Evaluator {
   std::vector<MissingInclude> missing_includes_;
   std::vector<std::string> included_makefiles_;
   std::vector<Vpath> vpaths_;
+  uint64_t vpath_revision_ = 0;
+  mutable uint64_t vpath_catalogue_revision_ = 0;
+  mutable bool vpath_catalogue_valid_ = false;
+  mutable std::string vpath_catalogue_;
+  mutable uint64_t vpath_resolution_token_ = 0;
+  mutable size_t vpath_resolution_bytes_ = 0;
+  mutable std::unordered_map<Symbol, std::string> vpath_resolutions_;
+  void InvalidateVpathResolutions();
+  std::string ResolveVpathUncached(std::string_view target,
+                                   bool record_regen = true,
+                                   bool* validation_ok = nullptr) const;
 
   bool avoid_io_;
   // This value tracks the nest level of make expressions. For
@@ -344,6 +416,7 @@ class Evaluator {
   std::vector<std::string> delayed_output_commands_;
 
   Symbol posix_sym_;
+  Symbol export_all_sym_;
   bool is_posix_;
 
   void* stack_addr_;
@@ -358,8 +431,11 @@ class Evaluator {
 
   bool is_evaluating_command_ = false;
   uint64_t recipe_snapshot_epoch_ = 0;
+  std::set<std::tuple<const void*, const void*, const void*, uint64_t>>
+      prepared_read_sets_;
   std::unordered_set<Symbol>* recipe_reads_ = nullptr;
-  bool runtime_recipe_exports_ = false;
+  std::unordered_set<Symbol> exporting_;
+  bool recipe_export_all_ = false;
 };
 
 #endif  // EVAL_H_

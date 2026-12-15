@@ -1,15 +1,19 @@
+// Fork change (2026): always check persisted cache data on read.
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "graph_optimization.h"
+#include "stats.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,11 +30,6 @@
 
 namespace {
 constexpr size_t kMaxCacheSize = 64 * 1024 * 1024;
-// Evaluated Makefiles can produce large, but valid, immutable graph objects
-// (for example, a runtime recipe context containing many exported variables).
-// Keep a larger explicit bound for those objects while retaining the smaller
-// limit for graph stamps and other compact caches.
-constexpr size_t kMaxGraphPayloadSize = 256 * 1024 * 1024;
 constexpr size_t kMaxGraphCacheFileSize = kMaxGraphPayloadSize + 128;
 struct ObjectPublication {
   GraphObjectBatch* batch = nullptr;
@@ -61,32 +60,31 @@ void SealObject(const std::string& path) {
     ERROR("cannot seal immutable graph object: %s", path.c_str());
 }
 
+constexpr uint64_t kGraphHashSeed = UINT64_C(14695981039346656037);
+
+uint64_t ExtendGraphHash(std::string_view value, uint64_t hash) {
+  // This checksum detects damaged local cache records. It is not an identity
+  // proof: users of hash-selected entries also compare the complete key.
+  for (unsigned char c : value) {
+    hash ^= c;
+    hash *= UINT64_C(1099511628211);
+  }
+  return hash;
+}
+
 bool StampChecksum(FILE* stream, size_t length, uint64_t* checksum) {
   if (fseek(stream, sizeof(double), SEEK_SET) != 0)
     return false;
-  uint64_t hash = UINT64_C(14695981039346656037);
+  uint64_t hash = kGraphHashSeed;
   char buffer[65536];
   while (length) {
     const size_t size = std::min(length, sizeof(buffer));
     if (fread(buffer, 1, size, stream) != size)
       return false;
-    for (size_t i = 0; i < size; ++i) {
-      hash ^= static_cast<unsigned char>(buffer[i]);
-      hash *= UINT64_C(1099511628211);
-    }
+    hash = ExtendGraphHash({buffer, size}, hash);
     length -= size;
   }
   *checksum = hash;
-  return true;
-}
-
-bool WriteAll(int fd, std::string_view data) {
-  while (!data.empty()) {
-    ssize_t n = HANDLE_EINTR(write(fd, data.data(), data.size()));
-    if (n <= 0)
-      return false;
-    data.remove_prefix(n);
-  }
   return true;
 }
 
@@ -118,22 +116,25 @@ int SameBytes(int first, int second) {
 }
 }  // namespace
 
-std::string GraphDigest(std::string_view value) {
-  // This checksum detects damaged local cache records. It is not an identity
-  // proof: users of hash-selected entries also compare the complete key.
-  uint64_t hash = UINT64_C(14695981039346656037);
-  for (unsigned char c : value) {
-    hash ^= c;
-    hash *= UINT64_C(1099511628211);
+bool WriteGraphBytes(int fd, std::string_view data) {
+  while (!data.empty()) {
+    ssize_t n = HANDLE_EINTR(write(fd, data.data(), data.size()));
+    if (n <= 0) {
+      if (!n)
+        errno = EIO;
+      return false;
+    }
+    data.remove_prefix(n);
   }
-  return std::to_string(hash);
+  return true;
 }
 
-void AppendGraphString(std::string_view value, std::string* data) {
-  const uint64_t length = value.size();
-  for (int shift = 0; shift < 64; shift += 8)
-    data->push_back(static_cast<char>(length >> shift));
-  data->append(value);
+uint64_t GraphHash(std::string_view value) {
+  return ExtendGraphHash(value, kGraphHashSeed);
+}
+
+std::string GraphDigest(std::string_view value) {
+  return std::to_string(GraphHash(value));
 }
 
 bool ConsumeGraphString(std::string_view* data, std::string* value) {
@@ -159,52 +160,122 @@ bool ConsumeGraphStringView(std::string_view* data, std::string_view* value) {
   return true;
 }
 
-bool ReadGraphCache(const std::string& path,
-                    std::string* payload,
-                    bool* sealed) {
-  if (sealed)
-    *sealed = false;
-  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-  if (fd < 0)
+GraphCacheReader::GraphCacheReader(const char* path)
+    : fd_(open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) {
+  if (fd() >= 0 && (fstat(fd(), &before_) != 0 || !S_ISREG(before_.st_mode) ||
+                    before_.st_size < 0))
+    close(fd_.release());
+}
+
+bool GraphCacheReader::Read(char* data, size_t size, GraphCacheIo* io) {
+  if (size > remaining_)
     return false;
-  struct stat st;
-  bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-               static_cast<uint64_t>(st.st_size) <= kMaxGraphCacheFileSize;
-  size_t remaining = valid ? static_cast<size_t>(st.st_size) : 0;
-  auto read_all = [&](char* data, size_t length) {
-    if (length > remaining)
+  remaining_ -= size;
+  while (size) {
+    const ssize_t count = HANDLE_EINTR(read(fd(), data, size));
+    if (count <= 0)
       return false;
-    remaining -= length;
-    while (length) {
-      ssize_t n = HANDLE_EINTR(read(fd, data, length));
-      if (n <= 0)
-        return false;
-      data += n;
-      length -= n;
-    }
+    if (io)
+      io->read_bytes += count;
+    data += count;
+    size -= static_cast<size_t>(count);
+  }
+  return true;
+}
+
+bool GraphCacheReader::ReadHeader(size_t limit, GraphCacheIo* io) {
+  if (fd() < 0 || static_cast<uint64_t>(before_.st_size) > limit + 128)
+    return false;
+  remaining_ = static_cast<size_t>(before_.st_size);
+  auto length = [&](size_t maximum, size_t* result) {
+    unsigned char bytes[8];
+    if (!Read(reinterpret_cast<char*>(bytes), sizeof(bytes), io))
+      return false;
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i)
+      value |= uint64_t(bytes[i]) << (8 * i);
+    if (value > maximum || value > remaining_)
+      return false;
+    *result = static_cast<size_t>(value);
     return true;
   };
-  auto read_string = [&](std::string* value, size_t limit) {
-    unsigned char header[8];
-    if (!read_all(reinterpret_cast<char*>(header), sizeof(header)))
+  size_t n;
+  char magic[12];
+  return length(sizeof(magic), &n) && Read(magic, n, io) &&
+         std::string_view(magic, n) == "OMKTR_GRAPH1" &&
+         length(sizeof(checksum_), &checksum_size_) &&
+         Read(checksum_, checksum_size_, io) && length(limit, &size_) &&
+         size_ == remaining_;
+}
+
+bool GraphCacheReader::Checksum(std::string_view payload) const {
+  char text[32];
+  const auto end = std::to_chars(text, text + sizeof(text), GraphHash(payload));
+  return end.ec == std::errc{} &&
+         std::string_view(text, end.ptr - text) ==
+             std::string_view(checksum_, checksum_size_);
+}
+
+bool GraphCacheReader::ReadPayload(char* data, GraphCacheIo* io) {
+  if (!Read(data, size_, io) || remaining_)
+    return false;
+  if (io)
+    io->checksum_bytes += size_;
+  return Checksum({data, size_});
+}
+
+bool GraphCacheReader::MatchesFile(std::string_view expected, bool raw) {
+  if (!raw)
+    return ReadHeader(expected.size()) && MatchesPayload(expected);
+  if (fd() < 0 || static_cast<uint64_t>(before_.st_size) != expected.size())
+    return false;
+  remaining_ = expected.size();
+  return MatchesBytes(expected);
+}
+
+bool GraphCacheReader::MatchesPayload(std::string_view expected) {
+  return expected.size() == size_ && MatchesBytes(expected) &&
+         Checksum(expected);
+}
+
+bool GraphCacheReader::MatchesBytes(std::string_view expected) {
+  char buffer[4096];
+  while (remaining_) {
+    const size_t n = std::min(sizeof(buffer), remaining_);
+    const size_t offset = expected.size() - remaining_;
+    if (!Read(buffer, n, nullptr) ||
+        memcmp(buffer, expected.data() + offset, n))
       return false;
-    uint64_t length = 0;
-    for (size_t i = 0; i < sizeof(header); ++i)
-      length |= static_cast<uint64_t>(header[i]) << (8 * i);
-    if (length > remaining || length > limit)
-      return false;
-    value->resize(length);
-    return read_all(value->data(), value->size());
-  };
-  std::string magic, checksum;
-  valid = valid && read_string(&magic, 12) && magic == "OMKTR_GRAPH1" &&
-          read_string(&checksum, 64) &&
-          read_string(payload, kMaxGraphPayloadSize) && remaining == 0 &&
-          checksum == GraphDigest(*payload);
-  close(fd);
-  if (valid && sealed)
-    *sealed = (st.st_mode & 07777) == 0400;
-  return valid;
+  }
+  return true;
+}
+
+bool ReadGraphCache(const std::string& path,
+                    std::string* payload,
+                    bool* sealed,
+                    GraphCacheIo* io,
+                    size_t max_payload) {
+  max_payload = std::min(max_payload, kMaxGraphPayloadSize);
+  if (io)
+    io->file_identity.clear();
+  if (sealed)
+    *sealed = false;
+  GraphCacheReader reader(path.c_str());
+  if (!reader.ReadHeader(max_payload, io))
+    return false;
+  payload->resize(reader.size());
+  if (!reader.ReadPayload(payload->data(), io))
+    return false;
+  if (io) {
+    struct stat after;
+    if (fstat(reader.fd(), &after) == 0 &&
+        GetFileIdentityFromStat(reader.before()) ==
+            GetFileIdentityFromStat(after))
+      io->file_identity = GetFileIdentityFromStat(after);
+  }
+  if (sealed)
+    *sealed = (reader.before().st_mode & 07777) == 0400;
+  return true;
 }
 
 bool SealGraphStamp(FILE* stream) {
@@ -262,24 +333,116 @@ FILE* OpenGraphStamp(const std::string& path, bool writable) {
   return stream;
 }
 
-bool WriteGraphCache(const std::string& path, std::string_view payload) {
+std::string EncodeGraphCache(std::string_view payload,
+                             std::string_view digest) {
   std::string bytes;
   AppendGraphString("OMKTR_GRAPH1", &bytes);
-  AppendGraphString(GraphDigest(payload), &bytes);
+  AppendGraphString(digest, &bytes);
   AppendGraphString(payload, &bytes);
-  if (bytes.size() > kMaxGraphCacheFileSize)
-    return false;
+  return bytes;
+}
+
+namespace {
+size_t WriteFrame(int fd,
+                  const std::string_view* pieces,
+                  size_t count,
+                  GraphCacheIo* io) {
+  uint64_t hash = kGraphHashSeed;
+  size_t length = 0;
+  for (size_t i = 0; i < count; ++i) {
+    length += pieces[i].size();
+    hash = ExtendGraphHash(pieces[i], hash);
+  }
+  if (io)
+    io->checksum_bytes += length;
+  constexpr std::string_view magic = "OMKTR_GRAPH1";
+  char header[128];
+  StoreGraphUint64(magic.size(), header);
+  memcpy(header + 8, magic.data(), magic.size());
+  char* digits = header + 16 + magic.size();
+  const auto end = std::to_chars(digits, header + sizeof(header) - 8, hash);
+  if (end.ec != std::errc{})
+    return 0;
+  StoreGraphUint64(end.ptr - digits, digits - 8);
+  StoreGraphUint64(length, end.ptr);
+  const std::string_view prefix(header, end.ptr + 8 - header);
+  if (length > kMaxGraphCacheFileSize - prefix.size())
+    return 0;
+  auto piece = [&](size_t i) { return i ? pieces[i - 1] : prefix; };
+  size_t index = 0, offset = 0;
+  while (index <= count) {
+    // POSIX guarantees at least 16 iovecs.
+    struct iovec batch[16];
+    size_t used = 0;
+    for (size_t i = index; i <= count && used < 16; ++i) {
+      const auto bytes = piece(i).substr(i == index ? offset : 0);
+      if (!bytes.empty())
+        batch[used++] = {const_cast<char*>(bytes.data()), bytes.size()};
+    }
+    if (!used)
+      break;
+    ssize_t written = HANDLE_EINTR(writev(fd, batch, used));
+    if (written <= 0)
+      return 0;
+    if (io)
+      io->written_bytes += written;
+    size_t consumed = written;
+    while (index <= count) {
+      const size_t available = piece(index).size() - offset;
+      if (consumed < available) {
+        offset += consumed;
+        break;
+      }
+      consumed -= available;
+      ++index;
+      offset = 0;
+      if (!consumed)
+        break;
+    }
+  }
+  return prefix.size() + length;
+}
+
+bool WriteCacheFile(const std::string& path,
+                    const std::string_view* pieces,
+                    size_t count,
+                    GraphCacheIo* io) {
   std::string temporary = path + ".tmp.XXXXXX";
   int fd = mkstemp(temporary.data());
   if (fd < 0)
     return false;
-  bool ok = WriteAll(fd, bytes);
+  bool ok = WriteFrame(fd, pieces, count, io) != 0;
   if (close(fd) != 0)
     ok = false;
   if (ok)
     ok = rename(temporary.c_str(), path.c_str()) == 0;
   unlink(temporary.c_str());
   return ok;
+}
+
+}  // namespace
+
+size_t WriteGraphCacheFrame(int fd, std::string_view payload) {
+  return payload.size() <= kMaxGraphCacheFileSize
+             ? WriteFrame(fd, &payload, 1, nullptr)
+             : 0;
+}
+
+bool WriteGraphCache(const std::string& path, std::string_view payload) {
+  return payload.size() <= kMaxGraphCacheFileSize &&
+         WriteCacheFile(path, &payload, 1, nullptr);
+}
+
+bool WriteGraphCacheParts(const std::string& path,
+                          const std::vector<std::string_view>& pieces,
+                          GraphCacheIo* io) {
+  size_t length = 0;
+  for (std::string_view piece : pieces) {
+    if (piece.size() > kMaxGraphPayloadSize - length)
+      return false;
+    length += piece.size();
+  }
+  return WriteCacheFile(path, pieces.data(), pieces.size(), io);
 }
 
 GraphObjectBatch::GraphObjectBatch(bool sync_payloads)
@@ -335,6 +498,33 @@ void SyncGraphObjectDirectory(const std::string& path) {
     SyncObjectPath(path, true);
 }
 
+std::string PublishRepeatedGraphObject(const std::string& prefix,
+                                       std::string_view payload) {
+  if (payload.size() > 64 * 1024)
+    return PublishGraphObject(prefix + GraphDigest(payload), payload);
+
+  struct Encoding {
+    std::string digest, frame;
+    size_t size = 0;
+  };
+  auto& last = SessionService<Encoding>();
+  // The payload is the final field. Never reuse a digest for different
+  // bytes, even if only a late export or a scoped binding changed.
+  if (!last.frame.empty() && last.size == payload.size() &&
+      std::string_view(last.frame).substr(last.frame.size() - last.size) ==
+          payload) {
+    RecordStatCounter("recipe.definition_encoding_hits");
+    RecordStatCounter("recipe.definition_encoding_bytes", payload.size());
+  } else {
+    auto digest = GraphDigest(payload);
+    auto frame = EncodeGraphCache(payload, digest);
+    last = {std::move(digest), std::move(frame), payload.size()};
+  }
+  // Compare even the header and checksum on disk. The raw publisher uses
+  // the same collision order, no-follow reads and durability barrier.
+  return PublishGraphObject(prefix + last.digest, last.frame, true);
+}
+
 std::string PublishGraphObject(const std::string& base,
                                std::string_view payload,
                                bool raw) {
@@ -344,34 +534,12 @@ std::string PublishGraphObject(const std::string& base,
     return path;
   };
   bool sealed = false;
-  auto read = [&](const std::string& path, std::string* bytes) {
-    sealed = false;
-    if (!raw)
-      return ReadGraphCache(path, bytes, &sealed);
-    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
+  auto matches = [&](const std::string& path) {
+    GraphCacheReader reader(path.c_str());
+    if (!reader.MatchesFile(payload, raw))
       return false;
-    struct stat metadata;
-    bool ok = fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
-              metadata.st_size >= 0 &&
-              metadata.st_size <= static_cast<off_t>(kMaxGraphPayloadSize);
-    if (ok) {
-      bytes->resize(metadata.st_size);
-      size_t offset = 0;
-      while (offset < bytes->size()) {
-        ssize_t count = HANDLE_EINTR(
-            ::read(fd, bytes->data() + offset, bytes->size() - offset));
-        if (count <= 0) {
-          ok = false;
-          break;
-        }
-        offset += count;
-      }
-    }
-    close(fd);
-    if (ok)
-      sealed = (metadata.st_mode & 07777) == 0400;
-    return ok;
+    sealed = (reader.before().st_mode & 07777) == 0400;
+    return true;
   };
   if (payload.size() > kMaxGraphPayloadSize)
     ERROR(
@@ -381,8 +549,7 @@ std::string PublishGraphObject(const std::string& base,
   for (size_t collision = 0; collision < 1024; ++collision) {
     const std::string path =
         base + (collision ? "." + std::to_string(collision) : "");
-    std::string previous;
-    if (read(path, &previous) && previous == payload) {
+    if (matches(path)) {
       if (!temporary.empty())
         unlink(temporary.c_str());
       return finish(path, sealed);
@@ -397,10 +564,11 @@ std::string PublishGraphObject(const std::string& base,
       int fd = mkstemp(temporary.data());
       if (fd < 0)
         break;
-      bool written = !raw || WriteAll(fd, payload);
+      bool written = raw ? WriteGraphBytes(fd, payload)
+                         : WriteGraphCacheFrame(fd, payload) != 0;
       if (close(fd) != 0)
         written = false;
-      if (!written || (!raw && !WriteGraphCache(temporary, payload)))
+      if (!written)
         break;
     }
     if (link(temporary.c_str(), path.c_str()) == 0) {
@@ -410,7 +578,7 @@ std::string PublishGraphObject(const std::string& base,
     if (errno != EEXIST)
       break;
     // A concurrent publisher may have installed these exact bytes.
-    if (read(path, &previous) && previous == payload) {
+    if (matches(path)) {
       unlink(temporary.c_str());
       return finish(path, sealed);
     }

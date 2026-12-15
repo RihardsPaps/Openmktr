@@ -21,18 +21,23 @@ ReadyQueueStats RunReadyQueue(const std::vector<ReadyTask>& tasks,
   if (tasks.empty())
     return stats;
   jobs = std::max(size_t{1}, std::min(jobs, tasks.size()));
-  std::vector<size_t> remaining;
+  std::vector<size_t> remaining(tasks.size());
   std::vector<std::vector<size_t>> dependents(tasks.size());
   std::deque<size_t> ready;
   for (size_t id = 0; id < tasks.size(); ++id) {
-    remaining.push_back(tasks[id].dependencies.size());
-    if (!remaining.back())
-      ready.push_back(id);
     for (size_t dependency : tasks[id].dependencies) {
       if (dependency >= tasks.size())
         throw std::logic_error("invalid task dependency");
-      dependents[dependency].push_back(id);
+      // Each task contributes all its edges together. Repeated inputs and
+      // grouped outputs need just one completion per producer.
+      auto& consumers = dependents[dependency];
+      if (!consumers.empty() && consumers.back() == id)
+        continue;
+      consumers.push_back(id);
+      ++remaining[id];
     }
+    if (!remaining[id])
+      ready.push_back(id);
   }
 
   // One shared coordinator owns readiness. A completing participant updates

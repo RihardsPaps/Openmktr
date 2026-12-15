@@ -566,6 +566,35 @@ class Architecture(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "result").read_text(), "retained")
 
+    def test_implicit_resolution_rechecks_existence_in_ninja(self):
+        self.write("all: result.o\n%.o: %.generated\n\t@cp $< $@\n"
+                   "%.generated: %.source\n\t@cp $< $@\n")
+        source = self.root / "result.source"
+        source.write_text("from source")
+
+        def generate():
+            self.run_tool("--ninja", "--stats_json=stats.jsonl", "all")
+            records = (self.root / "stats.jsonl").read_text().splitlines()
+            return json.loads(records[-1])["counters"]
+
+        def execute():
+            return subprocess.run(["ninja", "-j4", "all"], cwd=self.root,
+                                  capture_output=True, text=True, timeout=20)
+
+        self.assertGreater(generate().get("resolution_misses", 0), 0)
+        self.assertGreater(generate().get("resolution_hits", 0), 0)
+        source.unlink()
+        self.assertGreater(generate().get("resolution_misses", 0), 0)
+        missing = execute()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("result.o", missing.stderr)
+        self.assertFalse((self.root / "result.o").exists())
+        (self.root / "result.generated").write_text("new intermediate")
+        self.assertGreater(generate().get("resolution_misses", 0), 0)
+        built = execute()
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertEqual((self.root / "result.o").read_text(), "new intermediate")
+
     def test_implicit_resolution_revalidates_positive_and_negative_witnesses(self):
         self.write(".INTERMEDIATE: result.generated\nall: result.o\n"
                    "%.o: %.generated\n\t@cp $< $@\n"

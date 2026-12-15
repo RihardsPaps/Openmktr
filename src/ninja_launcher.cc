@@ -6,16 +6,6 @@
 #include "log.h"
 #include "strutil.h"
 
-namespace {
-bool Identifier(const std::string& name) {
-  return !name.empty() &&
-         name.find_first_not_of(
-             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-             "_") == std::string::npos &&
-         (name.front() < '0' || name.front() > '9');
-}
-}  // namespace
-
 std::string NinjaLaunchPlan::Encode() const {
   std::string bytes;
   AppendGraphString("ninja-launch-v1", &bytes);
@@ -55,7 +45,7 @@ bool NinjaLaunchPlan::Decode(const std::string& bytes) {
   while (!data.empty()) {
     std::string kind, name, value;
     if (exports.size() + unsets.size() >= 65536 || !take(&kind) ||
-        !take(&name) || !take(&value) || !Identifier(name))
+        !take(&name) || !take(&value) || !IsShellIdentifier(name))
       return false;
     if (kind == "set")
       exports.emplace_back(std::move(name), std::move(value));

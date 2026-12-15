@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Scan bounded words and lines without reading beyond a borrowed view.
+// Share word substitution and match once for empty replacements.
+// Share shell quoting, identifier checks and recursive command recognition.
+// Share rule comment scanning and borrow input while parsing.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed pattern matching, build execution, evaluation, and portability.
@@ -37,8 +41,8 @@ class WordScanner {
     }
 
     const std::string_view* in;
-    int s;
-    int i;
+    size_t s;
+    size_t i;
   };
 
   explicit WordScanner(std::string_view in);
@@ -64,7 +68,7 @@ class WordWriter {
 };
 
 template <class String>
-inline std::string JoinStrings(std::vector<String> v, const char* sep) {
+inline std::string JoinStrings(const std::vector<String>& v, const char* sep) {
   std::string r;
   for (std::string_view s : v) {
     if (!r.empty()) {
@@ -108,9 +112,13 @@ class Pattern {
                       std::string_view subst,
                       std::string* out) const;
 
- private:
-  bool MatchImpl(std::string_view str) const;
+  enum class Substitution { Patsubst, Reference };
+  void SubstituteWords(std::string_view text,
+                       std::string_view subst,
+                       Substitution form,
+                       std::string* out) const;
 
+ private:
   std::string_view pat_;
   size_t percent_index_;
 };
@@ -146,12 +154,12 @@ std::string_view TrimLeadingCurdir(std::string_view s);
 
 void FormatForCommandSubstitution(std::string* s);
 
-std::string SortWordsInString(std::string_view s);
+std::string_view StripRuleComment(std::string_view line);
 
 std::string ConcatDir(std::string_view b, std::string_view n);
 
-std::string EchoEscape(const std::string& str);
-
+std::string ShellQuote(std::string_view value);
+bool IsShellIdentifier(std::string_view name);
 void EscapeShell(std::string* s);
 
 bool IsInteger(std::string_view s);

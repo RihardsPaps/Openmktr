@@ -11,7 +11,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-KATI = ROOT / "omktr"
+KATI = Path(os.environ.get("OMKTR_BINARY", ROOT / "omktr")).absolute()
 CASES = ROOT / "testcase"
 GOLDEN = Path(__file__).with_name("golden.json")
 KNOWN_CRASHES = Path(__file__).with_name("known_crashes.json")

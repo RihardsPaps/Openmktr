@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Remove unused validations and allocate deferred expression storage on demand.
 // Own invocation state and publish coherent generations with typed freshness.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
@@ -24,7 +25,7 @@
 #ifndef RULE_H_
 #define RULE_H_
 
-#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -70,21 +71,20 @@ class Rule : public SessionAllocated<Rule> {
   std::vector<Symbol> order_only_inputs;
   std::vector<Symbol> output_patterns;
   std::vector<std::vector<Symbol>> wait_groups;
-  std::vector<Symbol> validations;
   bool is_double_colon;
   bool is_suffix_rule;
   bool secondary_expansion;
   bool has_wait;
   std::string secondary_prerequisites;
-  // Parsed expression trees are immutable; evaluation remains per target
-  // because the variable scope and automatic variables differ per node.
-  mutable std::unordered_map<std::string, Value*> secondary_exprs;
   std::vector<Value*> cmds;
   Loc loc;
   int cmd_lineno;
 
  private:
-  void Error(const std::string& msg) { ERROR_LOC(loc, "%s", msg.c_str()); }
+  // Parsed expression trees are immutable; evaluation remains per target
+  // because the variable scope and automatic variables differ per node.
+  using SecondaryExpressions = std::unordered_map<std::string, Value*>;
+  mutable std::shared_ptr<SecondaryExpressions> secondary_exprs_;
 };
 
 #endif  // RULE_H_

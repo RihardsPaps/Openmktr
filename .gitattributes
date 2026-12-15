@@ -15,3 +15,6 @@ testcase/crlf_after_directive.mk -text
 # Keep reference package constraints usable in Windows Docker build contexts.
 *.lock text eol=lf
 Dockerfile.frontend text eol=lf
+
+# Keep the reviewed native-helper source hash stable across Windows checkouts.
+/validation/usage_forwarder.c text eol=lf

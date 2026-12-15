@@ -82,6 +82,16 @@ class NinjaJobserver(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual((cwd / "result").read_text(), "expected|7\n")
 
+    def test_output_spool_preserves_binary_tail(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            payload = bytes(range(256)) * 4097 + b"tail"
+            Path(cwd, "input").write_bytes(payload)
+            Path(cwd, "Makefile").write_text("all:\n\t@cat input\n")
+            result = subprocess.run([str(KATI), "-j1", "--output-sync=target", "all"],
+                                    cwd=cwd, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, payload)
+
     def test_output_spool_failure_reaps_child_and_returns_token(self):
         with tempfile.TemporaryDirectory(prefix="omktr-output-failure-") as temp:
             cwd = Path(temp)

@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "resolved_on": "2026-11-05",
+  "resolved_on": "2026-12-15",
   "policy": "Current stable distribution packages; exact reference package set; stable CI action commits",
   "reference": {
     "image": "docker.io/chimeralinux/chimera@sha256:29102d7e12a1f464707d7aba19ce53e652d277861838ed4129178d0655444b1a",
     "platform": "linux/amd64",
     "repository": "https://repo.chimera-linux.org/current/main",
     "packages": "tools/chimera-packages.lock",
-    "llvm": "22.1.8-r0",
+    "llvm": "23.1.7-r0",
     "ninja": "1.13.2-r0",
-    "python": "3.14.6-r1",
-    "musl": "1.2.6-r3"
+    "python": "3.14.11-r0",
+    "musl": "1.2.6-r6"
   },
   "compatibility_images": {
     "alpine": "alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a",

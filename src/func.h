@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Classify incremental evaluation once in the built-in function table.
+// Share immediate shell expansion, captured environments and ordered replay.
+// Preserve captured Make environments and ordered validation effects.
 // Own invocation state and publish coherent generations with typed freshness.
 // Invalidate native filesystem query epochs after ordered effects.
 // Changed by the Openmktr fork, maintained by Rihards Paps and Haralds Paps.
@@ -35,10 +38,13 @@ struct FuncInfo {
   void (*func)(const std::vector<Value*>& args, Evaluator* ev, std::string* s);
   int arity;
   int min_arity;
+  // Tracked functions are pure or record their own native observations.
+  enum class Replay { Barrier, Tracked, FullOnly, Candidate };
+  Replay replay = Replay::Barrier;
   // For all parameters.
-  bool trim_space;
+  bool trim_space = false;
   // Only for the first parameter.
-  bool trim_right_space_1st;
+  bool trim_right_space_1st = false;
 };
 
 const FuncInfo* GetFuncInfo(std::string_view name);
@@ -52,6 +58,9 @@ enum struct CommandOp {
   READ_MISSING,
   WRITE,
   APPEND,
+  GLOB,
+  REALPATH,
+  EVAL_BARRIER,
 };
 
 struct CommandResult : public SessionAllocated<CommandResult> {
@@ -59,6 +68,9 @@ struct CommandResult : public SessionAllocated<CommandResult> {
   std::string shell;
   std::string shellflag;
   std::string cmd;
+  std::vector<std::string> environment;
+  std::vector<std::string> unset_environment;
+  std::string environment_observations;
   std::unique_ptr<FindCommand> find;
   std::string result;
   int status = 0;
@@ -67,17 +79,31 @@ struct CommandResult : public SessionAllocated<CommandResult> {
 
 const std::vector<CommandResult*>& GetShellCommandResults();
 void ResetValidatedShellResults();
+bool HasValidatedEvaluationPrefix();
 void RememberValidatedShellResult(const std::string& shell,
                                   const std::string& shellflag,
                                   const std::string& command,
+                                  const std::vector<std::string>& environment,
+                                  const std::vector<std::string>& unsets,
                                   const std::string& result,
-                                  int status);
-bool ReuseValidatedShellResult(const std::string& shell,
-                               const std::string& shellflag,
-                               const std::string& command,
-                               std::string* result,
-                               int* status);
+                                  int status,
+                                  const std::string& native_packet = {});
+void RememberValidatedFileEffect(CommandOp op,
+                                 const std::string& filename,
+                                 const std::string& text);
+void RememberValidatedQuery(CommandOp op,
+                            const std::string& input,
+                            const std::string& result);
+bool ReuseValidatedQuery(CommandOp op,
+                         const std::string& input,
+                         std::string* result);
 void InvalidateEvaluationFilesystemQueries();
+void RecordNativeGlob(Evaluator* evaluator,
+                      const std::string& pattern,
+                      const std::vector<std::string>& matches);
+void RecordNativeRealpath(Evaluator* evaluator,
+                          const std::string& path,
+                          const std::string& result);
 void ReplayNativeFileRead(Evaluator* evaluator,
                           const std::string& filename,
                           bool missing);

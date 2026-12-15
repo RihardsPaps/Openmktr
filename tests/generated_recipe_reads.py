@@ -561,8 +561,9 @@ else:
                                         env=env, capture_output=True,
                                         text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # Bare unexport defines an absent name as an empty file variable.
                 self.assertEqual((root / "result").read_text(),
-                                 ("undefined" if value is None else "environment") +
+                                 ("file" if value is None else "environment") +
                                  ":" + (value or "") + ":ready")
 
     def test_missing_intermediate_chain_keeps_current_parent(self):
@@ -830,6 +831,121 @@ else:
                     (root / "vars.mk").write_text("WORD = " + word + "\n")
                     build()
                     self.assertEqual((root / "result").read_text(), word + ":ready")
+
+    def test_observed_definition_keeps_origin_flavor_and_target_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed").write_text("ready")
+            (root / "Makefile").write_text(
+                "unexport READ_IDENTITY_VALUE\ninclude vars.mk\nselected = reader\n"
+                "reader = $(origin READ_IDENTITY_VALUE):$(flavor READ_IDENTITY_VALUE):"
+                "$(READ_IDENTITY_VALUE):$(shell cat seed)\n"
+                "all: result\nresult: seed\n"
+                "\t@printf '%s' '$(call $(selected))' > $@; printf x >> calls\n")
+            cases = (
+                ("READ_IDENTITY_VALUE := same\n", None, (), "file:simple"),
+                ("READ_IDENTITY_VALUE = same\n", None, (), "file:recursive"),
+                ("", "same", (), "environment:recursive"),
+                ("", None, ("READ_IDENTITY_VALUE=same",), "command line:recursive"),
+                ("result: READ_IDENTITY_VALUE := same\n", None, (), "file:simple"),
+            )
+            for index, (definition, inherited, assignments, identity) in enumerate(cases):
+                with self.subTest(identity=identity, definition=definition):
+                    env = dict(os.environ)
+                    env.pop("READ_IDENTITY_VALUE", None)
+                    env.pop("MAKEFLAGS", None)
+                    env.pop("MAKEOVERRIDES", None)
+                    if inherited is not None:
+                        env["READ_IDENTITY_VALUE"] = inherited
+                    command = [str(BINARY), "build", "--graph_optimizations=aggressive",
+                               *assignments, "all"]
+                    for unrelated in ("first", "second"):
+                        (root / "vars.mk").write_text(
+                            definition + "UNRELATED = " + unrelated + "\n")
+                        built = subprocess.run(command, cwd=root, env=env,
+                                               capture_output=True, text=True, timeout=20)
+                        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                        self.assertEqual((root / "result").read_text(), identity + ":same:ready")
+                        self.assertEqual((root / "calls").read_text(), "x" * (index + 1))
+                        if unrelated == "first":
+                            stamp = (root / "result").stat().st_mtime_ns
+                        else:
+                            self.assertEqual((root / "result").stat().st_mtime_ns, stamp)
+
+    def test_malformed_nested_observed_definition_rebuilds_and_recovers(self):
+        import struct
+
+        def fields(data):
+            result = []
+            offset = 0
+            while offset < len(data):
+                self.assertGreaterEqual(len(data) - offset, 8, "truncated field length")
+                length = struct.unpack_from("<Q", data, offset)[0]
+                offset += 8
+                self.assertLessEqual(length, len(data) - offset, "field exceeds record")
+                result.append(data[offset:offset + length])
+                offset += length
+            return result
+
+        def pack(values):
+            return b"".join(struct.pack("<Q", len(value)) + value for value in values)
+
+        def cache(payload):
+            checksum = 14695981039346656037
+            for byte in payload:
+                checksum = ((checksum ^ byte) * 1099511628211) & ((1 << 64) - 1)
+            return pack([b"OMKTR_GRAPH1", str(checksum).encode(), payload])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed").write_text("ready")
+            (root / "vars.mk").write_text("UNRELATED = initial\n")
+            (root / "Makefile").write_text(
+                "include vars.mk\nREAD_IDENTITY_VALUE := same\nselected = reader\n"
+                "reader = $(READ_IDENTITY_VALUE):$(shell cat seed)\n"
+                "all: result\nresult: seed\n"
+                "\t@printf '%s' '$(call $(selected))' > $@; printf x >> calls\n")
+            command = [str(BINARY), "build", "--graph_optimizations=aggressive", "all"]
+
+            def build(calls):
+                built = subprocess.run(command, cwd=root, capture_output=True,
+                                       text=True, timeout=20)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assertEqual((root / "result").read_text(), "same:ready")
+                self.assertEqual((root / "calls").read_text(), "x" * calls)
+
+            build(1)
+            for iteration, mutation in enumerate(("oversized-length", "trailing-byte"), 2):
+                with self.subTest(mutation=mutation):
+                    observations = list((root / ".openmktr").glob(".kati_runtime-reads-*"))
+                    self.assertEqual(len(observations), 1)
+                    observation = observations[0]
+                    wrapper = fields(observation.read_bytes())
+                    self.assertEqual(len(wrapper), 3)
+                    self.assertEqual(wrapper[0], b"OMKTR_GRAPH1")
+                    record = fields(wrapper[2])
+                    self.assertEqual(len(record), 7)
+                    self.assertEqual(record[2], b"runtime-reads-v1")
+                    definitions = fields(record[6])
+                    self.assertEqual(len(definitions) % 2, 0)
+                    matches = [i for i in range(0, len(definitions), 2)
+                               if definitions[i] == b"READ_IDENTITY_VALUE"]
+                    self.assertEqual(len(matches), 1)
+                    expected_index = matches[0] + 1
+                    expected = definitions[expected_index]
+                    self.assertEqual(len(fields(expected)), 5)
+                    definitions[expected_index] = (
+                        struct.pack("<Q", (1 << 64) - 1) + expected[8:]
+                        if mutation == "oversized-length" else expected + b"\x00")
+                    record[6] = pack(definitions)
+                    observation.chmod(0o600)
+                    observation.write_bytes(cache(pack(record)))
+                    (root / "vars.mk").write_text("UNRELATED = " + mutation + "\n")
+                    build(iteration)
+                    stamp = (root / "result").stat().st_mtime_ns
+                    (root / "vars.mk").write_text("UNRELATED = recovered-" + mutation + "\n")
+                    build(iteration)
+                    self.assertEqual((root / "result").stat().st_mtime_ns, stamp)
 
     def test_large_script_guard_settles_without_touching_output(self):
         with tempfile.TemporaryDirectory() as tmp:

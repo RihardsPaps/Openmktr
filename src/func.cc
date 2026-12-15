@@ -1,10 +1,19 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share replay metadata with dispatch and allocate call bindings together.
+// Share paired built-ins, file writes and diagnostic setup.
+// Share immediate shell expansion, captured environments and ordered replay.
+// Remove the old compile-time find comparison harness.
+// Count typed content observations already captured by file evaluation.
 // Keep deferred recipe diagnostics from invalidating Makefile evaluation.
-// Own invocation state and publish coherent generations with typed freshness.
-// Separate runtime services and preserve scoped resource ownership.
+// Give shell functions an isolated Make environment with export recursion
+// guards. Retain exported shell environments and consume validated effects once
+// on replay. Replay ordered native queries with their original observations and
+// values. Own invocation state and publish coherent generations with typed
+// freshness. Separate runtime services and preserve scoped resource ownership.
 // Emit deferred diagnostics with a fixed POSIX printf format.
 // Queue recipe file writes as effects while preserving their empty Make value.
 // Track file identities and derived call/foreach bindings for state replay.
+// Record exact bounded content for native file reads.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed pattern substitution, build execution, evaluation, and portability.
@@ -49,10 +58,13 @@
 #include <cerrno>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 
+#include "command.h"
 #include "eval.h"
+#include "fact_stats.h"
 #include "file_cache.h"
 #include "fileutil.h"
 #include "find.h"
@@ -131,19 +143,8 @@ void PatsubstFunc(const std::vector<Value*>& args,
   const std::string&& pat_str = args[0]->Eval(ev);
   const std::string&& repl = args[1]->Eval(ev);
   const std::string&& str = args[2]->Eval(ev);
-  WordWriter ww(s);
-  Pattern pat(pat_str);
-  const bool remove_matches =
-      repl.empty() && pat_str.find('%') != std::string::npos;
-  for (std::string_view tok : WordScanner(str)) {
-    // An empty pattern replacement removes the word and its separator.
-    // Literal substitutions and empty stems in nonempty replacements retain
-    // their separators, as in GNU make.
-    if (remove_matches && pat.Match(tok))
-      continue;
-    ww.MaybeAddSeparator();
-    pat.AppendSubst(tok, repl, s);
-  }
+  Pattern(pat_str).SubstituteWords(str, repl, Pattern::Substitution::Patsubst,
+                                   s);
 }
 
 void StripFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
@@ -184,45 +185,21 @@ void FindstringFunc(const std::vector<Value*>& args,
     s->append(find);
 }
 
+template <bool exclude>
 void FilterFunc(const std::vector<Value*>& args,
                 Evaluator* ev,
                 std::string* s) {
   const std::string&& pat_buf = args[0]->Eval(ev);
   const std::string&& text = args[1]->Eval(ev);
   std::vector<Pattern> pats;
-  for (std::string_view pat : WordScanner(pat_buf)) {
-    pats.push_back(Pattern(pat));
-  }
+  for (auto pat : WordScanner(pat_buf))
+    pats.emplace_back(pat);
   WordWriter ww(s);
-  for (std::string_view tok : WordScanner(text)) {
-    for (const Pattern& pat : pats) {
-      if (pat.Match(tok)) {
-        ww.Write(tok);
-        break;
-      }
-    }
-  }
-}
-
-void FilterOutFunc(const std::vector<Value*>& args,
-                   Evaluator* ev,
-                   std::string* s) {
-  const std::string&& pat_buf = args[0]->Eval(ev);
-  const std::string&& text = args[1]->Eval(ev);
-  std::vector<Pattern> pats;
-  for (std::string_view pat : WordScanner(pat_buf)) {
-    pats.push_back(Pattern(pat));
-  }
-  WordWriter ww(s);
-  for (std::string_view tok : WordScanner(text)) {
-    bool matched = false;
-    for (const Pattern& pat : pats) {
-      if (pat.Match(tok)) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched)
+  for (auto tok : WordScanner(text)) {
+    const bool matched =
+        std::any_of(pats.begin(), pats.end(),
+                    [&](const Pattern& pat) { return pat.Match(tok); });
+    if (matched != exclude)
       ww.Write(tok);
   }
 }
@@ -231,11 +208,9 @@ void SortFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   std::string list;
   args[0]->Eval(ev, &list);
   COLLECT_STATS("func sort time");
-  // TODO(hamaji): Probably we could use a faster string-specific sort
-  // algorithm.
   std::vector<std::string_view> toks;
   WordScanner(list).Split(&toks);
-  stable_sort(toks.begin(), toks.end());
+  std::sort(toks.begin(), toks.end());
   WordWriter ww(s);
   std::string_view prev;
   for (std::string_view tok : toks) {
@@ -306,8 +281,9 @@ void WordlistFunc(const std::vector<Value*>& args,
   int i = 0;
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(text)) {
-    i++;
-    if (si <= i && i <= ei) {
+    if (++i > ei)
+      break;
+    if (si <= i) {
       ww.Write(tok);
     }
   }
@@ -316,12 +292,10 @@ void WordlistFunc(const std::vector<Value*>& args,
 void WordsFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   const std::string&& text = args[0]->Eval(ev);
   WordScanner ws(text);
-  int n = 0;
+  size_t n = 0;
   for (auto iter = ws.begin(); iter != ws.end(); ++iter)
-    n++;
-  char buf[32];
-  sprintf(buf, "%d", n);
-  *s += buf;
+    ++n;
+  *s += std::to_string(n);
 }
 
 void FirstwordFunc(const std::vector<Value*>& args,
@@ -374,7 +348,23 @@ void WildcardFunc(const std::vector<Value*>& args,
   // do not need to check avoid_io here.
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(pat)) {
-    const auto& files = Glob(tok);
+    std::vector<std::string> files;
+    std::string packed;
+    if (ReuseValidatedQuery(CommandOp::GLOB, std::string(tok), &packed)) {
+      std::string_view entries(packed);
+      while (!entries.empty()) {
+        files.emplace_back();
+        if (!ConsumeGraphString(&entries, &files.back()))
+          ERROR("invalid validated wildcard result");
+      }
+      ObservationRecord observation{ObservationKind::Glob, {std::string(tok)}};
+      observation.fields.insert(observation.fields.end(), files.begin(),
+                                files.end());
+      ObservationLog::Record(std::move(observation));
+    } else {
+      files = Glob(tok);
+    }
+    RecordNativeGlob(ev, std::string(tok), files);
     if (ev->incremental_evaluator()->Observing()) {
       ObservationRecord observation{ObservationKind::Glob, {std::string(tok)}};
       observation.fields.insert(observation.fields.end(), files.begin(),
@@ -432,27 +422,14 @@ void BasenameFunc(const std::vector<Value*>& args,
   }
 }
 
-void AddsuffixFunc(const std::vector<Value*>& args,
-                   Evaluator* ev,
-                   std::string* s) {
-  const std::string&& suf = args[0]->Eval(ev);
-  const std::string&& text = args[1]->Eval(ev);
+template <bool prefix>
+void AffixFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
+  const std::string affix = args[0]->Eval(ev);
+  const std::string text = args[1]->Eval(ev);
   WordWriter ww(s);
-  for (std::string_view tok : WordScanner(text)) {
-    ww.Write(tok);
-    *s += suf;
-  }
-}
-
-void AddprefixFunc(const std::vector<Value*>& args,
-                   Evaluator* ev,
-                   std::string* s) {
-  const std::string&& pre = args[0]->Eval(ev);
-  const std::string&& text = args[1]->Eval(ev);
-  WordWriter ww(s);
-  for (std::string_view tok : WordScanner(text)) {
-    ww.Write(pre);
-    s->append(tok);
+  for (auto word : WordScanner(text)) {
+    ww.Write(prefix ? std::string_view(affix) : word);
+    s->append(prefix ? word : std::string_view(affix));
   }
 }
 
@@ -473,9 +450,15 @@ void RealpathFunc(const std::vector<Value*>& args,
   std::string path;
   for (std::string_view tok : WordScanner(text)) {
     path.assign(tok);
-    char buf[PATH_MAX];
-    if (realpath(path.c_str(), buf))
-      ww.Write(buf);
+    std::string result;
+    if (!ReuseValidatedQuery(CommandOp::REALPATH, path, &result)) {
+      char buf[PATH_MAX];
+      if (realpath(path.c_str(), buf))
+        result = buf;
+    }
+    RecordNativeRealpath(ev, path, result);
+    if (!result.empty())
+      ww.Write(result);
   }
 }
 
@@ -558,8 +541,6 @@ void EvalFunc(const std::vector<Value*>& args, Evaluator* ev, std::string*) {
   }
 }
 
-// #define TEST_FIND_EMULATOR
-
 // A hack for Android build. We need to evaluate things like $((3+4))
 // when we emit ninja file, because the result of such expressions
 // will be passed to other make functions.
@@ -573,108 +554,90 @@ static bool HasNoIoInShellScript(const std::string& cmd) {
   return false;
 }
 
-void InvalidateFilesystemQueriesImpl() {
-  InvalidateFileObservations();
-  InvalidateGlobCache();
-  if (FindEmulator::Get())
-    FindEmulator::Get()->InvalidateCache();
-}
-
-static int ShellFuncImpl(Evaluator* ev,
-                         const std::string& shell,
-                         const std::string& shellflag,
-                         const std::string& cmd,
-                         const Loc& loc,
-                         std::string* s,
-                         FindCommand** fc,
-                         std::string* observed_packet = nullptr) {
-  LOG("ShellFunc: %s", cmd.c_str());
-
-  int validated_status;
-  if (ReuseValidatedShellResult(shell, shellflag, cmd, s, &validated_status)) {
-    ev->incremental_evaluator()->Effect();
-    InvalidateFilesystemQueriesImpl();
-    return validated_status;
-  }
-
-#ifdef TEST_FIND_EMULATOR
-  bool need_check = false;
-  string out2;
-#endif
-  if (FindEmulator::Get()) {
-    *fc = new FindCommand();
-    if ((*fc)->Parse(cmd)) {
-      if (observed_packet && ev->incremental_evaluator()->Observing()) {
-        std::unique_ptr<FindCommand> fresh;
-        if (QueryNativeFind(cmd, observed_packet) &&
-            DecodeNativeFind(cmd, *observed_packet, s, &fresh)) {
-          delete *fc;
-          *fc = fresh.release();
-          return 0;
-        }
-        observed_packet->clear();
-        ev->incremental_evaluator()->Effect();
-        FindEmulator::Get()->InvalidateCache();
-      }
-#ifdef TEST_FIND_EMULATOR
-      if (FindEmulator::Get()->HandleFind(cmd, **fc, loc, &out2)) {
-        need_check = true;
-      }
-#else
-      if (FindEmulator::Get()->HandleFind(cmd, **fc, loc, s)) {
-        return 0;
-      }
-#endif
-    }
-    delete *fc;
-    *fc = NULL;
-  }
-
-  COLLECT_STATS_WITH_SLOW_REPORT("func shell time", cmd.c_str());
-  ev->incremental_evaluator()->Effect();
-  int status = RunCommand(shell, shellflag, cmd, RedirectStderr::NONE, s);
-  InvalidateFilesystemQueriesImpl();
-  FormatForCommandSubstitution(s);
-
-#ifdef TEST_FIND_EMULATOR
-  if (need_check) {
-    if (*s != out2) {
-      ERROR("FindEmulator is broken: %s\n%s\nvs\n%s", cmd.c_str(), s->c_str(),
-            out2.c_str());
-    }
-  }
-#endif
-
-  if (WIFEXITED(status)) {
-    return WEXITSTATUS(status);
-  }
-  return 1;
-}
-
 struct CommandResults {
   std::vector<CommandResult*> values;
 };
 #define g_command_results (SessionService<CommandResults>().values)
 
+void RecordEvaluationBarrier(Evaluator* ev, const std::string& command) {
+  ResetValidatedShellResults();
+  CommandResult* result = new CommandResult();
+  result->op = CommandOp::EVAL_BARRIER;
+  result->cmd = command;
+  result->loc = ev->loc();
+  g_command_results.push_back(result);
+}
+
 struct ValidatedShellResult {
+  std::string key;
   std::string result;
-  int status;
+  int status = 0;
+  std::string native_packet;
 };
 struct ValidatedShellResults {
-  std::unordered_map<std::string, std::vector<ValidatedShellResult>> values;
-  std::unordered_map<std::string, size_t> cursors;
+  std::vector<ValidatedShellResult> effects;
+  size_t cursor = 0;
 };
 
-namespace {
 std::string ShellResultKey(const std::string& shell,
                            const std::string& shellflag,
-                           const std::string& command) {
+                           const std::string& command,
+                           const std::vector<std::string>& environment,
+                           const std::vector<std::string>& unsets) {
   std::string key;
-  for (const auto& field : {shell, shellflag, command})
-    AppendGraphString(field, &key);
+  AppendGraphString("shell", &key);
+  AppendGraphString(shell, &key);
+  AppendGraphString(shellflag, &key);
+  AppendGraphString(command, &key);
+  for (const auto* entries : {&environment, &unsets}) {
+    std::string fields;
+    for (const std::string& entry : *entries)
+      AppendGraphString(entry, &fields);
+    AppendGraphString(fields, &key);
+  }
   return key;
 }
-}  // namespace
+
+std::string FileEffectKey(CommandOp op,
+                          const std::string& filename,
+                          const std::string& text) {
+  std::string key;
+  AppendGraphString("file", &key);
+  AppendGraphString(std::to_string(static_cast<int>(op)), &key);
+  AppendGraphString(filename, &key);
+  AppendGraphString(text, &key);
+  return key;
+}
+
+std::string QueryKey(CommandOp op, const std::string& input) {
+  std::string key;
+  if (op == CommandOp::READ_MISSING)
+    op = CommandOp::READ;
+  AppendGraphString("query", &key);
+  AppendGraphString(std::to_string(static_cast<int>(op)), &key);
+  AppendGraphString(input, &key);
+  return key;
+}
+
+// Build keys only when regeneration supplied a validated prefix. A mismatch
+// invalidates its entire tail, including other kinds of effects.
+template <class Key>
+ValidatedShellResult* TakeValidatedEffect(Key key) {
+  auto& cache = SessionService<ValidatedShellResults>();
+  if (cache.cursor >= cache.effects.size())
+    return nullptr;
+  if (cache.effects[cache.cursor].key != key()) {
+    ResetValidatedShellResults();
+    return nullptr;
+  }
+  return &cache.effects[cache.cursor++];
+}
+
+bool ReuseValidatedFileEffect(CommandOp op,
+                              const std::string& filename,
+                              const std::string& text) {
+  return TakeValidatedEffect([&] { return FileEffectKey(op, filename, text); });
+}
 
 bool ShouldStoreCommandResult(std::string_view cmd) {
   // We really just want to ignore this one, or remove BUILD_DATETIME from
@@ -701,113 +664,133 @@ void ObserveNativeFind(Evaluator* ev,
                        const std::string& packet) {
   if (packet.empty())
     return;
+  ObservationLog::Record(
+      {ObservationKind::NativeFind, {shell, shellflag, command, packet}});
   std::string record;
-  for (const auto& field :
-       {std::string("find"), shell, shellflag, command, packet})
-    AppendGraphString(field, &record);
+  AppendGraphString("find", &record);
+  AppendGraphString(shell, &record);
+  AppendGraphString(shellflag, &record);
+  AppendGraphString(command, &record);
+  AppendGraphString(packet, &record);
   ev->incremental_evaluator()->Observe(std::move(record));
 }
 
-void ShellFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
-  std::string cmd = args[0]->Eval(ev);
-  if (ev->avoid_io() && !HasNoIoInShellScript(cmd)) {
-    if (TrimSpace(cmd) == "cat /dev/null") {
-      return;
-    }
-
-    if (ev->eval_depth() > 0) {
-      // A nested shell result is part of make-language evaluation.  It must
-      // be available before the surrounding function or variable reference
-      // can be expanded (for example, $(STAGE$(shell ...)_TFLAGS)).  A
-      // deferred shell substitution would only be valid as a recipe token
-      // and cannot determine the outer make construct.  Evaluate this class
-      // of shell command while generating the graph and retain its result so
-      // the normal Kati regeneration machinery can track it.
-      std::string out;
-      std::string packet;
-      FindCommand* fc = NULL;
-      int returnCode = ShellFuncImpl(ev, ev->GetShell(), ev->GetShellFlag(),
-                                     cmd, ev->loc(), &out, &fc, &packet);
-      ObserveNativeFind(ev, ev->GetShell(), ev->GetShellFlag(), cmd, packet);
-      if (ShouldStoreCommandResult(cmd)) {
-        CommandResult* cr = new CommandResult();
-        cr->op = (fc == NULL) ? CommandOp::SHELL : CommandOp::FIND;
-        cr->shell = ev->GetShell();
-        cr->shellflag = ev->GetShellFlag();
-        cr->cmd = cmd;
-        cr->find.reset(fc);
-        cr->result = out;
-        cr->status = returnCode;
-        cr->loc = ev->loc();
-        g_command_results.push_back(cr);
+int RunShell(Evaluator* ev,
+             CommandResult& cr,
+             bool tracked,
+             std::string* packet) {
+  if (!tracked) {
+    RecordEvaluationBarrier(ev, cr.cmd);
+  } else if (packet) {
+    if (auto* saved = TakeValidatedEffect([&] {
+          return ShellResultKey(cr.shell, cr.shellflag, cr.cmd, cr.environment,
+                                cr.unset_environment);
+        })) {
+      cr.result = std::move(saved->result);
+      if (!saved->native_packet.empty()) {
+        *packet = std::move(saved->native_packet);
+        std::string checked;
+        if (!DecodeNativeFind(cr.cmd, *packet, &checked, &cr.find) ||
+            checked != cr.result)
+          ERROR("invalid validated native find result");
       } else {
-        delete fc;
+        ev->incremental_evaluator()->Effect();
+        InvalidateEvaluationFilesystemQueries();
       }
-      *s += out;
-      ShellStatusVar::SetValue(returnCode);
-      return;
+      return saved->status;
     }
-    ev->incremental_evaluator()->Effect();
-    StripShellComment(&cmd);
-    *s += "$(";
-    *s += cmd;
-    *s += ")";
-    return;
   }
 
-  std::string shell = ev->GetShell();
-  std::string shellflag = ev->GetShellFlag();
-
-  std::string out;
-  std::string packet;
-  FindCommand* fc = NULL;
-  int returnCode =
-      ShellFuncImpl(ev, shell, shellflag, cmd, ev->loc(), &out, &fc, &packet);
-  ObserveNativeFind(ev, shell, shellflag, cmd, packet);
-  if (ShouldStoreCommandResult(cmd)) {
-    CommandResult* cr = new CommandResult();
-    cr->op = (fc == NULL) ? CommandOp::SHELL : CommandOp::FIND,
-    cr->shell = shell;
-    cr->shellflag = shellflag;
-    cr->cmd = cmd;
-    cr->find.reset(fc);
-    cr->result = out;
-    cr->status = returnCode;
-    cr->loc = ev->loc();
-    g_command_results.push_back(cr);
-  } else {
-    delete fc;
+  if (auto* emulator = FindEmulator::Get()) {
+    cr.find = std::make_unique<FindCommand>();
+    if (cr.find->Parse(cr.cmd)) {
+      if (packet && (ev->incremental_evaluator()->Observing() ||
+                     ObservationLog::Active())) {
+        if (QueryNativeFind(cr.cmd, packet) &&
+            DecodeNativeFind(cr.cmd, *packet, &cr.result, &cr.find))
+          return 0;
+        packet->clear();
+        ev->incremental_evaluator()->Effect();
+        emulator->InvalidateCache();
+      }
+      if (emulator->HandleFind(cr.cmd, *cr.find, ev->loc(), &cr.result))
+        return 0;
+    }
+    cr.find.reset();
   }
-  *s += out;
-  ShellStatusVar::SetValue(returnCode);
+
+  COLLECT_STATS_WITH_SLOW_REPORT("func shell time", cr.cmd.c_str());
+  ev->incremental_evaluator()->Effect();
+  int status = RunCommand(cr.shell, cr.shellflag, cr.cmd, RedirectStderr::NONE,
+                          &cr.result, true, {}, -1, &cr.environment,
+                          &cr.unset_environment);
+  InvalidateEvaluationFilesystemQueries();
+  FormatForCommandSubstitution(&cr.result);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
-void ShellFuncNoRerun(const std::vector<Value*>& args,
-                      Evaluator* ev,
-                      std::string* s) {
-  std::string cmd = args[0]->Eval(ev);
-  if (ev->avoid_io() && !HasNoIoInShellScript(cmd)) {
-    // In the regular ShellFunc, if it sees a $(shell) inside of a rule when in
-    // ninja mode, the shell command will just be written to the ninja file
-    // instead of run directly by kati. So it already has the benefits of not
-    // rerunning every time kati is invoked.
-    ERROR_LOC(ev->loc(),
-              "KATI_shell_no_rerun provides no benefit over regular $(shell) "
-              "inside of a rule.",
-              cmd.c_str());
-    return;
+template <bool rerun>
+void ShellFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
+  CommandResult cr;
+  cr.cmd = args[0]->Eval(ev);
+  if (ev->avoid_io() && !HasNoIoInShellScript(cr.cmd)) {
+    if (!rerun) {
+      ERROR_LOC(ev->loc(),
+                "KATI_shell_no_rerun provides no benefit over regular $(shell) "
+                "inside of a rule.");
+      return;
+    }
+    if (TrimSpace(cr.cmd) == "cat /dev/null")
+      return;
+    // Only a top-level recipe token can be deferred. Nested results can
+    // determine the surrounding variable name or function arguments.
+    if (ev->eval_depth() == 0) {
+      ev->incremental_evaluator()->Effect();
+      StripShellComment(&cr.cmd);
+      *s += "$(";
+      *s += cr.cmd;
+      *s += ")";
+      return;
+    }
   }
 
-  std::string shell = ev->GetShell();
-  std::string shellflag = ev->GetShellFlag();
+  cr.shell = ev->GetShell();
+  cr.shellflag = ev->GetShellFlag();
+  LOG("ShellFunc: %s", cr.cmd.c_str());
+  const bool tracked = rerun && ShouldStoreCommandResult(cr.cmd);
+  // Nested environment effects must precede reuse of this command, even
+  // when find is emulated or the result is already known.
+  {
+    ObservationLog observations;
+    GetMakeEnvironment(ev, false, &cr.environment, &cr.unset_environment);
+    if (tracked) {
+      auto* record = &cr.environment_observations;
+      AppendGraphString("shell-environment-observations-v1", record);
+      AppendGraphString(observations.valid() ? "1" : "0", record);
+      if (observations.valid())
+        for (const auto& observation : observations.records())
+          AppendGraphString(observation.Encode(), record);
+    }
+  }
+  std::string packet;
+  cr.status = RunShell(ev, cr, tracked, rerun ? &packet : nullptr);
+  ObserveNativeFind(ev, cr.shell, cr.shellflag, cr.cmd, packet);
+  *s += cr.result;
+  ShellStatusVar::SetValue(cr.status);
+  if (tracked) {
+    cr.op = cr.find ? CommandOp::FIND : CommandOp::SHELL;
+    cr.loc = ev->loc();
+    g_command_results.push_back(new CommandResult(std::move(cr)));
+  }
+}
 
-  std::string out;
-  FindCommand* fc = NULL;
-  int returnCode =
-      ShellFuncImpl(ev, shell, shellflag, cmd, ev->loc(), &out, &fc);
-  delete fc;
-  *s += out;
-  ShellStatusVar::SetValue(returnCode);
+Var* DiagnosticBinding(Evaluator* ev, Symbol sym) {
+  Var* v = ev->PeekVar(sym);
+  if (!v->IsDefined()) {
+    v = new SimpleVar(VarOrigin::FILE, ev->CurrentFrame(), ev->loc());
+    sym.SetGlobalVar(v, false, nullptr);
+  }
+  return v;
 }
 
 void VarVisibilityFunc(const std::vector<Value*>& args,
@@ -854,13 +837,7 @@ void VarVisibilityFunc(const std::vector<Value*>& args,
   }
 
   Symbol sym = Intern(arg);
-  Var* v = ev->PeekVar(sym);
-  // If variable is not defined, create an empty variable.
-  if (!v->IsDefined()) {
-    v = new SimpleVar(VarOrigin::FILE, ev->CurrentFrame(), ev->loc());
-    sym.SetGlobalVar(v, false, nullptr);
-  }
-  v->SetVisibilityPrefix(prefixes, sym.c_str());
+  DiagnosticBinding(ev, sym)->SetVisibilityPrefix(prefixes, sym.c_str());
 }
 
 void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
@@ -878,46 +855,38 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     KATI_WARN_LOC(ev->loc(), "*warning*: undefined user function: %s",
                   func_sym.c_str());
   }
-  std::vector<std::unique_ptr<SimpleVar>> av;
-  for (size_t i = 1; i < args.size(); i++) {
-    av.emplace_back(std::make_unique<SimpleVar>(
-        args[i]->Eval(ev), VarOrigin::AUTOMATIC, nullptr, Loc()));
-  }
-  std::vector<std::unique_ptr<ScopedGlobalVar>> sv;
-  std::vector<std::unique_ptr<EvaluationLocalBinding>> local_bindings;
+  // Expand all arguments before installing any binding. An outer call can
+  // require extra blank slots, so each address must survive vector growth.
+  struct Argument {
+    explicit Argument(std::string text)
+        : value(std::move(text), VarOrigin::AUTOMATIC, nullptr, Loc()) {}
+    SimpleVar value;
+    std::optional<EvaluationLocalBinding> local;
+    std::optional<ScopedGlobalVar> global;
+  };
+  std::vector<std::unique_ptr<Argument>> arguments;
+  arguments.reserve(args.size() - 1);
+  for (size_t i = 1; i < args.size(); ++i)
+    arguments.push_back(std::make_unique<Argument>(args[i]->Eval(ev)));
+
   // $(0) names the function being called. Forwarding wrappers use it to
   // select another function, and nested calls must restore the outer name.
-  SimpleVar called_name(std::string(func_sym.str()), VarOrigin::AUTOMATIC,
-                        nullptr, Loc());
-  local_bindings.emplace_back(
-      new EvaluationLocalBinding(ev, "0", &called_name));
+  SimpleVar called_name(func_sym.str(), VarOrigin::AUTOMATIC, nullptr, Loc());
+  EvaluationLocalBinding local_name(ev, "0", &called_name);
   ScopedGlobalVar zero(tmpvar_names[0], &called_name);
   for (size_t i = 1;; i++) {
-    std::string s;
-    Symbol tmpvar_name_sym;
-    if (i < sizeof(tmpvar_names) / sizeof(tmpvar_names[0])) {
-      tmpvar_name_sym = tmpvar_names[i];
-    } else {
-      s = StringPrintf("%d", i);
-      tmpvar_name_sym = Intern(s);
-    }
-    if (i < args.size()) {
-      local_bindings.emplace_back(new EvaluationLocalBinding(
-          ev, tmpvar_name_sym.str(), av[i - 1].get()));
-      sv.emplace_back(new ScopedGlobalVar(tmpvar_name_sym, av[i - 1].get()));
-    } else {
-      // We need to blank further automatic vars
-      Var* v = ev->LookupVar(tmpvar_name_sym);
-      if (!v->IsDefined())
+    const Symbol name = i < std::size(tmpvar_names) ? tmpvar_names[i]
+                                                    : Intern(std::to_string(i));
+    if (i >= args.size()) {
+      // Blank trailing arguments of an outer call.
+      Var* v = ev->LookupVar(name);
+      if (!v->IsDefined() || v->Origin() != VarOrigin::AUTOMATIC)
         break;
-      if (v->Origin() != VarOrigin::AUTOMATIC)
-        break;
-
-      av.emplace_back(new SimpleVar("", VarOrigin::AUTOMATIC, nullptr, Loc()));
-      local_bindings.emplace_back(new EvaluationLocalBinding(
-          ev, tmpvar_name_sym.str(), av[i - 1].get()));
-      sv.emplace_back(new ScopedGlobalVar(tmpvar_name_sym, av[i - 1].get()));
+      arguments.push_back(std::make_unique<Argument>(""));
     }
+    Argument& arg = *arguments[i - 1];
+    arg.local.emplace(ev, name.str(), &arg.value);
+    arg.global.emplace(name, &arg.value);
   }
 
   ev->DecrementEvalDepth();
@@ -933,17 +902,21 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 void ForeachFunc(const std::vector<Value*>& args,
                  Evaluator* ev,
                  std::string* s) {
-  const std::string&& varname = args[0]->Eval(ev);
-  const std::string&& list = args[1]->Eval(ev);
+  const bool custom_separator = args.size() == 4;
+  const std::string varname = args[0]->Eval(ev);
+  const std::string separator = custom_separator ? args[1]->Eval(ev) : " ";
+  const std::string list = args[args.size() - 2]->Eval(ev);
   ev->DecrementEvalDepth();
   WordWriter ww(s);
-  for (std::string_view tok : WordScanner(list)) {
-    std::unique_ptr<SimpleVar> v(
-        new SimpleVar(std::string(tok), VarOrigin::AUTOMATIC, nullptr, Loc()));
-    EvaluationLocalBinding binding(ev, varname, v.get());
-    ScopedGlobalVar sv(Intern(varname), v.get());
-    ww.MaybeAddSeparator();
-    args[2]->Eval(ev, s);
+  for (auto tok : WordScanner(list)) {
+    SimpleVar v(std::string(tok), VarOrigin::AUTOMATIC, nullptr, Loc());
+    // Only ordinary foreach participates in incremental local binding replay.
+    std::optional<EvaluationLocalBinding> binding;
+    if (!custom_separator)
+      binding.emplace(ev, varname, &v);
+    ScopedGlobalVar sv(Intern(varname), &v);
+    ww.MaybeAddSeparator(separator);
+    args.back()->Eval(ev, s);
   }
   ev->IncrementEvalDepth();
 }
@@ -966,7 +939,6 @@ void LetFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   WordScanner value_words(values);
   auto value_it = value_words.begin();
   auto value_end = value_words.end();
-  std::string remainder;
   for (size_t i = 0; i < symbols.size(); ++i) {
     std::string value;
     if (value_it != value_end) {
@@ -984,8 +956,8 @@ void LetFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
         ++value_it;
       }
     }
-    vars.emplace_back(std::make_unique<SimpleVar>(value, VarOrigin::AUTOMATIC,
-                                                  nullptr, Loc()));
+    vars.emplace_back(std::make_unique<SimpleVar>(
+        std::move(value), VarOrigin::AUTOMATIC, nullptr, Loc()));
     if (ev->current_scope()) {
       scoped.emplace_back(std::make_unique<ScopedVar>(
           ev->current_scope(), symbols[i], vars.back().get()));
@@ -1020,24 +992,6 @@ void IntcmpFunc(const std::vector<Value*>& args,
   size_t branch = lhs < rhs ? 2 : lhs == rhs ? 3 : 4;
   if (branch < args.size())
     args[branch]->Eval(ev, s);
-}
-
-void ForeachWithSepFunc(const std::vector<Value*>& args,
-                        Evaluator* ev,
-                        std::string* s) {
-  const std::string&& varname = args[0]->Eval(ev);
-  const std::string&& separator = args[1]->Eval(ev);
-  const std::string&& list = args[2]->Eval(ev);
-  ev->DecrementEvalDepth();
-  WordWriter ww(s);
-  for (std::string_view tok : WordScanner(list)) {
-    std::unique_ptr<SimpleVar> v(
-        new SimpleVar(std::string(tok), VarOrigin::AUTOMATIC, nullptr, Loc()));
-    ScopedGlobalVar sv(Intern(varname), v.get());
-    ww.MaybeAddSeparator(separator);
-    args[3]->Eval(ev, s);
-  }
-  ev->IncrementEvalDepth();
 }
 
 void OriginFunc(const std::vector<Value*>& args,
@@ -1104,73 +1058,94 @@ void ErrorFunc(const std::vector<Value*>& args, Evaluator* ev, std::string*) {
 
 void ObserveNativeFile(Evaluator* ev,
                        const std::string& filename,
-                       const std::string& expected) {
-  if (!ev->incremental_evaluator()->Observing())
+                       const std::string& expected,
+                       const std::string* content = nullptr) {
+  auto* incremental = ev->incremental_evaluator();
+  if (!ObservationLog::Recording() && !incremental->Observing())
     return;
   struct stat st;
-  const bool regular_or_missing =
-      stat(filename.c_str(), &st) == 0 ? S_ISREG(st.st_mode) : errno == ENOENT;
-  if (!regular_or_missing || expected == "unreadable" ||
-      expected != GetFileIdentity(filename)) {
-    ev->incremental_evaluator()->Effect();
+  const bool present = stat(filename.c_str(), &st) == 0;
+  const bool current =
+      present ? S_ISREG(st.st_mode) && expected == GetFileIdentityFromStat(st)
+              : errno == ENOENT && expected == "missing";
+  ObservationRecord observation{ObservationKind::File, {filename, expected}};
+  if (content && current &&
+      (!present ||
+       static_cast<uint64_t>(st.st_size) <= kObservedContentLimit)) {
+    auto context = ObservationResolutionContext(filename);
+    if (!context.empty()) {
+      observation = {ObservationKind::Content,
+                     {filename, std::move(context),
+                      present ? "regular" : "missing", *content}};
+      RecordStatCounter("capsule.content.captured_reads");
+    }
+  }
+  if (content && FactCensusEnabled()) {
+    if (observation.kind == ObservationKind::Content)
+      RecordFactObservation(observation, current);
+    else
+      RecordFactObservationInContext(ObservationKind::Content, {}, {}, current);
+  }
+  ObservationLog::Record(observation);
+  if (!incremental->Observing())
+    return;
+  if (!current) {
+    incremental->Effect();
     return;
   }
-  ev->incremental_evaluator()->Observe(
-      ObservationRecord{ObservationKind::File, {filename, expected}}.Encode());
+  incremental->Observe(observation.Encode());
 }
 
 static void FileReadFunc_(Evaluator* ev,
                           const std::string& filename,
                           std::string* s,
                           bool rerun) {
-  if (rerun && ShouldStoreCommandResult(filename))
+  const bool tracked = rerun && ShouldStoreCommandResult(filename);
+  if (tracked)
     MakefileCacheManager::Get().AddExtraFileDep(filename);
-  int fd = open(filename.c_str(), O_RDONLY);
-  if (fd < 0) {
-    if (errno == ENOENT) {
-      if (rerun)
-        ObserveNativeFile(ev, filename, "missing");
-      if (ShouldStoreCommandResult(filename)) {
-        CommandResult* cr = new CommandResult();
-        cr->op = CommandOp::READ_MISSING;
-        cr->cmd = filename;
-        cr->loc = ev->loc();
-        g_command_results.push_back(cr);
-      }
-      return;
+  std::string record, identity, out;
+  if (tracked && ReuseValidatedQuery(CommandOp::READ, filename, &record)) {
+    std::string_view fields(record);
+    std::string version;
+    if (!ConsumeGraphString(&fields, &version) || version != "file-read-v1" ||
+        !ConsumeGraphString(&fields, &identity) ||
+        !ConsumeGraphString(&fields, &out) || !fields.empty())
+      ERROR("invalid validated file read");
+  } else {
+    if (!tracked)
+      RecordEvaluationBarrier(ev, filename);
+    int fd = open(filename.c_str(), O_RDONLY);
+    if (fd < 0) {
+      if (errno != ENOENT)
+        ev->Error("*** open failed.");
+      identity = "missing";
     } else {
-      ev->Error("*** open failed.");
+      struct stat st;
+      if (fstat(fd, &st) < 0)
+        ev->Error("*** fstat failed.");
+      identity = GetFileIdentityFromStat(st);
+      size_t len = st.st_size;
+      out.resize(len);
+      ssize_t r = HANDLE_EINTR(read(fd, out.data(), len));
+      if (r != static_cast<ssize_t>(len))
+        ev->Error("*** read failed.");
+      if (close(fd) < 0)
+        ev->Error("*** close failed.");
+      if (!out.empty() && out.back() == '\n')
+        out.pop_back();
     }
-  }
-
-  struct stat st;
-  if (fstat(fd, &st) < 0) {
-    ev->Error("*** fstat failed.");
-  }
-
-  size_t len = st.st_size;
-  std::string out;
-  out.resize(len);
-  ssize_t r = HANDLE_EINTR(read(fd, &out[0], len));
-  if (r != static_cast<ssize_t>(len)) {
-    ev->Error("*** read failed.");
-  }
-
-  if (close(fd) < 0) {
-    ev->Error("*** close failed.");
-  }
-
-  if (!out.empty() && out.back() == '\n') {
-    out.pop_back();
+    for (const auto& field : {std::string("file-read-v1"), identity, out})
+      AppendGraphString(field, &record);
   }
 
   if (rerun)
-    ObserveNativeFile(ev, filename, GetFileIdentityFromStat(st));
+    ObserveNativeFile(ev, filename, identity, tracked ? &out : nullptr);
 
-  if (rerun && ShouldStoreCommandResult(filename)) {
+  if (tracked) {
     CommandResult* cr = new CommandResult();
-    cr->op = CommandOp::READ;
+    cr->op = identity == "missing" ? CommandOp::READ_MISSING : CommandOp::READ;
     cr->cmd = filename;
+    cr->result = std::move(record);
     cr->loc = ev->loc();
     g_command_results.push_back(cr);
   }
@@ -1183,25 +1158,32 @@ static void FileWriteFunc_(Evaluator* ev,
                            std::string text,
                            bool rerun) {
   ScopedFilesystemEffect effect;
-  FILE* f = fopen(filename.c_str(), append ? "ab" : "wb");
-  if (f == NULL) {
-    ev->Error(StringPrintf("*** fopen %s failed: %s.", filename.c_str(),
-                           strerror(errno)));
+  const CommandOp op = append ? CommandOp::APPEND : CommandOp::WRITE;
+  const bool tracked = rerun && ShouldStoreCommandResult(filename);
+  if (!tracked)
+    RecordEvaluationBarrier(ev, filename);
+  if (!tracked || !ReuseValidatedFileEffect(op, filename, text)) {
+    FILE* f = fopen(filename.c_str(), append ? "ab" : "wb");
+    if (f == NULL) {
+      ev->Error(StringPrintf("*** fopen %s failed: %s.", filename.c_str(),
+                             strerror(errno)));
+    }
+
+    if (!text.empty() &&
+        fwrite(text.data(), 1, text.size(), f) != text.size()) {
+      ev->Error("*** fwrite failed.");
+    }
+
+    if (fclose(f) != 0) {
+      ev->Error("*** fclose failed.");
+    }
   }
 
-  if (fwrite(&text[0], text.size(), 1, f) != 1) {
-    ev->Error("*** fwrite failed.");
-  }
+  InvalidateEvaluationFilesystemQueries();
 
-  if (fclose(f) != 0) {
-    ev->Error("*** fclose failed.");
-  }
-
-  InvalidateFilesystemQueriesImpl();
-
-  if (rerun && ShouldStoreCommandResult(filename)) {
+  if (tracked) {
     CommandResult* cr = new CommandResult();
-    cr->op = CommandOp::WRITE;
+    cr->op = op;
     cr->cmd = filename;
     cr->result = text;
     cr->loc = ev->loc();
@@ -1240,6 +1222,8 @@ void FileFunc_(const std::vector<Value*>& args,
         cr->op =
             Exists(filename_str) ? CommandOp::READ : CommandOp::READ_MISSING;
         cr->cmd = filename_str;
+        AppendGraphString("file-observation-v1", &cr->result);
+        AppendGraphString(GetFileIdentity(filename_str), &cr->result);
         cr->loc = ev->loc();
         g_command_results.push_back(cr);
       }
@@ -1259,25 +1243,20 @@ void FileFunc_(const std::vector<Value*>& args,
     FileReadFunc_(ev, std::string(filename), s, rerun);
   } else if (filename[0] == '>') {
     ev->incremental_evaluator()->Effect();
+    const bool append = filename[1] == '>';
+    filename = TrimLeftSpace(filename.substr(append ? 2 : 1));
+    if (filename.empty())
+      ev->Error("*** Missing filename");
+
+    std::string text;
+    if (args.size() > 1) {
+      text = args[1]->Eval(ev);
+      if (text.empty() || text.back() != '\n')
+        text.push_back('\n');
+    }
+
     if (ev->avoid_io()) {
-      // A recipe-time $(file >name,text) must run when the Ninja edge runs,
-      // after automatic variables such as $@ and $^ have been expanded.
-      // Materialize it as a shell printf instead of writing during graph
-      // generation.
-      bool append = filename.size() > 1 && filename[1] == '>';
-      filename = filename.substr(append ? 2 : 1);
-      filename = TrimLeftSpace(filename);
-      if (filename.empty()) {
-        ev->Error("*** Missing filename");
-      }
-
-      std::string text;
-      if (args.size() > 1) {
-        text = args[1]->Eval(ev);
-        if (text.empty() || text.back() != '\n')
-          text.push_back('\n');
-      }
-
+      // Defer recipe-time writes until Ninja runs the edge.
       std::string escaped_filename(filename);
       std::string escaped_text;
       for (char c : text) {
@@ -1298,26 +1277,6 @@ void FileFunc_(const std::vector<Value*>& args,
       return;
     }
 
-    bool append = false;
-    if (filename[1] == '>') {
-      append = true;
-      filename = filename.substr(2);
-    } else {
-      filename = filename.substr(1);
-    }
-    filename = TrimLeftSpace(filename);
-    if (!filename.size()) {
-      ev->Error("*** Missing filename");
-    }
-
-    std::string text;
-    if (args.size() > 1) {
-      text = args[1]->Eval(ev);
-      if (text.size() == 0 || text.back() != '\n') {
-        text.push_back('\n');
-      }
-    }
-
     FileWriteFunc_(ev, std::string(filename), append, text, rerun);
   } else {
     ev->Error(StringPrintf("*** Invalid file operation: %s.  Stop.",
@@ -1335,113 +1294,48 @@ void FileFuncNoRerun(const std::vector<Value*>& args,
   FileFunc_(args, ev, s, false);
 }
 
-void DeprecatedVarFunc(const std::vector<Value*>& args,
+template <bool obsolete>
+void DiagnosticVarFunc(const std::vector<Value*>& args,
                        Evaluator* ev,
                        std::string*) {
-  std::string vars_str = args[0]->Eval(ev);
-  std::string msg;
-
-  if (args.size() == 2) {
-    msg = ". " + args[1]->Eval(ev);
-  }
-
-  if (ev->avoid_io()) {
-    ev->Error("*** $(KATI_deprecated_var ...) is not supported in rules.");
-  }
-
-  for (std::string_view var : WordScanner(vars_str)) {
+  const char* function = obsolete ? "KATI_obsolete_var" : "KATI_deprecated_var";
+  const auto vars = args[0]->Eval(ev);
+  const std::string msg = args.size() == 2 ? ". " + args[1]->Eval(ev) : "";
+  if (ev->avoid_io())
+    ev->Error(
+        StringPrintf("*** $(%s ...) is not supported in rules.", function));
+  for (auto var : WordScanner(vars)) {
     Symbol sym = Intern(var);
-    Var* v = ev->PeekVar(sym);
-    if (!v->IsDefined()) {
-      v = new SimpleVar(VarOrigin::FILE, ev->CurrentFrame(), ev->loc());
-      sym.SetGlobalVar(v, false, nullptr);
-    }
-
-    if (v->Deprecated()) {
-      ev->Error(
-          StringPrintf("*** Cannot call KATI_deprecated_var on already "
-                       "deprecated variable: %s.",
-                       sym.c_str()));
-    } else if (v->Obsolete()) {
-      ev->Error(
-          StringPrintf("*** Cannot call KATI_deprecated_var on already "
-                       "obsolete variable: %s.",
-                       sym.c_str()));
-    }
-
-    v->SetDeprecated(msg);
-  }
-}
-
-void ObsoleteVarFunc(const std::vector<Value*>& args,
-                     Evaluator* ev,
-                     std::string*) {
-  std::string vars_str = args[0]->Eval(ev);
-  std::string msg;
-
-  if (args.size() == 2) {
-    msg = ". " + args[1]->Eval(ev);
-  }
-
-  if (ev->avoid_io()) {
-    ev->Error("*** $(KATI_obsolete_var ...) is not supported in rules.");
-  }
-
-  for (std::string_view var : WordScanner(vars_str)) {
-    Symbol sym = Intern(var);
-    Var* v = ev->PeekVar(sym);
-    if (!v->IsDefined()) {
-      v = new SimpleVar(VarOrigin::FILE, ev->CurrentFrame(), ev->loc());
-      sym.SetGlobalVar(v, false, nullptr);
-    }
-
-    if (v->Deprecated()) {
-      ev->Error(
-          StringPrintf("*** Cannot call KATI_obsolete_var on already "
-                       "deprecated variable: %s.",
-                       sym.c_str()));
-    } else if (v->Obsolete()) {
+    Var* v = DiagnosticBinding(ev, sym);
+    if (v->Deprecated() || v->Obsolete()) {
       ev->Error(StringPrintf(
-          "*** Cannot call KATI_obsolete_var on already obsolete variable: %s.",
-          sym.c_str()));
+          "*** Cannot call %s on already %s variable: %s.", function,
+          v->Deprecated() ? "deprecated" : "obsolete", sym.c_str()));
     }
-
-    v->SetObsolete(msg);
+    if (obsolete)
+      v->SetObsolete(msg);
+    else
+      v->SetDeprecated(msg);
   }
 }
 
-void DeprecateExportFunc(const std::vector<Value*>& args,
-                         Evaluator* ev,
-                         std::string*) {
+template <bool obsolete>
+void DiagnosticExportFunc(const std::vector<Value*>& args,
+                          Evaluator* ev,
+                          std::string*) {
   std::string msg = ". " + args[0]->Eval(ev);
-
-  if (ev->avoid_io()) {
-    ev->Error("*** $(KATI_deprecate_export) is not supported in rules.");
-  }
-
-  if (ev->ExportObsolete()) {
+  if (ev->avoid_io())
+    ev->Error(obsolete
+                  ? "*** $(KATI_obsolete_export) is not supported in rules."
+                  : "*** $(KATI_deprecate_export) is not supported in rules.");
+  if (ev->ExportObsolete())
     ev->Error("*** Export is already obsolete.");
-  } else if (ev->ExportDeprecated()) {
+  if (obsolete)
+    ev->SetExportObsolete(msg);
+  else if (ev->ExportDeprecated())
     ev->Error("*** Export is already deprecated.");
-  }
-
-  ev->SetExportDeprecated(msg);
-}
-
-void ObsoleteExportFunc(const std::vector<Value*>& args,
-                        Evaluator* ev,
-                        std::string*) {
-  std::string msg = ". " + args[0]->Eval(ev);
-
-  if (ev->avoid_io()) {
-    ev->Error("*** $(KATI_obsolete_export) is not supported in rules.");
-  }
-
-  if (ev->ExportObsolete()) {
-    ev->Error("*** Export is already obsolete.");
-  }
-
-  ev->SetExportObsolete(msg);
+  else
+    ev->SetExportDeprecated(msg);
 }
 
 void ProfileFunc(const std::vector<Value*>& args, Evaluator* ev, std::string*) {
@@ -1661,104 +1555,119 @@ void GuileFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     }                        \
   }
 
+using Replay = FuncInfo::Replay;
 static const std::unordered_map<std::string_view, FuncInfo> g_func_info_map = {
 
-    ENTRY("patsubst", &PatsubstFunc, 3, 3, false, false),
-    ENTRY("strip", &StripFunc, 1, 1, false, false),
-    ENTRY("subst", &SubstFunc, 3, 3, false, false),
-    ENTRY("findstring", &FindstringFunc, 2, 2, false, false),
-    ENTRY("filter", &FilterFunc, 2, 2, false, false),
-    ENTRY("filter-out", &FilterOutFunc, 2, 2, false, false),
-    ENTRY("sort", &SortFunc, 1, 1, false, false),
-    ENTRY("word", &WordFunc, 2, 2, false, false),
-    ENTRY("wordlist", &WordlistFunc, 3, 3, false, false),
-    ENTRY("words", &WordsFunc, 1, 1, false, false),
-    ENTRY("firstword", &FirstwordFunc, 1, 1, false, false),
-    ENTRY("lastword", &LastwordFunc, 1, 1, false, false),
+    ENTRY("patsubst", &PatsubstFunc, 3, 3, Replay::Candidate),
+    ENTRY("strip", &StripFunc, 1, 1, Replay::Tracked),
+    ENTRY("subst", &SubstFunc, 3, 3, Replay::Candidate),
+    ENTRY("findstring", &FindstringFunc, 2, 2, Replay::Tracked),
+    ENTRY("filter", &FilterFunc<false>, 2, 2, Replay::Candidate),
+    ENTRY("filter-out", &FilterFunc<true>, 2, 2, Replay::Candidate),
+    ENTRY("sort", &SortFunc, 1, 1, Replay::Candidate),
+    ENTRY("word", &WordFunc, 2, 2, Replay::Tracked),
+    ENTRY("wordlist", &WordlistFunc, 3, 3, Replay::FullOnly),
+    ENTRY("words", &WordsFunc, 1, 1, Replay::Tracked),
+    ENTRY("firstword", &FirstwordFunc, 1, 1, Replay::Tracked),
+    ENTRY("lastword", &LastwordFunc, 1, 1, Replay::Tracked),
 
-    ENTRY("join", &JoinFunc, 2, 2, false, false),
-    ENTRY("wildcard", &WildcardFunc, 1, 1, false, false),
-    ENTRY("dir", &DirFunc, 1, 1, false, false),
-    ENTRY("notdir", &NotdirFunc, 1, 1, false, false),
-    ENTRY("suffix", &SuffixFunc, 1, 1, false, false),
-    ENTRY("basename", &BasenameFunc, 1, 1, false, false),
-    ENTRY("addsuffix", &AddsuffixFunc, 2, 2, false, false),
-    ENTRY("addprefix", &AddprefixFunc, 2, 2, false, false),
-    ENTRY("realpath", &RealpathFunc, 1, 1, false, false),
-    ENTRY("abspath", &AbspathFunc, 1, 1, false, false),
+    ENTRY("join", &JoinFunc, 2, 2, Replay::FullOnly),
+    ENTRY("wildcard", &WildcardFunc, 1, 1, Replay::Tracked),
+    ENTRY("dir", &DirFunc, 1, 1, Replay::Tracked),
+    ENTRY("notdir", &NotdirFunc, 1, 1, Replay::Tracked),
+    ENTRY("suffix", &SuffixFunc, 1, 1, Replay::Tracked),
+    ENTRY("basename", &BasenameFunc, 1, 1, Replay::Tracked),
+    ENTRY("addsuffix", &AffixFunc<false>, 2, 2, Replay::Tracked),
+    ENTRY("addprefix", &AffixFunc<true>, 2, 2, Replay::Tracked),
+    ENTRY("realpath", &RealpathFunc, 1, 1),
+    ENTRY("abspath", &AbspathFunc, 1, 1),
 
-    ENTRY("if", &IfFunc, 3, 2, false, true),
-    ENTRY("and", &AndFunc, 0, 0, true, false),
-    ENTRY("or", &OrFunc, 0, 0, true, false),
+    ENTRY("if", &IfFunc, 3, 2, Replay::FullOnly, false, true),
+    ENTRY("and", &AndFunc, 0, 0, Replay::FullOnly, true),
+    ENTRY("or", &OrFunc, 0, 0, Replay::FullOnly, true),
 
-    ENTRY("value", &ValueFunc, 1, 1, false, false),
-    ENTRY("eval", &EvalFunc, 1, 1, false, false),
-    ENTRY("shell", &ShellFunc, 1, 1, false, false),
-    ENTRY("call", &CallFunc, 0, 0, false, false),
-    ENTRY("foreach", &ForeachFunc, 3, 3, false, false),
-    ENTRY("let", &LetFunc, 3, 3, false, false),
-    ENTRY("intcmp", &IntcmpFunc, 5, 2, false, false),
-    ENTRY("guile", &GuileFunc, 1, 1, false, false),
+    ENTRY("value", &ValueFunc, 1, 1, Replay::Tracked),
+    ENTRY("eval", &EvalFunc, 1, 1),
+    ENTRY("shell", &ShellFunc<true>, 1, 1, Replay::Tracked),
+    ENTRY("call", &CallFunc, 0, 0, Replay::Tracked),
+    ENTRY("foreach", &ForeachFunc, 3, 3, Replay::Tracked),
+    ENTRY("let", &LetFunc, 3, 3),
+    ENTRY("intcmp", &IntcmpFunc, 5, 2, Replay::Tracked),
+    ENTRY("guile", &GuileFunc, 1, 1),
 
-    ENTRY("origin", &OriginFunc, 1, 1, false, false),
-    ENTRY("flavor", &FlavorFunc, 1, 1, false, false),
+    ENTRY("origin", &OriginFunc, 1, 1, Replay::Tracked),
+    ENTRY("flavor", &FlavorFunc, 1, 1, Replay::Tracked),
 
-    ENTRY("info", &InfoFunc, 1, 1, false, false),
-    ENTRY("warning", &WarningFunc, 1, 1, false, false),
-    ENTRY("error", &ErrorFunc, 1, 1, false, false),
+    ENTRY("info", &InfoFunc, 1, 1),
+    ENTRY("warning", &WarningFunc, 1, 1),
+    ENTRY("error", &ErrorFunc, 1, 1),
 
-    ENTRY("file", &FileFunc, 2, 1, false, false),
+    ENTRY("file", &FileFunc, 2, 1, Replay::Tracked),
 
     /* Kati custom extension functions */
-    ENTRY("KATI_deprecated_var", &DeprecatedVarFunc, 2, 1, false, false),
-    ENTRY("KATI_obsolete_var", &ObsoleteVarFunc, 2, 1, false, false),
-    ENTRY("KATI_deprecate_export", &DeprecateExportFunc, 1, 1, false, false),
-    ENTRY("KATI_obsolete_export", &ObsoleteExportFunc, 1, 1, false, false),
+    ENTRY("KATI_deprecated_var", &DiagnosticVarFunc<false>, 2, 1),
+    ENTRY("KATI_obsolete_var", &DiagnosticVarFunc<true>, 2, 1),
+    ENTRY("KATI_deprecate_export", &DiagnosticExportFunc<false>, 1, 1),
+    ENTRY("KATI_obsolete_export", &DiagnosticExportFunc<true>, 1, 1),
 
-    ENTRY("KATI_profile_makefile", &ProfileFunc, 0, 0, false, false),
-    ENTRY("KATI_variable_location", &VariableLocationFunc, 1, 1, false, false),
+    ENTRY("KATI_profile_makefile", &ProfileFunc, 0, 0),
+    ENTRY("KATI_variable_location", &VariableLocationFunc, 1, 1),
 
-    ENTRY("KATI_extra_file_deps", &ExtraFileDepsFunc, 0, 0, false, false),
-    ENTRY("KATI_shell_no_rerun", &ShellFuncNoRerun, 1, 1, false, false),
-    ENTRY("KATI_foreach_sep", &ForeachWithSepFunc, 4, 4, false, false),
-    ENTRY("KATI_file_no_rerun", &FileFuncNoRerun, 2, 1, false, false),
-    ENTRY("KATI_visibility_prefix", &VarVisibilityFunc, 2, 1, false, false),
+    ENTRY("KATI_extra_file_deps", &ExtraFileDepsFunc, 0, 0),
+    ENTRY("KATI_shell_no_rerun", &ShellFunc<false>, 1, 1),
+    ENTRY("KATI_foreach_sep", &ForeachFunc, 4, 4),
+    ENTRY("KATI_file_no_rerun", &FileFuncNoRerun, 2, 1),
+    ENTRY("KATI_visibility_prefix", &VarVisibilityFunc, 2, 1),
 };
 
 }  // namespace
 
 void ResetValidatedShellResults() {
   auto& cache = SessionService<ValidatedShellResults>();
-  cache.values.clear();
-  cache.cursors.clear();
+  cache.effects.clear();
+  cache.cursor = 0;
+}
+
+bool HasValidatedEvaluationPrefix() {
+  const auto& cache = SessionService<ValidatedShellResults>();
+  return cache.cursor < cache.effects.size();
 }
 
 void RememberValidatedShellResult(const std::string& shell,
                                   const std::string& shellflag,
                                   const std::string& command,
+                                  const std::vector<std::string>& environment,
+                                  const std::vector<std::string>& unsets,
                                   const std::string& result,
-                                  int status) {
+                                  int status,
+                                  const std::string& native_packet) {
   auto& cache = SessionService<ValidatedShellResults>();
-  cache.values[ShellResultKey(shell, shellflag, command)].push_back(
-      {result, status});
+  cache.effects.push_back(
+      {ShellResultKey(shell, shellflag, command, environment, unsets), result,
+       status, native_packet});
 }
 
-bool ReuseValidatedShellResult(const std::string& shell,
-                               const std::string& shellflag,
-                               const std::string& command,
-                               std::string* result,
-                               int* status) {
-  auto& cache = SessionService<ValidatedShellResults>();
-  const std::string key = ShellResultKey(shell, shellflag, command);
-  auto found = cache.values.find(key);
-  if (found == cache.values.end())
+void RememberValidatedFileEffect(CommandOp op,
+                                 const std::string& filename,
+                                 const std::string& text) {
+  SessionService<ValidatedShellResults>().effects.push_back(
+      {FileEffectKey(op, filename, text), {}, 0, {}});
+}
+
+void RememberValidatedQuery(CommandOp op,
+                            const std::string& input,
+                            const std::string& result) {
+  SessionService<ValidatedShellResults>().effects.push_back(
+      {QueryKey(op, input), result, 0, {}});
+}
+
+bool ReuseValidatedQuery(CommandOp op,
+                         const std::string& input,
+                         std::string* result) {
+  auto* saved = TakeValidatedEffect([&] { return QueryKey(op, input); });
+  if (!saved)
     return false;
-  size_t& cursor = cache.cursors[key];
-  if (cursor >= found->second.size())
-    return false;
-  *result = found->second[cursor].result;
-  *status = found->second[cursor].status;
-  ++cursor;
+  *result = std::move(saved->result);
   return true;
 }
 
@@ -1774,20 +1683,38 @@ const std::vector<CommandResult*>& GetShellCommandResults() {
 }
 
 void InvalidateEvaluationFilesystemQueries() {
-  InvalidateFilesystemQueriesImpl();
+  InvalidateFileObservations();
+  InvalidateGlobCache();
+  if (FindEmulator::Get())
+    FindEmulator::Get()->InvalidateCache();
 }
 
-void ReplayNativeFileRead(Evaluator* ev,
-                          const std::string& filename,
-                          bool missing) {
-  if (!ShouldStoreCommandResult(filename))
-    return;
-  MakefileCacheManager::Get().AddExtraFileDep(filename);
+void RecordNativeGlob(Evaluator* evaluator,
+                      const std::string& pattern,
+                      const std::vector<std::string>& matches) {
   CommandResult* result = new CommandResult();
-  result->op = missing ? CommandOp::READ_MISSING : CommandOp::READ;
-  result->cmd = filename;
-  result->loc = ev->loc();
+  result->op = CommandOp::GLOB;
+  result->cmd = pattern;
+  for (const std::string& match : matches)
+    AppendGraphString(match, &result->result);
+  result->loc = evaluator->loc();
   g_command_results.push_back(result);
+}
+
+void RecordNativeRealpath(Evaluator* evaluator,
+                          const std::string& path,
+                          const std::string& value) {
+  CommandResult* result = new CommandResult();
+  result->op = CommandOp::REALPATH;
+  result->cmd = path;
+  result->result = value;
+  result->loc = evaluator->loc();
+  g_command_results.push_back(result);
+}
+
+void ReplayNativeFileRead(Evaluator* ev, const std::string& filename, bool) {
+  std::string value;
+  FileReadFunc_(ev, filename, &value, true);
 }
 
 bool ReplayNativeFind(Evaluator* ev,

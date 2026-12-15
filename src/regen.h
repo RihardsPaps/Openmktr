@@ -1,3 +1,6 @@
+// FORK MODIFICATION NOTICE (2026)
+// Expose checked VPATH regeneration proof collection and publication.
+// Fork modifications are covered by MPL-2.0; upstream terms remain below.
 // Copyright 2016 Google Inc. All rights reserved
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,8 +18,26 @@
 #ifndef REGEN_H_
 #define REGEN_H_
 
+#include <stdint.h>
 #include <string>
+#include <string_view>
 
+struct ObservationBlock;
 bool NeedsRegen(double start_time, const std::string& orig_args);
+
+// Record the exact probes used by ordinary VPATH selection. Unknown errors or
+// exhausted bounds mark the proof incomplete and force future evaluation.
+void RecordVpathExists(std::string_view path, bool exists, int error);
+void RecordVpathKind(std::string_view path, unsigned kind, int error);
+void RecordVpathReadlink(std::string_view path,
+                         long size,
+                         int error,
+                         std::string_view value);
+// Re-read and atomically stage an ordered primitive proof before reuse.
+bool RecordVpathObservationProof(const ObservationBlock& expected,
+                                 uint64_t capture_epoch);
+// Called immediately before GenerateStamp gathers its file dependencies.
+// Failure marks the generation as requiring evaluation on the next request.
+bool PublishVpathRegenProof();
 
 #endif  // REGEN_H_

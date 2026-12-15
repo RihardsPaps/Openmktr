@@ -53,24 +53,44 @@ class IncrementalEvaluator {
   void Save();
 
  private:
+  friend struct IncrementalEvaluatorTestPeer;
+  // Canonical immutable bytes, owned by fingerprints_ for this evaluator's
+  // lifetime. Hashes select buckets; complete string equality interns atoms.
+  using FingerprintRef = const std::string*;
+  struct OperandRecord {
+    std::string identity;
+    std::string value;
+    std::vector<std::string> uses;
+  };
+  struct WriteRecord {
+    std::string operation;
+    std::string scope;
+    std::string name;
+    std::string value;
+    FingerprintRef binding = nullptr;
+    bool operator==(const WriteRecord& other) const {
+      return operation == other.operation && scope == other.scope &&
+             name == other.name && value == other.value &&
+             binding == other.binding;
+    }
+  };
   struct Entry {
     std::string key;
     std::string result;
-    std::map<std::string, std::string> reads;
+    std::map<std::string, FingerprintRef> reads;
     std::vector<std::string> read_order;
-    std::map<std::string, std::string> preconditions;
+    std::map<std::string, FingerprintRef> preconditions;
     std::vector<std::string> uses;
+    bool statement = false;
+    bool visited = false;
+    std::vector<OperandRecord> operands;
+    std::vector<WriteRecord> writes;
   };
   struct Region {
     Entry entry;
     size_t start;
     bool reusable = true;
     size_t observation_bytes = 0;
-  };
-  struct OperandRecord {
-    std::string identity;
-    std::string value;
-    std::vector<std::string> uses;
   };
   struct StateRegion {
     Entry entry;
@@ -82,8 +102,8 @@ class IncrementalEvaluator {
     bool assignment = false;
     std::string kind;
     std::string source;
-    std::vector<std::string> writes;
-    std::vector<std::string> expected_writes;
+    std::vector<WriteRecord> writes;
+    std::vector<WriteRecord> expected_writes;
     size_t observation_bytes = 0;
     size_t use_events = 0;
     size_t write_bytes = 0;
@@ -101,15 +121,37 @@ class IncrementalEvaluator {
   std::string StatementIdentity(const Stmt* statement);
   bool AppendScopeIdentity(std::string* key);
   Var* StateBinding(const std::string& observation);
-  bool DecodeOperands(const std::string& bytes,
-                      std::vector<OperandRecord>* operands,
-                      std::vector<std::string>* writes);
+  void RecordStateWrite(WriteRecord record);
+  bool Load(std::string_view bytes);
   std::vector<StateRegion> states_;
   bool checking_state_ = false;
   size_t state_replays_ = 0;
   size_t state_fallbacks_ = 0;
   std::map<std::string, size_t> state_replay_kinds_;
-  std::string Fingerprint(const Var* value);
+  FingerprintRef Fingerprint(const Var* value);
+  FingerprintRef InternFingerprint(std::string value);
+  FingerprintRef StoreFingerprint(size_t hash, std::string value);
+  bool AdmitFingerprint(size_t bytes);
+  // Rehash preserves addresses of elements, including the canonical strings
+  // referenced by live entries and mutation memos. Never erase individual
+  // atoms.
+  std::unordered_multimap<size_t, std::string> fingerprints_;
+  size_t fingerprint_bytes_ = 0;
+  size_t fingerprint_unique_bytes_ = 0;
+  struct FingerprintMemo {
+    uint64_t revision;
+    FingerprintRef fingerprint;
+  };
+  std::unordered_map<const Var*, FingerprintMemo> fingerprint_memo_;
+  size_t fingerprint_calls_ = 0;
+  size_t fingerprint_constructed_bytes_ = 0;
+  size_t fingerprint_memo_hits_ = 0;
+  size_t fingerprint_memo_bytes_ = 0;
+  size_t fingerprint_referenced_bytes_ = 0;
+  size_t fingerprint_capacity_misses_ = 0;
+  size_t fingerprint_dictionary_hits_ = 0;
+  size_t fingerprint_logical_bytes_ = 0;
+  size_t fingerprint_unmaterialized_misses_ = 0;
   Var* PeekBinding(const std::string& name);
   bool BeginRegion(std::string key, std::string* output, bool reusable);
   Evaluator* evaluator_;

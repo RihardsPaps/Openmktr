@@ -17,6 +17,7 @@
 #include "find.h"
 #include "flags.h"
 #include "graph_optimization.h"
+#include "scoped_fd.h"
 #include "strutil.h"
 
 extern char** environ;
@@ -119,61 +120,48 @@ bool QueryNativeFind(const std::string& command, std::string* packet) {
     return false;
   char output_name[] = "/tmp/omktr-native-output-XXXXXX";
   char error_name[] = "/tmp/omktr-native-errors-XXXXXX";
-  int output = PrivateTemporary(output_name);
-  if (output < 0)
+  const ScopedFd output(PrivateTemporary(output_name));
+  if (output.get() < 0)
     return false;
-  int errors = PrivateTemporary(error_name);
-  if (errors < 0) {
-    close(output);
+  const ScopedFd errors(PrivateTemporary(error_name));
+  if (errors.get() < 0)
     return false;
-  }
   posix_spawn_file_actions_t actions;
-  int error = posix_spawn_file_actions_init(&actions);
-  if (!error) {
-    error = posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO);
-    if (!error)
-      error = posix_spawn_file_actions_adddup2(&actions, errors, STDERR_FILENO);
-    if (!error && output > STDERR_FILENO)
-      error = posix_spawn_file_actions_addclose(&actions, output);
-    if (!error && errors > STDERR_FILENO)
-      error = posix_spawn_file_actions_addclose(&actions, errors);
-    std::string executable = GetExecutablePath();
-    char* arguments[] = {
-        executable.data(), const_cast<char*>("--internal-native-find"),
-        const_cast<char*>(command.c_str()),
-        const_cast<char*>(g_flags.werror_find_emulator ? "1" : "0"), nullptr};
-    pid_t child = -1;
-    if (!error)
-      error = posix_spawn(&child, executable.c_str(), &actions, nullptr,
-                          arguments, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    int status = 0;
-    bool waited = !error && HANDLE_EINTR(waitpid(child, &status, 0)) == child;
-    struct stat out_stat{}, err_stat{};
-    bool accepted = waited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-                    fstat(output, &out_stat) == 0 &&
-                    fstat(errors, &err_stat) == 0 && err_stat.st_size == 0 &&
-                    out_stat.st_size >= 0 &&
-                    static_cast<size_t>(out_stat.st_size) <= kPacketLimit &&
-                    lseek(output, 0, SEEK_SET) == 0;
-    if (accepted) {
-      packet->resize(out_stat.st_size);
-      size_t offset = 0;
-      while (offset < packet->size()) {
-        ssize_t read_size = HANDLE_EINTR(
-            read(output, packet->data() + offset, packet->size() - offset));
-        if (read_size <= 0) {
-          accepted = false;
-          break;
-        }
-        offset += read_size;
-      }
-    }
-    close(output);
-    close(errors);
-    return accepted;
+  if (posix_spawn_file_actions_init(&actions))
+    return false;
+  // Both private descriptors are close-on-exec and strictly above stderr.
+  const bool ready =
+      !posix_spawn_file_actions_adddup2(&actions, output.get(),
+                                        STDOUT_FILENO) &&
+      !posix_spawn_file_actions_adddup2(&actions, errors.get(), STDERR_FILENO);
+  std::string executable = GetExecutablePath();
+  char* arguments[] = {
+      executable.data(), const_cast<char*>("--internal-native-find"),
+      const_cast<char*>(command.c_str()),
+      const_cast<char*>(g_flags.werror_find_emulator ? "1" : "0"), nullptr};
+  pid_t child = -1;
+  const bool spawned =
+      ready && !posix_spawn(&child, executable.c_str(), &actions, nullptr,
+                            arguments, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  int status = 0;
+  struct stat out_stat{}, err_stat{};
+  if (!spawned || HANDLE_EINTR(waitpid(child, &status, 0)) != child ||
+      !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+      fstat(output.get(), &out_stat) != 0 ||
+      fstat(errors.get(), &err_stat) != 0 || err_stat.st_size != 0 ||
+      out_stat.st_size < 0 ||
+      static_cast<size_t>(out_stat.st_size) > kPacketLimit ||
+      lseek(output.get(), 0, SEEK_SET) != 0)
+    return false;
+  packet->resize(out_stat.st_size);
+  size_t offset = 0;
+  while (offset < packet->size()) {
+    const ssize_t count = HANDLE_EINTR(
+        read(output.get(), packet->data() + offset, packet->size() - offset));
+    if (count <= 0)
+      return false;
+    offset += count;
   }
-  close(output);
-  close(errors);
-  return false;
+  return true;
 }

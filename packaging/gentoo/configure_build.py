@@ -19,8 +19,10 @@ def main():
         '-std=c++17', '-DNOLOG', '-Wall', '-Wextra', '-stdlib=libc++',
         '-pthread', '-ffunction-sections', '-fdata-sections',
         '-DOMKTR_NINJA_EXECUTABLE="/usr/bin/ninja-reference"'))
+    # Small native tests link only a subset of the runtime. Keep the portable
+    # graph's section collection so unused functions need no extra objects.
     link_flags = flags('CXXFLAGS', 'LDFLAGS', required=(
-        '-stdlib=libc++', '-fuse-ld=lld', '-pthread'))
+        '-stdlib=libc++', '-fuse-ld=lld', '-pthread', '-Wl,--gc-sections'))
     Path('build.portage.ninja').write_text(
         f'include build.ninja\ncxx = clang++\n'
         f'cxxflags = {compile_flags}\nldflags = {link_flags}\n', encoding='utf-8')

@@ -1,6 +1,17 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow positional arguments until evaluation needs target symbols.
+// Share reuse modes and diagnostic argument positions.
+// Resolve command-line precedence once and retain ordered export names.
+// Expose policy controls separately from semantic admission model settings.
+// Select optional generation-owned Ninja emission shards.
+// Isolate arena engine, validation, refresh and admission experiments.
+// Select explicit native snapshots independently of default-off capsule reuse.
+// Add checked terminal graph capsules and direct Ninja consumer reuse.
+// Default emission and recipe preparation to off independently of profiles.
+// Expose default-off pure selection-query shadow and reuse controls.
 // Own invocation state and publish coherent generations with typed freshness.
 // Track structured timing diagnostics independently of build identity.
+// Enable generation-pinned recipe dispatch only through the build frontend.
 // Distinguish explicit job counts from an inherited Ninja FIFO jobserver.
 // Add configurable Ninja graph optimizations and content-preserving output
 // generation. Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -44,8 +55,10 @@ struct Flags {
   const char* import_root = nullptr;
   const char* import_gate = nullptr;
   bool GraphOptimizationEnabled(std::string_view feature) const;
-  std::string GraphOptimizationIdentity() const;
-  std::string GraphOptimizationTransport() const;
+  std::string GraphOptimizationIdentity(
+      bool include_capsule_admission_mode = true) const;
+  std::string GraphOptimizationTransport(
+      bool include_capsule_admission_mode = true) const;
   enum class OutputSync { kTarget, kLine, kNone, kRecurse };
 
   bool detect_android_echo;
@@ -74,7 +87,31 @@ struct Flags {
   bool regen_debug;
   bool explain = false;
   bool strict_compat = false;
-  std::vector<int> explain_arg_indices;
+  bool pinned_recipe_dispatch = false;
+  enum class IncrementalEmission { kOff, kShadow, kReuse };
+  IncrementalEmission incremental_emission = IncrementalEmission::kOff;
+  IncrementalEmission resolved_subgraphs = IncrementalEmission::kOff;
+  IncrementalEmission graph_capsules = IncrementalEmission::kOff;
+  bool emission_shards = false;
+  bool capsule_full_context = false;
+  bool capsule_offset_snapshot = false;
+  enum class CapsuleEngine { kLegacy, kArena };
+  enum class CapsuleValidation { kScan, kJournal, kClosedWorld };
+  enum class CapsuleRefresh { kRestart, kDelta };
+  enum class CapsuleAdmission { kForced, kAuto };
+  CapsuleEngine capsule_engine = CapsuleEngine::kLegacy;
+  CapsuleValidation capsule_validation = CapsuleValidation::kScan;
+  CapsuleRefresh capsule_refresh = CapsuleRefresh::kRestart;
+  CapsuleAdmission capsule_admission = CapsuleAdmission::kForced;
+  std::vector<int> capsule_admission_arg_indices;
+  bool capsule_arena_snapshot = false;
+  bool ArenaCapsules() const {
+    return capsule_engine == CapsuleEngine::kArena &&
+           GraphOptimizationEnabled("graph_capsules");
+  }
+  IncrementalEmission recipe_preparation = IncrementalEmission::kOff;
+  using SelectionQueries = IncrementalEmission;
+  SelectionQueries selection_queries = SelectionQueries::kOff;
   bool regen_ignoring_kati_binary;
   bool use_find_emulator;
   bool color_warnings;
@@ -105,7 +142,6 @@ struct Flags {
   const char* ignore_dirty_pattern;
   const char* no_ignore_dirty_pattern;
   const char* ignore_optional_include_pattern;
-  const char* makefile;
   std::vector<const char*> makefiles;
   const char* ninja_dir;
   const char* ninja_suffix;
@@ -119,23 +155,25 @@ struct Flags {
   int make_level = 0;
   int remote_num_jobs;
   std::string executable_path;
-  std::vector<const char*> subkati_args;
   std::vector<std::string> old_files;
   std::vector<std::string> what_if_files;
   std::vector<std::string> include_dirs;
   std::vector<std::string> command_line_include_dirs;
   std::vector<Symbol> targets;
   std::vector<std::string_view> cl_vars;
+  std::vector<std::string_view> cl_export_names;
   // Options/goals identify the invocation; assignment values are validated as
   // region dependencies so unrelated variable changes retain reusable work.
   std::string evaluation_context;
   std::vector<std::string> writable;
   std::vector<Pattern> traced_variables_pattern;
 
-  void Parse(int argc, char** argv);
+  std::vector<std::string_view> Parse(int argc, char** argv);
   std::string LoadLimitOption() const;
 };
 
+std::vector<std::string> SplitMakeFlags(std::string_view flags);
+std::string_view CommandLineVariableName(std::string_view assignment);
 Flags& SessionFlags();
 #define g_flags (SessionFlags())
 

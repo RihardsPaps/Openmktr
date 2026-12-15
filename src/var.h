@@ -1,6 +1,12 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep visibility and diagnostic text only on annotated variables.
+// Invalidate scope revision before fallible mutation bookkeeping.
+// Restore inherited export metadata through scoped dependency traversal.
+// Encapsulate scope map mutations and expose invocation-local freeze tokens.
+// Expose complete target export metadata for checked graph scope identities.
 // Own invocation state and publish coherent generations with typed freshness.
 // Allow evaluator-owned retirement of target variables retained by recipes.
+// Stamp fingerprint mutations and keep stored variable fields encapsulated.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
 // Changed build execution, evaluation, or portability for this fork.
@@ -25,12 +31,14 @@
 #ifndef VAR_H_
 #define VAR_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "capsule_arena.h"
 #include "eval.h"
 #include "expr.h"
 #include "loc.h"
@@ -57,12 +65,23 @@ const char* GetOriginStr(VarOrigin origin);
 
 class Var : public Evaluable, public SessionAllocated<Var> {
  public:
-  virtual ~Var();
+  virtual ~Var() = default;
+  Var(const Var&) = delete;
+  Var& operator=(const Var&) = delete;
 
   virtual const char* Flavor() const = 0;
 
   VarOrigin Origin() const { return origin_; }
-  void SetOrigin(VarOrigin origin) { origin_ = origin; }
+  void SetOrigin(VarOrigin origin) {
+    if (origin_ != origin) {
+      MarkFingerprintChanged();
+      origin_ = origin;
+    }
+  }
+  // Invocation-local, lifetime-safe token; zero forbids memoization. Dynamic
+  // subclasses may depend on state outside these fields and are not admitted.
+  uint64_t FingerprintRevision() const { return fingerprint_revision_; }
+  static uint64_t FingerprintEpoch();
   Frame* Definition() const { return definition_; }
 
   virtual bool IsDefined() const { return true; }
@@ -74,7 +93,12 @@ class Var : public Evaluable, public SessionAllocated<Var> {
   virtual std::string DebugString() const = 0;
 
   bool ReadOnly() const { return readonly_; }
-  void SetReadOnly() { readonly_ = true; }
+  void SetReadOnly() {
+    if (!readonly_) {
+      MarkFingerprintChanged();
+      readonly_ = true;
+    }
+  }
 
   bool Deprecated() const { return deprecated_; }
   void SetDeprecated(const std::string_view& msg);
@@ -83,10 +107,16 @@ class Var : public Evaluable, public SessionAllocated<Var> {
   void SetObsolete(const std::string_view& msg);
 
   bool SelfReferential() const { return self_referential_; }
-  void SetSelfReferential() { self_referential_ = true; }
+  void SetSelfReferential() {
+    if (!self_referential_) {
+      MarkFingerprintChanged();
+      self_referential_ = true;
+    }
+  }
 
   const std::vector<std::string>& VisibilityPrefix() const {
-    return visibility_prefix_;
+    static const std::vector<std::string> empty;
+    return diagnostics_ ? diagnostics_->prefixes : empty;
   }
   void SetVisibilityPrefix(const std::vector<std::string>& prefixes,
                            const char* name);
@@ -98,42 +128,51 @@ class Var : public Evaluable, public SessionAllocated<Var> {
   virtual void Used(Evaluator* ev, const Symbol& sym) const;
 
   AssignOp op() const { return assign_op_; }
-  void SetAssignOp(AssignOp op) { assign_op_ = op; }
+  void SetAssignOp(AssignOp op) {
+    if (assign_op_ != op) {
+      MarkFingerprintChanged();
+      assign_op_ = op;
+    }
+  }
   Value* TargetAppend() const { return target_append_; }
-  void SetTargetAppend(Value* value) { target_append_ = value; }
+  void SetTargetAppend(Value* value) {
+    if (target_append_ != value) {
+      MarkFingerprintChanged();
+      target_append_ = value;
+    }
+  }
 
   static Var* Undefined();
 
  protected:
   Var();
   Var(VarOrigin origin, Frame* definition, Loc loc);
+  void MarkFingerprintChanged();
 
   Frame* definition_;
 
  private:
-  VarOrigin origin_;
-
-  AssignOp assign_op_;
+  uint64_t fingerprint_revision_ = 0;
   Value* target_append_ = nullptr;
+  VarOrigin origin_;
+  AssignOp assign_op_;
   bool readonly_ : 1;
   bool deprecated_ : 1;
   bool obsolete_ : 1;
   bool self_referential_ : 1;
 
-  const char* diagnostic_message_text() const;
-
-  std::vector<std::string> visibility_prefix_;
+  struct Diagnostics {
+    std::vector<std::string> prefixes;
+    std::string message;
+  };
+  Diagnostics& MutableDiagnostics();
+  std::unique_ptr<Diagnostics> diagnostics_;
 };
 
-class SimpleVar : public Var {
+class SimpleVar final : public Var {
  public:
   explicit SimpleVar(VarOrigin origin, Frame* definition, Loc loc);
-  SimpleVar(const std::string& v, VarOrigin origin, Frame* definition, Loc loc);
-  SimpleVar(VarOrigin origin,
-            Frame* definition,
-            Loc loc,
-            Evaluator* ev,
-            Value* v);
+  SimpleVar(std::string v, VarOrigin origin, Frame* definition, Loc loc);
 
   virtual const char* Flavor() const override { return "simple"; }
 
@@ -147,10 +186,11 @@ class SimpleVar : public Var {
 
   virtual std::string DebugString() const override;
 
+ private:
   std::string v_;
 };
 
-class RecursiveVar : public Var {
+class RecursiveVar final : public Var {
  public:
   RecursiveVar(Value* v,
                VarOrigin origin,
@@ -172,9 +212,15 @@ class RecursiveVar : public Var {
 
   virtual void Used(Evaluator* ev, const Symbol& sym) const override;
 
+  Value* Expression() const { return v_; }
+  void SetOriginal(std::string_view original) {
+    MarkFingerprintChanged();
+    orig_ = original;
+  }
+
+ private:
   Value* v_;
   std::string_view orig_;
-  void SetOriginal(std::string_view original) { orig_ = original; }
 };
 
 class UndefinedVar : public Var {
@@ -237,10 +283,80 @@ class ShellStatusVar : public Var {
  private:
 };
 
-class Vars : public std::unordered_map<Symbol, Var*>,
-             public SessionAllocated<Vars> {
+class Vars : public SessionAllocated<Vars> {
  public:
+  using Map = std::unordered_map<Symbol, Var*>;
+  using iterator = Map::const_iterator;
+  using const_iterator = Map::const_iterator;
+  Vars();
+  Vars(const Vars& other);
+  Vars& operator=(const Vars& other);
   ~Vars();
+
+  // Iterators never permit pointer replacement. All map/export mutations use
+  // checked entry points, including ScopedVar's save/restore operations.
+  iterator begin() const { return bindings_.begin(); }
+  iterator end() const { return bindings_.end(); }
+  iterator find(Symbol name) const { return bindings_.find(name); }
+  size_t size() const { return bindings_.size(); }
+  bool empty() const { return bindings_.empty(); }
+  size_t count(Symbol name) const { return bindings_.count(name); }
+  std::pair<iterator, bool> emplace(Symbol name, Var* var) {
+    auto result = bindings_.emplace(name, var);
+    if (result.second)
+      Changed(name);
+    return result;
+  }
+  template <class Pair>
+  std::pair<iterator, bool> insert(const Pair& value) {
+    return emplace(value.first, value.second);
+  }
+  void Set(Symbol name, Var* var) {
+    auto result = bindings_.emplace(name, var);
+    if (result.second || result.first->second != var) {
+      result.first->second = var;
+      Changed(name);
+    }
+  }
+  void erase(iterator position) {
+    const Symbol name = position->first;
+    bindings_.erase(position);
+    Changed(name);
+  }
+  size_t erase(Symbol name) {
+    size_t count = bindings_.erase(name);
+    if (count)
+      Changed(name);
+    return count;
+  }
+  void clear() {
+    if (!bindings_.empty()) {
+      if (scope_tracking_)
+        for (const auto& entry : bindings_)
+          scope_tracking_->changed.insert(entry.first);
+      bindings_.clear();
+      BumpRevision();
+    }
+  }
+  // Request overlays borrow their values and must release them even on unwind.
+  void ClearBorrowed() noexcept {
+    bindings_.clear();
+    Changed();
+  }
+  uint64_t ScopeToken() const { return scope_token_; }
+  uint64_t ScopeRevision() const { return scope_revision_; }
+  const capsule_arena::FrozenScope* ArenaScope() const {
+    return scope_tracking_ ? &scope_tracking_->view : nullptr;
+  }
+  const std::unordered_set<Symbol>* ArenaChanges() const {
+    return scope_tracking_ ? &scope_tracking_->changed : nullptr;
+  }
+  void FreezeArenaScope(capsule_arena::FrozenScope view) const {
+    if (!scope_tracking_)
+      scope_tracking_ = std::make_unique<ScopeTracking>();
+    scope_tracking_->view = std::move(view);
+    scope_tracking_->changed.clear();
+  }
 
   Var* Lookup(Symbol name) const;
   Var* Peek(Symbol name) const;
@@ -263,13 +379,24 @@ class Vars : public std::unordered_map<Symbol, Var*>,
     } else {
       unexported_.insert(name);
     }
+    Changed(name);
   }
   const SymbolSet& exported() const { return exported_; }
+  const SymbolSet& unexported() const { return unexported_; }
   void MergeExportStateFrom(const Vars& other) {
-    for (Symbol name : other.exported_)
+    for (Symbol name : other.exported_) {
       exported_.insert(name);
-    for (Symbol name : other.unexported_)
+      Changed(name);
+    }
+    for (Symbol name : other.unexported_) {
       unexported_.insert(name);
+      Changed(name);
+    }
+  }
+  void RestoreExportState(SymbolSet exported, SymbolSet unexported) noexcept {
+    exported_ = std::move(exported);
+    unexported_ = std::move(unexported);
+    Changed();
   }
 
   static void add_used_env_vars(Symbol v);
@@ -277,8 +404,38 @@ class Vars : public std::unordered_map<Symbol, Var*>,
   static const SymbolSet& used_env_vars();
 
  private:
+  void Changed();
+  void Changed(Symbol name) {
+    BumpRevision();
+    if (scope_tracking_) {
+      try {
+        scope_tracking_->changed.insert(name);
+      } catch (...) {
+        scope_tracking_.reset();
+        throw;
+      }
+    }
+  }
+  void BumpRevision();
+  struct ScopeTracking {
+    capsule_arena::FrozenScope view;
+    std::unordered_set<Symbol> changed;
+  };
+  mutable std::unique_ptr<ScopeTracking> scope_tracking_;
+  Map bindings_;
+  uint64_t scope_token_;
+  uint64_t scope_revision_ = 1;
   SymbolSet exported_;
   SymbolSet unexported_;
+};
+
+struct BorrowedVarsDeleter {
+  void operator()(Vars* value) const noexcept {
+    if (value) {
+      value->ClearBorrowed();
+      delete value;
+    }
+  }
 };
 
 class ScopedVar {

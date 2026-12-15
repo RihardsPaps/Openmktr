@@ -1,5 +1,23 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse precedence checks and defer trace work until requested.
+// Remove unused statement logging and share inherited append construction.
+// Share variable evaluation and preserve the legacy validation slot.
+// Share rule comment scanning and borrow input while parsing.
+// Report live VPATH calls with unresolved census keys.
+// Freeze bounded target-scope identities during assignment merging.
+// Invalidate recipe identity snapshots on rule and command mutations.
+// Refresh provider observations in a fresh nested filesystem snapshot.
+// Record exact VPATH provider and regeneration probe observations.
+// Route effective scope writes through mutation-tracked binding operations.
+// Share checked capsule guards and compiled preparation obligations.
+// Reset both phase flags when entering top-level Makefile evaluation.
+// Record VPATH readlink results for composable pure selection certificates.
+// Read recursive expressions through the mutation-controlled variable API.
+// Preserve export diagnostics, expansion boundaries and undefine attributes.
+// Materialize empty definitions for standalone export/unexport directives.
 // Skip symlink interpretation when no VPATH search is configured.
+// Reuse exact VPATH resolutions within valid filesystem observation snapshots.
+// Report the unique ordinary provider answers admitted to each snapshot.
 // Own invocation state and publish coherent generations with typed freshness.
 // Observe runtime recipe variable lookups without evaluating extra expressions.
 // Preserve recipe snapshots and expose recipe-time target assignments.
@@ -45,11 +63,15 @@ struct UndefinedVariables {
 #include <algorithm>
 
 #include "expr.h"
+#include "fact_stats.h"
 #include "file.h"
 #include "file_cache.h"
 #include "fileutil.h"
 #include "graph_optimization.h"
+#include "observation.h"
 #include "parser.h"
+#include "regen.h"
+#include "resolved_graph.h"
 #include "rule.h"
 #include "stats.h"
 #include "stmt.h"
@@ -70,7 +92,7 @@ std::string RuleStateRecord(const Rule& rule) {
   symbols(rule.inputs);
   symbols(rule.order_only_inputs);
   symbols(rule.output_patterns);
-  symbols(rule.validations);
+  symbols({});  // Legacy empty validations. Actual edges belong to RuleMerger.
   AppendGraphString(std::to_string(rule.wait_groups.size()), &record);
   for (const auto& group : rule.wait_groups)
     symbols(group);
@@ -87,35 +109,12 @@ std::string RuleStateRecord(const Rule& rule) {
   return record;
 }
 
-// Rule prerequisites are evaluated before they are tokenized.  Comments in
-// the rule's original text must therefore remain comments after expansion;
-// otherwise an '=' in an inline comment can be mistaken for a rule-specific
-// variable assignment (for example: "target: ## TESTS=<name>").
-std::string_view StripRuleComment(const std::string& text,
-                                  std::string* without_comment) {
-  bool escaped = false;
-  for (size_t i = 0; i < text.size(); ++i) {
-    char c = text[i];
-    if (c == '#' && !escaped) {
-      *without_comment = text.substr(0, i);
-      return *without_comment;
-    }
-    if (c == '\\')
-      escaped = !escaped;
-    else
-      escaped = false;
-  }
-  return text;
-}
-
 }  // namespace
 
-Frame::Frame(FrameType type, Frame* parent, Loc loc, const std::string& name)
+Frame::Frame(FrameType type, Frame* parent, Loc loc, std::string_view name)
     : type_(type), parent_(parent), name_(name), location_(loc) {
   CHECK((parent == nullptr) == (type == FrameType::ROOT));
 }
-
-Frame::~Frame() {}
 
 void Frame::Add(std::unique_ptr<Frame> child) {
   children_.push_back(std::move(child));
@@ -241,6 +240,7 @@ Evaluator::Evaluator()
       eval_depth_(0),
       secondary_expansion_(false),
       posix_sym_(Intern(".POSIX")),
+      export_all_sym_(Intern(".EXPORT_ALL_VARIABLES")),
       is_posix_(false),
       export_error_(false) {
 #if defined(__APPLE__)
@@ -313,7 +313,7 @@ void Evaluator::in_command_line() {
 }
 
 void Evaluator::in_toplevel_makefile() {
-  is_commandline_ = false;
+  is_bootstrap_ = false;
   is_commandline_ = false;
 }
 
@@ -323,111 +323,68 @@ Var* Evaluator::EvalRHS(Symbol lhs,
                         AssignOp op,
                         bool is_override,
                         bool* needs_assign) {
-  VarOrigin origin;
-  Frame* current_frame = nullptr;
+  const VarOrigin origin = is_bootstrap_     ? VarOrigin::DEFAULT
+                           : is_commandline_ ? VarOrigin::COMMAND_LINE
+                           : is_override     ? VarOrigin::OVERRIDE
+                                             : VarOrigin::FILE;
+  Frame* frame = is_bootstrap_ || is_commandline_ ? nullptr : stack_.back();
 
-  if (is_bootstrap_) {
-    origin = VarOrigin::DEFAULT;
-  } else if (is_commandline_) {
-    origin = VarOrigin::COMMAND_LINE;
-  } else if (is_override) {
-    origin = VarOrigin::OVERRIDE;
-    current_frame = stack_.back();
-  } else {
-    origin = VarOrigin::FILE;
-    current_frame = stack_.back();
-  }
-
-  Var* result = NULL;
-  Var* prev = NULL;
-  *needs_assign = true;
-
-  // A command-line variable (or an environment variable under -e) has higher
-  // precedence than ordinary makefile assignments.  In particular, a later
-  // "VAR += value" must not mutate the higher-priority Var in place before
-  // Vars::Assign() gets a chance to reject it. A makefile can opt in with
-  // "override".
-  // MAKEFLAGS is maintained by make itself and may be extended by a
-  // makefile (Kbuild adds its source include directory this way).  The
-  // normalized transport value installed before parsing must not turn it
-  // into an immutable command-line assignment.
-  if (!is_bootstrap_ && !is_commandline_ && !is_override &&
-      !(lhs == Intern("MAKEFLAGS"))) {
-    Var* command_line_var = PeekVarInCurrentScope(lhs);
-    if (command_line_var->IsDefined() &&
-        (command_line_var->Origin() == VarOrigin::COMMAND_LINE ||
-         command_line_var->Origin() == VarOrigin::ENVIRONMENT_OVERRIDE)) {
-      command_line_var->Used(this, lhs);
+  // Check precedence before += can mutate a higher-priority binding.
+  // MAKEFLAGS is special: Makefiles may extend its normalized transport value.
+  Var* prev = nullptr;
+  if (origin == VarOrigin::FILE && !(lhs == Intern("MAKEFLAGS"))) {
+    prev = PeekVarInCurrentScope(lhs);
+    if (prev->IsDefined() &&
+        (prev->Origin() == VarOrigin::COMMAND_LINE ||
+         prev->Origin() == VarOrigin::ENVIRONMENT_OVERRIDE)) {
+      prev->Used(this, lhs);
       *needs_assign = false;
-      return command_line_var;
+      return prev;
     }
   }
 
-  switch (op) {
-    case AssignOp::COLON_EQ: {
-      prev = PeekVarInCurrentScope(lhs);
-      result = new SimpleVar(EvalOperand(rhs_v), origin, current_frame, loc_);
-      break;
-    }
-    case AssignOp::EQ:
-      prev = PeekVarInCurrentScope(lhs);
-      result = new RecursiveVar(rhs_v, origin, current_frame, loc_, orig_rhs);
-      break;
-    case AssignOp::PLUS_EQ: {
-      prev = LookupVarInCurrentScope(lhs);
-      // A plain $(eval VAR += ...) inside a recipe is still a global
-      // assignment. The recipe's target scope may not define VAR even when
-      // the global scope does; append to that existing value rather than
-      // replacing it with only the new fragment.
-      if (!prev->IsDefined() && current_scope_ != nullptr)
-        prev = LookupVarGlobal(lhs);
-      if (!prev->IsDefined()) {
-        result = new RecursiveVar(rhs_v, origin, current_frame, loc_, orig_rhs);
-      } else if (prev->ReadOnly()) {
-        Error(StringPrintf("*** cannot assign to readonly variable: %s",
-                           lhs.c_str()));
-      } else {
-        result = prev;
-        result->AppendVar(this, rhs_v);
-        // A command-line += assignment replaces the inherited variable's
-        // origin. Recursive makes must still receive the override through
-        // MAKEFLAGS, even when the value came from the environment.
-        if (is_commandline_) {
-          if (auto* recursive = dynamic_cast<RecursiveVar*>(result)) {
-            recursive->SetOriginal(Intern(std::string(recursive->String()) +
-                                          " " + std::string(orig_rhs))
-                                       .str());
-          }
-          result->SetOrigin(VarOrigin::COMMAND_LINE);
-        }
-        *needs_assign = false;
-      }
-      break;
-    }
-    case AssignOp::QUESTION_EQ: {
-      prev = LookupVarInCurrentScope(lhs);
-      if (!prev->IsDefined()) {
-        result = new RecursiveVar(rhs_v, origin, current_frame, loc_, orig_rhs);
-      } else {
-        result = prev;
-        *needs_assign = false;
-      }
-      break;
-    }
+  const bool conditional =
+      op == AssignOp::PLUS_EQ || op == AssignOp::QUESTION_EQ;
+  if (conditional) {
+    prev = LookupVarInCurrentScope(lhs);
+    // Recipe-time $(eval VAR += ...) may append to an existing global.
+    if (op == AssignOp::PLUS_EQ && !prev->IsDefined() && current_scope_)
+      prev = LookupVarGlobal(lhs);
+  } else if (!prev) {
+    prev = PeekVarInCurrentScope(lhs);
   }
 
-  if (prev != NULL) {
-    prev->Used(this, lhs);
-    if (prev->Deprecated() && *needs_assign) {
-      result->SetDeprecated(prev->DeprecatedMessage());
+  *needs_assign = !conditional || !prev->IsDefined();
+  Var* result = prev;
+  if (*needs_assign) {
+    if (op == AssignOp::COLON_EQ)
+      result = new SimpleVar(EvalOperand(rhs_v), origin, frame, loc_);
+    else
+      result = new RecursiveVar(rhs_v, origin, frame, loc_, orig_rhs);
+  } else if (op == AssignOp::PLUS_EQ) {
+    if (prev->ReadOnly())
+      Error(StringPrintf("*** cannot assign to readonly variable: %s",
+                         lhs.c_str()));
+    prev->AppendVar(this, rhs_v);
+    // Propagate inherited command-line appends through recursive MAKEFLAGS.
+    if (is_commandline_) {
+      if (auto* recursive = dynamic_cast<RecursiveVar*>(prev))
+        recursive->SetOriginal(Intern(std::string(recursive->String()) + " " +
+                                      std::string(orig_rhs))
+                                   .str());
+      prev->SetOrigin(VarOrigin::COMMAND_LINE);
     }
   }
+  prev->Used(this, lhs);
+  if (prev->Deprecated() && *needs_assign)
+    result->SetDeprecated(prev->DeprecatedMessage());
 
   LOG("Assign: %s=%s", lhs.c_str(), result->DebugString().c_str());
   return result;
 }
 
 void Evaluator::EvalUndefine(const UndefineStmt* stmt) {
+  ++recipe_snapshot_epoch_;
   loc_ = stmt->loc();
   last_rule_ = NULL;
 
@@ -448,8 +405,16 @@ void Evaluator::EvalUndefine(const UndefineStmt* stmt) {
         StringPrintf("*** cannot undefine readonly variable: %s", sym.c_str()));
   }
   incremental_->StateWrite("undefine", "global", sym.str(), "");
+  if (!sym.PeekGlobalVar()->IsDefined()) {
+    exports_.erase(sym);
+    cancelled_inherited_exports_.insert(sym);
+    incremental_->StateWrite("cancel-inherited-export", "global", sym.str(),
+                             "");
+  }
 }
 
+// Assignment directives share the expanded name; exporting a recursive RHS
+// must not evaluate it while parsing or lose a combined override directive.
 void Evaluator::EvalAssign(const AssignStmt* stmt) {
   ++recipe_snapshot_epoch_;
   loc_ = stmt->loc();
@@ -457,6 +422,12 @@ void Evaluator::EvalAssign(const AssignStmt* stmt) {
   Symbol lhs = stmt->GetLhsSymbol(this);
   if (lhs.empty())
     Error("*** empty variable name.");
+  const auto directives = static_cast<int>(stmt->directive);
+  const bool override_assignment =
+      directives & static_cast<int>(AssignDirective::OVERRIDE);
+  if (directives & static_cast<int>(AssignDirective::EXPORT)) {
+    SetExport(lhs, true);
+  }
 
   if (lhs == kKatiReadonlySym) {
     std::string rhs;
@@ -474,14 +445,12 @@ void Evaluator::EvalAssign(const AssignStmt* stmt) {
   }
 
   bool needs_assign;
-  Var* var =
-      EvalRHS(lhs, stmt->rhs, stmt->orig_rhs, stmt->op,
-              stmt->directive == AssignDirective::OVERRIDE, &needs_assign);
+  Var* var = EvalRHS(lhs, stmt->rhs, stmt->orig_rhs, stmt->op,
+                     override_assignment, &needs_assign);
 
   if (needs_assign) {
     bool readonly;
-    lhs.SetGlobalVar(var, stmt->directive == AssignDirective::OVERRIDE,
-                     &readonly);
+    lhs.SetGlobalVar(var, override_assignment, &readonly);
     if (readonly) {
       Error(StringPrintf("*** cannot assign to readonly variable: %s",
                          lhs.c_str()));
@@ -579,6 +548,7 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
                                        const RuleStmt* stmt,
                                        const std::string_view& after_targets,
                                        size_t separator_pos) {
+  ++recipe_snapshot_epoch_;
   std::string_view var_name;
   std::string_view rhs_string;
   AssignOp assign_op;
@@ -644,29 +614,19 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
         target_scope->find(var_sym) == target_scope->end()) {
       Var* inherited = LookupVarGlobal(var_sym);
       if (inherited->IsDefined()) {
-        Var* local;
-        if (inherited->Flavor() == std::string("simple")) {
-          // The inherited value is fixed, but this target's new append is
-          // recursive until a target-specific := establishes simple flavor.
-          local = new RecursiveVar(
-              Value::NewLiteral(Intern(inherited->String()).str()),
-              is_override ? VarOrigin::OVERRIDE : inherited->Origin(),
-              stack_.back(), loc_, inherited->String());
+        // Inherited appends start recursive even for a fixed simple value.
+        // A recursive binding's source spelling omits prior += expressions.
+        Value* value;
+        if (std::string_view(inherited->Flavor()) == "simple") {
+          value = Value::NewLiteral(Intern(inherited->String()).str());
         } else {
-          // Recursive variables must retain their complete expression tree
-          // when an inherited value is materialized in a target-specific
-          // scope.  String() is only the original source spelling for a
-          // recursive variable; after one or more += assignments it omits
-          // the appended expression.  Copy the expression tree instead so
-          // both deferred references and appended values survive.
-          const RecursiveVar* recursive =
-              dynamic_cast<const RecursiveVar*>(inherited);
+          const auto* recursive = dynamic_cast<const RecursiveVar*>(inherited);
           CHECK(recursive != nullptr);
-          local = new RecursiveVar(
-              recursive->v_,
-              is_override ? VarOrigin::OVERRIDE : inherited->Origin(),
-              stack_.back(), loc_, inherited->String());
+          value = recursive->Expression();
         }
+        auto* local = new RecursiveVar(
+            value, is_override ? VarOrigin::OVERRIDE : inherited->Origin(),
+            stack_.back(), loc_, inherited->String());
         bool readonly;
         local->SetTargetAppend(Value::NewLiteral(""));
         target_scope->Assign(var_sym, local, &readonly);
@@ -719,13 +679,22 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
       if (!enclosing_scope)
         enclosing_scope = target_scope;
       else
-        (*enclosing_scope)[var_sym] = target_scope->Peek(var_sym);
+        enclosing_scope->Set(var_sym, target_scope->Peek(var_sym));
     }
     current_scope_ = enclosing_scope;
+    if (g_flags.ArenaCapsules() && !IsEvaluatingCommand()) {
+      try {
+        SessionService<resolved_graph::EvaluatedScopeCheckpoint>().Capture(
+            target_scope);
+      } catch (const std::bad_alloc&) {
+        // A failed optional checkpoint leaves ordinary resolution unchanged.
+      }
+    }
   }
 }
 
 void Evaluator::EvalRule(const RuleStmt* stmt) {
+  ++recipe_snapshot_epoch_;
   loc_ = stmt->loc();
   last_rule_ = NULL;
 
@@ -747,10 +716,8 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   std::string_view after_targets =
       ParseRuleTargets(loc_, before_term, &targets, &is_pattern_rule);
 
-  std::string expanded_after_targets(after_targets);
-  std::string rule_without_comment;
-  after_targets =
-      StripRuleComment(expanded_after_targets, &rule_without_comment);
+  // An '=' in a comment must not introduce a target-specific assignment.
+  after_targets = StripRuleComment(after_targets);
 
   // An empty prerequisite list is valid (for example, "target:"). Reading
   // element zero before checking the view's length is undefined behavior and
@@ -828,8 +795,8 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   }
 
   for (Symbol o : rule->outputs) {
-    if (o == posix_sym_)
-      is_posix_ = true;
+    is_posix_ |= o == posix_sym_;
+    export_all_variables_ |= o == export_all_sym_;
   }
 
   LOG("Rule: %s", rule->DebugString().c_str());
@@ -854,6 +821,7 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
 }
 
 void Evaluator::EvalCommand(const CommandStmt* stmt) {
+  ++recipe_snapshot_epoch_;
   loc_ = stmt->loc();
 
   if (!last_rule_) {
@@ -922,16 +890,8 @@ void Evaluator::EvalIf(const IfStmt* stmt) {
   // recipes after the conditional still attach to it.
   last_rule_ = enclosing_rule;
 
-  const std::vector<Stmt*>* stmts;
-  if (is_true) {
-    stmts = &stmt->true_stmts;
-  } else {
-    stmts = &stmt->false_stmts;
-  }
-  for (Stmt* a : *stmts) {
-    LOG("%s", a->DebugString().c_str());
-    a->Eval(this);
-  }
+  for (Stmt* child : is_true ? stmt->true_stmts : stmt->false_stmts)
+    child->Eval(this);
 }
 
 void Evaluator::DoInclude(const std::string& fname) {
@@ -950,13 +910,11 @@ void Evaluator::DoInclude(const std::string& fname) {
   if (incremental_->RecordingStatement())
     incremental_->StateWrite("include", "global", fname,
                              GetFileIdentity(fname));
-  for (Stmt* stmt : mk.stmts()) {
-    LOG("%s", stmt->DebugString().c_str());
+  for (Stmt* stmt : mk.stmts())
     stmt->Eval(this);
-  }
 
   for (auto& mk : profiled_files_) {
-    stats.MarkInteresting(mk);
+    ssr.MarkInteresting(mk);
   }
   profiled_files_.clear();
 }
@@ -1028,6 +986,7 @@ void Evaluator::EvalVpath(const Value* expr) {
     words.push_back(word);
 
   if (words.empty()) {
+    InvalidateVpathResolutions();
     vpaths_.clear();
     incremental_->StateWrite("vpath-clear", "global", "", "");
     return;
@@ -1046,6 +1005,7 @@ void Evaluator::SetVpath(std::string_view pattern,
                          std::string_view directories,
                          bool append,
                          bool from_vpath) {
+  InvalidateVpathResolutions();
   std::string operation(directories);
   operation += append ? '1' : '0';
   operation += from_vpath ? '1' : '0';
@@ -1098,20 +1058,163 @@ void Evaluator::RefreshVpath() {
 }
 
 std::string Evaluator::ResolveVpath(Symbol target) const {
-  const bool local_exists = Exists(target.str());
+  RecordStatCounter("vpath_resolution_queries");
+  auto finish = [&](std::string result) {
+    if (FactCensusEnabled() && !vpaths_.empty())
+      RecordFactObservation(ObservationKind::Provider, {}, true);
+    if (ObservationLog::Active() && !vpaths_.empty())
+      CaptureProviderObservation(target.str(), result,
+                                 VpathProviderCatalogue());
+    return result;
+  };
+  const uint64_t token = ActiveFileObservationToken();
+  // An implicit-resolution proof needs its own ordered observations. Ordinary
+  // lookup records those even if an enclosing metadata snapshot has the file.
+  if (!token || ObservationLog::Active()) {
+    RecordStatCounter("vpath_resolution_bypasses");
+    return finish(ResolveVpathUncached(target.str()));
+  }
+  if (vpath_resolution_token_ != token) {
+    vpath_resolutions_.clear();
+    vpath_resolution_bytes_ = 0;
+    vpath_resolution_token_ = token;
+  }
+  const auto found = vpath_resolutions_.find(target);
+  if (found != vpath_resolutions_.end() &&
+      ActiveFileObservationToken() == token) {
+    RecordStatCounter("vpath_resolution_hits");
+    return finish(found->second);
+  }
+  RecordStatCounter("vpath_resolution_misses");
+  std::string result = ResolveVpathUncached(target.str());
+  const size_t bytes = target.str().size() + result.size() + 64;
+  // The first lookup recorded all probes in this exact retained snapshot.
+  // No result crosses an effect, snapshot boundary, or VPATH mutation.
+  if (ActiveFileObservationToken() == token &&
+      vpath_resolutions_.size() < 32768 &&
+      bytes <= 4 * 1024 * 1024 - vpath_resolution_bytes_) {
+    vpath_resolutions_.emplace(target, result);
+    vpath_resolution_bytes_ += bytes;
+    RecordStatCounter("vpath_resolution_admitted");
+    if (!vpaths_.empty())
+      RecordFactCheck("ordinary_vpath_cache", ObservationKind::Provider, true);
+    RecordStatMaximum("vpath_resolution_entries_peak",
+                      vpath_resolutions_.size());
+  }
+  return finish(std::move(result));
+}
+
+const std::string& Evaluator::VpathProviderCatalogue() const {
+  if (vpath_catalogue_valid_ && vpath_catalogue_revision_ == vpath_revision_)
+    return vpath_catalogue_;
+  std::string result;
+  AppendGraphString("vpath-provider-catalogue-v1", &result);
+  for (const auto& vpath : vpaths_) {
+    AppendGraphString(vpath.pattern, &result);
+    AppendGraphString(vpath.from_vpath ? "directive" : "global", &result);
+    std::string directories;
+    for (const auto& directory : vpath.directories)
+      AppendGraphString(directory, &directories);
+    AppendGraphString(directories, &result);
+  }
+  vpath_catalogue_ = std::move(result);
+  vpath_catalogue_revision_ = vpath_revision_;
+  vpath_catalogue_valid_ = true;
+  return vpath_catalogue_;
+}
+
+bool Evaluator::CurrentProviderObservation(
+    std::string_view lexical,
+    std::string_view expected_context,
+    ObservationRecord* current,
+    bool record_regen,
+    std::shared_ptr<const ObservationBlock>* ordered_reads) const {
+  if (ordered_reads)
+    ordered_reads->reset();
+  if (!current || lexical.empty() || lexical.size() >= PATH_MAX ||
+      lexical.find('\0') != std::string_view::npos ||
+      expected_context.empty() || FilesystemEffectsActive() ||
+      expected_context != ObservationResolutionContext(lexical))
+    return false;
+  const uint64_t epoch = FilesystemObservationEpoch();
+  const uint64_t revision = vpath_revision_;
+  ScopedFileObservations fresh_observations;
+  ObservationLog private_observations(false, false);
+  bool validation_ok = true;
+  const std::string result =
+      ResolveVpathUncached(lexical, record_regen, &validation_ok);
+  if (!validation_ok || !fresh_observations.valid() ||
+      !private_observations.valid() || FilesystemEffectsActive() ||
+      epoch != FilesystemObservationEpoch() ||
+      expected_context != ObservationResolutionContext(lexical) ||
+      revision != vpath_revision_)
+    return false;
+  const std::string catalogue = VpathProviderCatalogue();
+  auto reads = private_observations.block();
+  if ((!reads || !reads->Visit([](const ObservationRecord& read) {
+        return read.kind == ObservationKind::Exists ||
+               (read.kind == ObservationKind::Readlink &&
+                read.fields.size() == 5 &&
+                read.fields[2] != std::to_string(PATH_MAX));
+      })) ||
+      !private_observations.valid() || !fresh_observations.valid() ||
+      FilesystemEffectsActive() || epoch != FilesystemObservationEpoch() ||
+      revision != vpath_revision_ ||
+      expected_context != ObservationResolutionContext(lexical))
+    return false;
+  *current = {
+      ObservationKind::Provider,
+      {std::string(lexical), std::string(expected_context), result, catalogue}};
+  if (ordered_reads)
+    *ordered_reads = std::move(reads);
+  return true;
+}
+
+bool Evaluator::ProviderObservationCurrent(const ObservationRecord& observation,
+                                           bool record_regen) const {
+  ObservationRecord current;
+  return observation.kind == ObservationKind::Provider &&
+         observation.fields.size() == 4 &&
+         CurrentProviderObservation(observation.fields[0],
+                                    observation.fields[1], &current,
+                                    record_regen) &&
+         observation.fields == current.fields;
+}
+
+void Evaluator::InvalidateVpathResolutions() {
+  ++vpath_revision_;
+  vpath_resolution_token_ = 0;
+  vpath_resolution_bytes_ = 0;
+  vpath_resolutions_.clear();
+}
+
+std::string Evaluator::ResolveVpathUncached(std::string_view target,
+                                            bool record_regen,
+                                            bool* validation_ok) const {
+  const std::string lexical(target);
+  const bool local_exists = Exists(lexical);
+  const int local_error = local_exists ? 0 : errno;
   if (vpaths_.empty())
-    return local_exists ? target.str() : std::string();
+    return local_exists ? lexical : std::string();
+  if (record_regen)
+    RecordVpathExists(lexical, local_exists, local_error);
   char link[PATH_MAX];
-  const ssize_t link_size = readlink(target.c_str(), link, sizeof(link));
+  const ssize_t link_size =
+      ObserveReadlink(lexical.c_str(), link, sizeof(link));
+  const int link_error = link_size < 0 ? errno : 0;
+  if (record_regen)
+    RecordVpathReadlink(
+        lexical, link_size, link_error,
+        link_size < 0 ? std::string_view() : std::string_view(link, link_size));
   std::string link_path;
   if (link_size > 0) {
     std::string destination(link, static_cast<size_t>(link_size));
     if (destination.front() != '/')
-      destination = ConcatDir(Dirname(target.str()), destination);
+      destination = ConcatDir(Dirname(lexical), destination);
     AbsPath(destination, &link_path);
   }
   if (local_exists && link_path.empty()) {
-    return target.str();
+    return lexical;
   }
 
   // GNU make searches matching vpath directives before the global VPATH,
@@ -1119,10 +1222,16 @@ std::string Evaluator::ResolveVpath(Symbol target) const {
   for (int pass = 0; pass < 2; ++pass) {
     for (const Vpath& vpath : vpaths_) {
       if (vpath.from_vpath != (pass == 0) ||
-          !Pattern(vpath.pattern).Match(target.str()))
+          !Pattern(vpath.pattern).Match(lexical))
         continue;
       for (const std::string& directory : vpath.directories) {
-        std::string candidate = ConcatDir(directory, target.str());
+        std::string candidate = ConcatDir(directory, lexical);
+        if (validation_ok &&
+            (candidate.empty() || candidate.size() >= PATH_MAX ||
+             candidate.find('\0') != std::string::npos)) {
+          *validation_ok = false;
+          return {};
+        }
         if (!link_path.empty()) {
           std::string absolute;
           AbsPath(candidate, &absolute);
@@ -1131,12 +1240,18 @@ std::string Evaluator::ResolveVpath(Symbol target) const {
           if (absolute == link_path)
             return candidate;
         }
-        if (!local_exists && Exists(candidate))
-          return candidate;
+        if (!local_exists) {
+          const bool exists = Exists(candidate);
+          const int error = exists ? 0 : errno;
+          if (record_regen)
+            RecordVpathExists(candidate, exists, error);
+          if (exists)
+            return candidate;
+        }
       }
     }
   }
-  return local_exists ? std::string(target.str()) : std::string();
+  return local_exists ? lexical : std::string();
 }
 
 void Evaluator::EvalExport(const ExportStmt* stmt) {
@@ -1160,29 +1275,49 @@ void Evaluator::EvalExport(const ExportStmt* stmt) {
       ParseAssignStatement(tok, equal_index, &lhs, &rhs, &op);
     }
     Symbol sym = Intern(lhs);
-    exports_[sym] = stmt->is_export;
-    incremental_->StateWrite("export", "global", lhs,
-                             stmt->is_export ? "1" : "0");
-    if (export_message_) {
-      const char* prefix = "";
-      if (!stmt->is_export) {
-        prefix = "un";
-      }
+    SetExport(sym, stmt->is_export);
+    // A bare export/unexport also defines an absent name as an empty simple
+    // variable. Besides affecting origin/flavor and ?=, the empty exported
+    // value carries its export attribute through recursive invocations.
+    // Assignment directives take a separate path: predefining their name
+    // would incorrectly suppress an `export NAME ?= value` assignment.
+    if (PeekVar(sym) == Var::Undefined()) {
+      // Materialization depends on the caller not already supplying this
+      // name. Preserve that negative environment dependency without warning
+      // about an undefined reference, and leave special builtins intact.
+      used_undefined_vars_.insert(sym);
+      Var* value = new SimpleVar("", VarOrigin::FILE, stack_.back(), loc_);
+      sym.SetGlobalVar(value);
+      TraceVariableAssign(sym, value);
+      incremental_->StateWriteVar("global", sym.str(), value);
+    }
+  }
+}
 
-      if (export_error_) {
-        Error(StringPrintf("*** %s: %sexport is obsolete%s.", sym.c_str(),
-                           prefix, export_message_->c_str()));
-      } else {
-        WARN_LOC(loc(), "%s: %sexport has been deprecated%s.", sym.c_str(),
-                 prefix, export_message_->c_str());
-      }
+void Evaluator::SetExport(Symbol sym, bool exported) {
+  ++recipe_snapshot_epoch_;
+  exports_[sym] = exported;
+  incremental_->StateWrite("export", "global", sym.str(), exported ? "1" : "0");
+  if (export_message_) {
+    const char* prefix = "";
+    if (!exported) {
+      prefix = "un";
+    }
+
+    if (export_error_) {
+      Error(StringPrintf("*** %s: %sexport is obsolete%s.", sym.c_str(), prefix,
+                         export_message_->c_str()));
+    } else {
+      WARN_LOC(loc(), "%s: %sexport has been deprecated%s.", sym.c_str(),
+               prefix, export_message_->c_str());
     }
   }
 }
 
 Var* Evaluator::LookupVarGlobal(Symbol name) {
   Var* v = name.GetGlobalVar();
-  incremental_->StateRead(name.str(), v, 'g', true);
+  if (incremental_->RecordingStatement())
+    incremental_->StateRead(name.str(), v, 'g', true);
   if (v->IsDefined())
     return v;
   const bool first_use = !used_undefined_vars_.exists(name);
@@ -1259,21 +1394,18 @@ void Evaluator::TraceVariableAssign(Symbol& name, Var* var) {
           "    }");
 }
 
-Var* Evaluator::LookupVarForEval(Symbol name) {
-  if (recipe_reads_)
-    recipe_reads_->insert(name);
+void Evaluator::EvalReference(Symbol name, std::string* out) {
   Var* var = LookupVar(name);
-  if (var != nullptr) {
-    if (symbols_for_eval_.find(name) != symbols_for_eval_.end()) {
-      var->SetSelfReferential();
-    }
-    symbols_for_eval_.insert(name);
-  }
-  return var;
-}
-
-void Evaluator::VarEvalComplete(Symbol name) {
-  symbols_for_eval_.erase(name);
+  const size_t index = name.val();
+  if (index >= symbols_for_eval_.size())
+    symbols_for_eval_.resize(index + 1);
+  if (symbols_for_eval_[index])
+    var->SetSelfReferential();
+  symbols_for_eval_[index] = true;
+  var->Used(this, name);
+  var->Eval(this, out);
+  var->CheckCurrentReferencingFile(loc(), name.c_str());
+  symbols_for_eval_[index] = false;
 }
 
 void Evaluator::ApplyRecipeTargetUpdates(Symbol target) {
@@ -1283,69 +1415,70 @@ void Evaluator::ApplyRecipeTargetUpdates(Symbol target) {
   if (!current_scope_)
     current_scope_ = rule_vars_.at(target);
   for (const auto& update : updates->second)
-    (*current_scope_)[update.first] = update.second;
+    current_scope_->Set(update.first, update.second);
+}
+
+bool Evaluator::CanSummarizePreparedOperations() const {
+  // There is no observer-visible trace to coalesce in this phase. Otherwise
+  // replay every original event, including every Intern/read occurrence.
+  return !recipe_reads_ && !assignment_tracefile_ &&
+         !incremental_->Observing() && !incremental_->RecordingStatement() &&
+         !ObservationLog::Active();
+}
+bool Evaluator::PreparedReadSetSeen(const void* owner,
+                                    const void* scope,
+                                    const void* read_set) {
+  CHECK(CanSummarizePreparedOperations());
+  return !prepared_read_sets_
+              .emplace(owner, scope, read_set, recipe_snapshot_epoch_)
+              .second;
 }
 
 Var* Evaluator::LookupVar(Symbol name) {
   if (recipe_reads_)
     recipe_reads_->insert(name);
-  Var* result = nullptr;
-  if (current_scope_) {
-    result = current_scope_->Lookup(name);
-  }
-
-  if (result == nullptr || !result->IsDefined()) {
+  Var* result = current_scope_ ? current_scope_->Lookup(name) : nullptr;
+  if (!result || !result->IsDefined())
     result = LookupVarGlobal(name);
-  }
 
-  incremental_->Read(name.str(), result);
-  TraceVariableLookup("lookup", name, result);
+  if (incremental_->RecordingStatement() || incremental_->Observing())
+    incremental_->Read(name.str(), result);
+  if (assignment_tracefile_)
+    TraceVariableLookup("lookup", name, result);
   return result;
 }
 
 Var* Evaluator::PeekVar(Symbol name) {
   if (recipe_reads_)
     recipe_reads_->insert(name);
-  Var* result = nullptr;
-
-  if (current_scope_) {
-    result = current_scope_->Peek(name);
-  }
-
-  if (result == nullptr || !result->IsDefined()) {
+  Var* result = current_scope_ ? current_scope_->Peek(name) : nullptr;
+  if (!result || !result->IsDefined())
     result = name.PeekGlobalVar();
-  }
 
-  incremental_->StateRead(name.str(), result, 'v', false);
+  if (incremental_->RecordingStatement())
+    incremental_->StateRead(name.str(), result, 'v', false);
   return result;
 }
 
 Var* Evaluator::LookupVarInCurrentScope(Symbol name) {
   if (recipe_reads_)
     recipe_reads_->insert(name);
-  Var* result;
-  if (current_scope_) {
-    result = current_scope_->Lookup(name);
-  } else {
-    result = LookupVarGlobal(name);
-  }
-
-  incremental_->StateRead(name.str(), result, 's', true);
-  TraceVariableLookup("scope lookup", name, result);
+  Var* result =
+      current_scope_ ? current_scope_->Lookup(name) : LookupVarGlobal(name);
+  if (incremental_->RecordingStatement())
+    incremental_->StateRead(name.str(), result, 's', true);
+  if (assignment_tracefile_)
+    TraceVariableLookup("scope lookup", name, result);
   return result;
 }
 
 Var* Evaluator::PeekVarInCurrentScope(Symbol name) {
   if (recipe_reads_)
     recipe_reads_->insert(name);
-  Var* result;
-  if (current_scope_) {
-    result = current_scope_->Peek(name);
-  } else {
-    result = name.PeekGlobalVar();
-  }
-
-  incremental_->StateRead(name.str(), result, 's', false);
+  Var* result =
+      current_scope_ ? current_scope_->Peek(name) : name.PeekGlobalVar();
+  if (incremental_->RecordingStatement())
+    incremental_->StateRead(name.str(), result, 's', false);
   return result;
 }
 
@@ -1358,7 +1491,7 @@ std::string Evaluator::EvalVar(Symbol name) {
 }
 
 ScopedFrame Evaluator::Enter(FrameType frame_type,
-                             const std::string& name,
+                             std::string_view name,
                              Loc loc) {
   if (!trace_) {
     return ScopedFrame(this, nullptr);
@@ -1377,13 +1510,6 @@ std::string Evaluator::GetShellFlag() {
   if (shell_flags->IsDefined())
     return shell_flags->Eval(this);
   return is_posix_ ? "-ec" : "-c";
-}
-
-std::string Evaluator::GetShellAndFlag() {
-  std::string shell = GetShell();
-  shell += ' ';
-  shell += GetShellFlag();
-  return shell;
 }
 
 RulesAllowed Evaluator::GetAllowRules() {

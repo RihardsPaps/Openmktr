@@ -18,6 +18,20 @@ KATI = Path(os.environ.get(
 
 
 class BuildCorrectness(unittest.TestCase):
+    def test_deep_prerequisites(self):
+        depth = 7000
+        self.makefile(".SUFFIXES:\n" +
+                      "".join(f"n{i}: n{i+1}\n" for i in range(depth)) +
+                      f"n{depth}:\n\t@echo reached > marker\n")
+        marker = self.directory / "marker"
+        for flags in (("-j1",), ("-j4",), ("--ninja",)):
+            with self.subTest(flags=flags):
+                self.direct(*flags, "n0")
+                if "--ninja" in flags:
+                    self.run_command("sh", "./ninja.sh", "-j1", "n0")
+                self.assertEqual(marker.read_text(), "reached\n")
+                marker.unlink()
+
     def test_directory_restat_tracks_real_directory_changes(self):
         root = self.directory
         for mode in ("direct", "build", "legacy"):
@@ -1006,6 +1020,17 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("--ninja", "--regen")
         return self.run_command("sh", "./ninja.sh", "-j2")
 
+    def test_current_generated_include_finishes_assignment_trace_once(self):
+        self.makefile("include config.mk\nconfig.mk: source\n\tcp source config.mk\n"
+                      "all:\n\t@echo $(VALUE) > result\n")
+        for path in ("source", "config.mk"):
+            (self.directory / path).write_text("VALUE := included\n")
+        for args in ((), ("--ninja",)):
+            with self.subTest(args=args):
+                self.direct(*args, "--dump_variable_assignment_trace=trace", "all")
+                trace = json.loads((self.directory / "trace").read_text())
+                self.assertIn("VALUE", [item["name"] for item in trace["assignments"]])
+
     def test_build_refreshes_preserved_timestamps_and_generated_includes(self):
         self.makefile("include config.mk\n.PHONY: all\nall:\n"
                       "\t@printf '%s' '$(VALUE)' > result\n"
@@ -1332,7 +1357,17 @@ class BuildCorrectness(unittest.TestCase):
         self.assertFalse((self.directory / "dry-run-result").exists())
 
     def test_build_interrupt_releases_lock(self):
-        self.makefile("all:\n\t@touch started; sleep 10; touch stale\n")
+        for stage, makefile in (
+            ("generation", "X := $(shell touch started; sleep 10; touch stale)\nall:\n\t@:\n"),
+            ("execution", "all:\n\t@touch started; sleep 10; touch stale\n"),
+        ):
+            with self.subTest(stage=stage):
+                self.check_build_interrupt(makefile)
+
+    def check_build_interrupt(self, makefile):
+        for name in ("started", "recovered"):
+            (self.directory / name).unlink(missing_ok=True)
+        self.makefile(makefile)
         process = subprocess.Popen(
             [str(KATI), "build", "all"], cwd=self.directory,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -1344,7 +1379,7 @@ class BuildCorrectness(unittest.TestCase):
                 time.sleep(0.02)
             process.terminate()
             process.communicate(timeout=5)
-            self.assertNotEqual(process.returncode, 0)
+            self.assertEqual(process.returncode, 128 + signal.SIGTERM)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -1668,6 +1703,11 @@ class BuildCorrectness(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout.decode())
         self.assertEqual((self.directory / "result").read_text(), "ready")
 
+    def test_serial_dependency_chain_keeps_recipe_buffers_off_the_stack(self):
+        chain = "".join(f"n{i}: n{i + 1}\n" for i in range(1000))
+        self.makefile(".SUFFIXES:\n" + chain + "n1000:\n\t@printf ok\n")
+        self.assertEqual(self.direct("-j1", "n0")[1], "ok")
+
     def test_recipe_stderr_keeps_its_stream_without_output_sync(self):
         self.makefile("all:\n\t@printf 'out\\n'\n\t@printf 'err\\n' >&2\n")
         result = subprocess.run(
@@ -1944,7 +1984,7 @@ class BuildCorrectness(unittest.TestCase):
                 with self.subTest(mode=mode, policy=policy):
                     self.makefile(
                         (".PRECIOUS: result\n" if policy == "precious" else "") +
-                        "all: result\nresult: input\n\t@python3 worker.py\n")
+                        "all: result\nresult: input\n\t@:\n\t@python3 worker.py\n")
                     output = self.directory / "result"
                     output.write_text("old")
                     os.utime(output, (time.time() - 10, time.time() - 10))
@@ -3069,6 +3109,20 @@ class BuildCorrectness(unittest.TestCase):
         self.assertIn("-j1", mflags)
         self.assertNotIn("FOO=bar", mflags)
         self.assertIn("FOO=bar", makeflags)
+
+    def test_inherited_assignment_order_and_trailing_escape(self):
+        self.makefile("all:\n\t@$(MAKE) -s child\n"
+                      "child:\n\t@printf '%s' '$(A)|$(B)|$(C)|$(TAIL)' > result\n")
+        env = dict(os.environ, MAKEFLAGS="-- A=old A+=two B=old C=some\\ words TAIL=end\\",
+                   AFTER_FLAGS="separate")
+        for mode in ((), ("build",)):
+            with self.subTest(mode=mode):
+                (self.directory / "result").unlink(missing_ok=True)
+                subprocess.run([KATI, *mode, "-j2", "A+=three", "B+=discard",
+                                "B:=new$$", "B+=app", "C?=ignored", "all"],
+                               cwd=self.directory, env=env, check=True, timeout=30)
+                self.assertEqual((self.directory / "result").read_text(),
+                                 "old two three|new$ app|some words|end\\")
 
     def test_recursive_command_line_append_stays_deferred(self):
         self.makefile(
