@@ -55,6 +55,9 @@ python tests/recipe_exports.py
 python tests/shell_export_regeneration.py
 python tests/evaluation_dictionary.py
 python tests/vpath_resolution.py
+python tests/vpath_kind_regen.py
+python tests/vpath_stamp_migration.py
+python tests/emission_shards.py
 python tests/profile_build.py
 python tests/incremental_emission.py
 python tests/recipe_preparation.py
