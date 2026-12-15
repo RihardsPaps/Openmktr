@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow already normalized rule targets and prerequisite names.
+// Expose reverse access to the last word of an expanded list.
 // Scan bounded words and lines without reading beyond a borrowed view.
 // Share word substitution and match once for empty replacements.
 // Share shell quoting, identifier checks and recursive command recognition.
@@ -49,6 +51,7 @@ class WordScanner {
 
   Iterator begin() const;
   Iterator end() const;
+  std::string_view Last() const;
 
   void Split(std::vector<std::string_view>* o);
 
@@ -138,6 +141,11 @@ void NormalizePath(std::string* o);
 // such as "tools/" with the distinct target name "tools".  GNU make keeps
 // that trailing slash significant when matching explicit targets.
 void NormalizeMakePath(std::string* o);
+// Returns a view into word or scratch. A deferred expression still needs
+// expansion before path normalization.
+std::string_view RulePath(std::string_view word,
+                          std::string* scratch,
+                          bool deferred = false);
 bool IsCurrentDirectoryPath(std::string_view s);
 void AbsPath(std::string_view s, std::string* o);
 

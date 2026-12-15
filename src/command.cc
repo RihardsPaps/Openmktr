@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resolve newer prerequisites in one pass over dependency aliases.
 // Reuse static inspection and skip materializing unconsumed literal exports.
 // Keep no-op export handling consistent with the shell launcher.
 // Reuse ordered export names and avoid duplicate unobserved recipe reads.
@@ -3770,12 +3771,14 @@ void AutoHatVar::Eval(Evaluator* ev, std::string* s) const {
   const DepNode* n = ce_->current_dep_node();
   if (!n)
     return;
-  std::unordered_set<std::string_view> seen;
+  SymbolSet seen;
   WordWriter ww(s);
   for (Symbol ai : ce_->actual_inputs()) {
     ai = EffectivePrerequisite(ev, n, ai);
-    if (seen.insert(ai.str()).second)
+    if (!seen.exists(ai)) {
+      seen.insert(ai);
       ww.Write(ai.str());
+    }
   }
 }
 
@@ -3804,9 +3807,9 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
   const DepNode* n = ce_->current_dep_node();
   if (!n || ce_->actual_inputs().empty())
     return;
-  std::unordered_set<std::string_view> seen;
 
   if (ev->avoid_io()) {
+    std::unordered_set<std::string_view> seen;
     // Check timestamps using the shell at the start of rule execution
     // instead.
     *s += "${KATI_NEW_INPUTS}";
@@ -3848,22 +3851,38 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
     // target as a side effect; restating it here would erase the original
     // newer-prerequisite list used by generated makefile refresh recipes.
     FileStamp target_age = ce_->target_age();
+    // The first matching edge determines logical freshness, including for
+    // aliased outputs. Visit in reverse so the earliest edge wins. Physical
+    // times still need rechecking after prerequisite recipe side effects.
+    SymbolSet updated;
+    for (auto it = n->deps.rbegin(); it != n->deps.rend(); ++it) {
+      const DepNode& dep = *it->second;
+      auto record = [&](Symbol name) {
+        if (dep.execution_updated || dep.is_phony)
+          updated.insert(name);
+        else
+          updated.erase(name);
+      };
+      record(it->first);
+      if (!(dep.output == it->first))
+        record(dep.output);
+      if (!(dep.lexical_output == it->first))
+        record(dep.lexical_output);
+    }
+    SymbolSet seen;
+    // A successful timestamp lookup also answers the existence test.
+    // Keep both observations when recording reads for replay.
+    const bool probe_once = !g_flags.generate_ninja && !n->runtime_inputs &&
+                            !ObservationLog::Active() && !FactCensusEnabled();
     for (Symbol ai : ce_->actual_inputs()) {
-      ai = EffectivePrerequisite(ev, n, ai);
-      FileStamp input_age = RuntimeInputTimestamp(*n, ai);
-      for (const auto& dependency : n->deps) {
-        if (dependency.first == ai || dependency.second->output == ai ||
-            dependency.second->lexical_output == ai) {
-          // Recipes may change an already visited prerequisite as a side
-          // effect. Reobserve physical files; only a logical update survives
-          // independently of the current filesystem timestamp.
-          if (dependency.second->execution_updated)
-            input_age = FileStamp::Updated();
-          if (dependency.second->is_phony)
-            input_age = FileStamp::Updated();
-          break;
-        }
+      FileStamp input_age =
+          probe_once ? FileStamp::Read(ai.str()) : FileStamp::Missing();
+      if (!input_age.exists()) {
+        ai = EffectivePrerequisite(ev, n, ai);
+        input_age = RuntimeInputTimestamp(*n, ai);
       }
+      if (updated.exists(ai))
+        input_age = FileStamp::Updated();
       if ((n->runtime_inputs && std::find(n->runtime_inputs->phony.begin(),
                                           n->runtime_inputs->phony.end(), ai) !=
                                     n->runtime_inputs->phony.end()) ||
@@ -3877,8 +3896,10 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
                     n->runtime_inputs->logical.end(),
                     ai) != n->runtime_inputs->logical.end())
         input_age = FileStamp::Updated();
-      if (seen.insert(ai.str()).second && InputIsNewer(input_age, target_age)) {
-        ww.Write(ai.str());
+      if (!seen.exists(ai)) {
+        seen.insert(ai);
+        if (InputIsNewer(input_age, target_age))
+          ww.Write(ai.str());
       }
     }
   }

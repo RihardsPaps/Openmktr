@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Intern ordinary rule targets directly from their expanded text.
 // Reuse precedence checks and defer trace work until requested.
 // Remove unused statement logging and share inherited append construction.
 // Share variable evaluation and preserve the legacy validation slot.
@@ -484,21 +485,9 @@ static std::string_view ParseRuleTargets(const Loc& loc,
   }
   std::string_view targets_string = before_term.substr(0, pos);
   size_t pattern_rule_count = 0;
+  std::string scratch;
   for (auto const& word : WordScanner(targets_string)) {
-    const std::string_view trimmed_word = TrimLeadingCurdir(word);
-    const bool current_directory = IsCurrentDirectoryPath(word);
-    std::string target(trimmed_word);
-    // Preserve parent-relative target spellings for the same reason that
-    // Rule::ParseInputs preserves them: GNU make matches the lexical target
-    // name used by an included makefile. Collapsing ../ here can select a
-    // different implicit rule (or the built-in .c.o fallback).
-    if (target.find("../") == std::string::npos && target != "..")
-      NormalizeMakePath(&target);
-    // NormalizePath uses an empty string for the current directory. In a
-    // rule target, however, a standalone '.' is meaningful: recursive build
-    // systems commonly attach work to that directory target.
-    if (target.empty() && current_directory)
-      target = ".";
+    const auto target = RulePath(word, &scratch);
     targets->push_back(Intern(target));
     if (Rule::IsPatternRule(target)) {
       ++pattern_rule_count;
@@ -739,8 +728,9 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
       stmt->sep == RuleStmt::SEP_EQ || stmt->sep == RuleStmt::SEP_FINALEQ;
   // A whole rule expanded from a variable can introduce its colon and
   // assignment together, so retain assignment recognition for that case.
-  size_t separator_pos = after_targets.find_first_of(
-      is_assignment || !stmt->has_literal_colon ? "=;" : ";");
+  size_t separator_pos = is_assignment || !stmt->has_literal_colon
+                             ? after_targets.find_first_of("=;")
+                             : after_targets.find(';');
   char separator = '\0';
   if (separator_pos != std::string::npos) {
     separator = after_targets[separator_pos];

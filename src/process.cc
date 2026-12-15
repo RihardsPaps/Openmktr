@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Spawn literal recursive invocations directly under the same job lease.
+// Grow the ready queue worker pool only on admission to real shell work.
 // Use the same shell no-op predicate as the direct executor.
 // Share complete writes for oversized shell scripts with graph publication.
 // Keep capture pipes separate from closed standard descriptors during spawn.
@@ -29,8 +31,10 @@
 #include "session.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <spawn.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,6 +47,7 @@
 #include <unordered_set>
 
 #include "fileutil.h"
+#include "flags.h"
 #include "graph_optimization.h"
 #include "jobserver.h"
 #include "log.h"
@@ -52,6 +57,56 @@
 extern char** environ;
 
 namespace {
+
+// Avoid a shell process for a plain recursive recipe. Accept only literal
+// words and continuations between them. A quoted path, substitution, glob,
+// redirection, compound command or custom interpreter needs the shell.
+bool RecursiveArguments(const std::string& cmd,
+                        const std::vector<char*>& env,
+                        std::string* storage,
+                        std::vector<char*>* args) {
+  const auto& exe = g_flags.executable_path;
+  if (exe.empty() || exe.front() != '/' || !HasPrefix(cmd, exe))
+    return false;
+  // sh repairs a missing or stale PWD after -C. Leave it in charge in
+  // that case, including when an explicit export changes this binding.
+  char cwd[PATH_MAX];
+  if (!getcwd(cwd, sizeof(cwd)))
+    return false;
+  bool current = false;
+  for (const char* entry : env) {
+    if (entry && !strncmp(entry, "PWD=", 4)) {
+      current = !strcmp(entry + 4, cwd);
+      break;
+    }
+  }
+  if (!current)
+    return false;
+  *storage = cmd;
+  bool between = true;
+  for (size_t i = 0; i < storage->size(); ++i) {
+    char& c = (*storage)[i];
+    if (c == ' ' || c == '\t') {
+      c = '\0';
+      between = true;
+      continue;
+    }
+    if (between && i + 1 < cmd.size() && c == '\\' && cmd[i + 1] == '\n') {
+      ++i;
+      continue;
+    }
+    if (!c || !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+                ('0' <= c && c <= '9') || strchr("_./-+=,:@%", c)))
+      return false;
+    if (between)
+      args->push_back(&c);
+    between = false;
+  }
+  if (args->empty() || args->front() != exe)
+    return false;
+  args->push_back(nullptr);
+  return true;
+}
 
 constexpr int kBuildSignals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 std::atomic<int> build_signal{0};
@@ -158,7 +213,8 @@ int RunCommandImpl(const std::string& shell,
                    const std::vector<std::string>* extra_env,
                    const std::vector<std::string>* unset_env,
                    std::string_view cleanup_output,
-                   bool* child_interrupted) {
+                   bool* child_interrupted,
+                   const std::function<void()>& admitted) {
   if (GetBuildSignal() != 0)
     return GetBuildSignal();
   // Kbuild uses thousands of dummy recipes. The default shell's ':' has no
@@ -178,6 +234,8 @@ int RunCommandImpl(const std::string& shell,
   if (GetBuildSignal() != 0) {
     return GetBuildSignal();
   }
+  if (admitted)
+    admitted();
   ScopedFilesystemEffect effect;
   ProcessResources resources;
   const char* fifo = getenv("KATI_JOBSERVER_FIFO");
@@ -342,14 +400,19 @@ int RunCommandImpl(const std::string& shell,
   resources.output_stamp =
       cleanup_output.empty() ? "" : GetOutputStamp(cleanup_output);
   RecordStatCounter("process_launch_attempts");
-  int err = posix_spawn(&pid, argv[0], &action, &attr, const_cast<char**>(argv),
+  std::string words;
+  std::vector<char*> args;
+  const bool direct = make_level >= 0 && shell == "/bin/sh" &&
+                      shellflag == "-c" && recipe_path.empty() &&
+                      RecursiveArguments(cmd, child_env, &words, &args);
+  char** launch = direct ? args.data() : const_cast<char**>(argv);
+  int err = posix_spawn(&pid, launch[0], &action, &attr, launch,
                         custom_env ? child_env.data() : environ);
   if (err != 0) {
     if (err == E2BIG) {
       size_t argument_bytes = 0;
-      for (const char* argument : argv)
-        if (argument != nullptr)
-          argument_bytes += strlen(argument) + 1;
+      for (char** argument = launch; *argument; ++argument)
+        argument_bytes += strlen(*argument) + 1;
       size_t environment_bytes = 0;
       size_t largest_environment_entry = 0;
       char* const* environment = custom_env ? child_env.data() : environ;
@@ -475,12 +538,14 @@ int RunCommand(const std::string& shell,
                int make_level,
                const std::vector<std::string>* extra_env,
                const std::vector<std::string>* unset_env,
-               std::string_view cleanup_output) {
+               std::string_view cleanup_output,
+               const std::function<void()>& admitted) {
   bool child_interrupted = false;
   try {
     return RunCommandImpl(shell, shellflag, cmd, redirect_stderr, out,
                           acquire_job_token, on_output, make_level, extra_env,
-                          unset_env, cleanup_output, &child_interrupted);
+                          unset_env, cleanup_output, &child_interrupted,
+                          admitted);
   } catch (const std::system_error& error) {
     WARN("recipe infrastructure failure: %s", error.what());
     return child_interrupted ? SIGKILL : 126 << 8;

@@ -18,6 +18,36 @@ KATI = Path(os.environ.get(
 
 
 class BuildCorrectness(unittest.TestCase):
+    def test_repeated_header_rules_preserve_recipes_and_edge_order(self):
+        self.makefile(
+            "h.h i.h:\nh.h: x.h\nh.h i.h:\n"
+            "x.h:\n\t@touch x.h\nh.h:\n\t@touch h.h\nh.h i.h:\n"
+            "all: h.h i.h h.h | h.h\n"
+            "\t@printf '%s|%s' '$+' '$^' > result\n")
+        (self.directory / "i.h").touch()
+        for flags in (("-j4",), ("--ninja",)):
+            with self.subTest(flags=flags):
+                self.direct(*flags, "all")
+                if "--ninja" in flags:
+                    self.run_command("sh", "./ninja.sh", "-j4", "all")
+                self.assertEqual((self.directory / "result").read_text(),
+                                 "h.h i.h h.h|h.h i.h")
+                for name in ("x.h", "h.h", "result"):
+                    (self.directory / name).unlink()
+
+    def test_implicit_output_attributes_expand_in_lexical_order(self):
+        self.makefile(
+            "z: .KATI_IMPLICIT_OUTPUTS = $(file >>ordered,z)z.peer\n"
+            "z:\n\t@touch z z.peer\n"
+            "a: .KATI_IMPLICIT_OUTPUTS = $(file >>ordered,a)a.peer\n"
+            "a:\n\t@touch a a.peer\nall:\n\t@:\n")
+        for flags in ((), ("--ninja",)):
+            with self.subTest(flags=flags):
+                self.direct(*flags, "all")
+                ordered = self.directory / "ordered"
+                self.assertEqual(ordered.read_text(), "a\nz\n")
+                ordered.unlink()
+
     def test_deep_prerequisites(self):
         depth = 7000
         self.makefile(".SUFFIXES:\n" +
@@ -1800,6 +1830,84 @@ class BuildCorrectness(unittest.TestCase):
                          "wrapper:inner:value:wrapper:outside")
         self.assertEqual((self.directory / "generated").read_text(), "forwarded")
 
+    def test_eval_continued_prerequisites_recheck_literal_and_computed_wildcards(self):
+        headers = self.directory / "include"
+        headers.mkdir()
+        first = "include/first-long-header.h"
+        second = "include/second-long-header.h"
+        (self.directory / first).touch()
+        self.makefile(
+            "DIR := include\n"
+            "deps := \\\n"
+            "  $(wildcard include/first-long-header.h) \\\n"
+            "  $(wildcard include/second-long-header.h) \\\n"
+            "  ./include//./first-long-header.h  \\\n"
+            "  $(wildcard $(DIR)/second-long-header.h)\n"
+            ".PHONY: all\n"
+            "all: $(deps)\n"
+            "\t@printf '%s' '$+' > result\n"
+            "$(deps):\n"
+        )
+        for flags in ((), ("build",)):
+            with self.subTest(flags=flags):
+                extra = self.directory / second
+                if extra.exists():
+                    extra.unlink()
+                self.direct(*flags, "all")
+                result = self.directory / "result"
+                self.assertEqual(result.read_text(), f"{first} {first}")
+                extra.touch()
+                self.direct(*flags, "all")
+                self.assertEqual(result.read_text(), f"{first} {second} {first} {second}")
+
+    def test_lastword_and_eval_follow_current_include_and_assignment_order(self):
+        for name in ("alpha", "beta"):
+            (self.directory / (name + ".mk")).write_text(
+                "$(eval _name := $(lastword $(MAKEFILE_LIST)  \t))\n"
+                "$(eval FLAG := from-file)\n"
+                "$(eval $(basename $(_name)) := $(_name))\n"
+            )
+        self.makefile(
+            "include alpha.mk beta.mk\n"
+            "$(eval _name := changed)\n"
+            "$(eval DELAYED := $$(_name))\n"
+            "$(eval _name := final)\n"
+            "RESULT := $(alpha)|$(beta)|$(FLAG)|$(DELAYED)|$(lastword   )\n"
+            ".PHONY: all\n"
+            "all:\n\t@printf '%s' '$(RESULT)' > result\n"
+        )
+        for flags in ((), ("build",)):
+            with self.subTest(flags=flags):
+                self.direct(*flags, "FLAG=cli", "all")
+                result = self.directory / "result"
+                self.assertEqual(result.read_text(), "alpha.mk|beta.mk|cli|changed|")
+                result.unlink()
+
+    def test_eval_template_keeps_plain_and_computed_references_distinct(self):
+        self.makefile(
+            "KIND := SOURCE\n"
+            "strip := literal\n"
+            "alpha_SOURCE := a.c\n"
+            "beta_SOURCE := b.c\n"
+            "define package\n"
+            "  $(1)_OBJ := $$($(1)_SOURCE:.c=.o)\n"
+            "  $(1)_LABEL := $${strip\t$$(strip)   $$($(1)_$$(KIND))}\n"
+            "  ifeq ($${$(1)_OBJ},a.o)\n"
+            "    SELECTED := $(1)\n"
+            "  endif\n"
+            "endef\n"
+            "$(foreach pkg,alpha beta,$(eval $(call package,$(pkg))))\n"
+            ".PHONY: all\n"
+            "all:\n"
+            "\t@printf '%s' '$(SELECTED)|$(alpha_LABEL)|${beta_LABEL}|$(beta_OBJ)' > result\n"
+        )
+        for flags in ((), ("build",)):
+            with self.subTest(flags=flags):
+                self.direct(*flags, "all")
+                result = self.directory / "result"
+                self.assertEqual(result.read_text(), "alpha|literal a.c|literal b.c|b.o")
+                result.unlink()
+
     def test_eval_macro_folds_dollar_backslash_newline(self):
         self.makefile(
             "toolchains := one\n"
@@ -1850,6 +1958,31 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("--ninja", "--regen", "all")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text(), "ready")
+
+    def test_append_to_empty_simple_variable_preserves_saved_flags(self):
+        self.makefile(
+            "EMPTY :=\nFLAGS :=\nFLAGS += $(EMPTY)\n"
+            "FLAGS += target\nFLAGS += option\n"
+            "include saved.mk\n"
+            "ifneq ($(SAVED),[$(FLAGS)])\n"
+            ".PHONY: FORCE\nsaved.mk: FORCE\nendif\n"
+            "saved.mk:\n\t@printf 'SAVED := [%s]\\n' '$(FLAGS)' > $@\n"
+            "\t@echo remake >> log\n"
+            "all:\n\t@printf '%s' '$(SAVED)' > result\n")
+        saved = self.directory / "saved.mk"
+        log = self.directory / "log"
+        for flags in ((), ("--ninja", "--regen")):
+            for previous in ("target option", "old"):
+                with self.subTest(flags=flags, previous=previous):
+                    saved.write_text(f"SAVED := [{previous}]\n")
+                    log.write_text("")
+                    self.direct(*flags, "all")
+                    if flags:
+                        self.run_command("sh", "./ninja.sh", "all")
+                    self.assertEqual(log.read_text(),
+                                     "remake\n" if previous == "old" else "")
+                    self.assertEqual((self.directory / "result").read_text(),
+                                     "[target option]")
 
     def test_independent_include_remakes_use_job_limit(self):
         self.makefile(".DEFAULT_GOAL := all\n-include a.mk b.mk\n"
@@ -2618,6 +2751,77 @@ class BuildCorrectness(unittest.TestCase):
                 self.assertEqual(os.read(fd, 3), b"xx")
                 os.write(fd, b"xx")
 
+    def test_recursive_jobserver_returns_token_while_last_child_runs(self):
+        # The first recipe must use the inherited slot. Only then supply
+        # a FIFO token to the second. It must become available to another
+        # submake as soon as the first recipe exits.
+        self.makefile("all: a b\na b:\n\t@python3 worker.py\n")
+        (self.directory / "worker.py").write_text(
+            "import os, select, time\n"
+            "from pathlib import Path\n"
+            "fd = os.open('fifo', os.O_RDWR | os.O_NONBLOCK)\n"
+            "try:\n"
+            "    Path('first').touch(exist_ok=False)\n"
+            "except FileExistsError:\n"
+            "    Path('second').touch()\n"
+            "    if not select.select([fd], [], [], 3)[0]:\n"
+            "        raise SystemExit('idle shared token')\n"
+            "else:\n"
+            "    os.write(fd, b'x')\n"
+            "    deadline = time.monotonic() + 3\n"
+            "    while not Path('second').exists():\n"
+            "        if time.monotonic() > deadline: raise SystemExit('no sibling')\n"
+            "        time.sleep(0.01)\n")
+        fifo = self.directory / "fifo"
+        os.mkfifo(fifo)
+        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        env = dict(os.environ, KATI_JOBSERVER_FIFO=str(fifo),
+                   KATI_JOBSERVER_RESERVED="1")
+        result = subprocess.run([str(KATI), "-j2"], cwd=self.directory, env=env,
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(os.read(fd, 2), b"x")
+
+    def test_direct_recursive_siblings_share_automatic_jobserver(self):
+        self.makefile('all: a b\na b:\n\t@"$(MAKE)" -C sub NAME=$@\n'
+                      'include generated.mk\ngenerated.mk:\n\t@touch $@\n')
+        sub = self.directory / "sub"
+        sub.mkdir()
+        (sub / "Makefile").write_text(
+            'all:\n\t@python3 worker.py $(NAME)\n'
+            '\t@"$(MAKE)" -f leaf.mk NAME=$(NAME)\n')
+        (sub / "leaf.mk").write_text(
+            'all: x y\nx y:\n\t@python3 worker.py $(NAME)$@ && "$(MAKE)" -f done.mk\n')
+        (sub / "done.mk").write_text('all:\n\t@echo finished >> done\n')
+        (sub / "worker.py").write_text(
+            "import fcntl, os, sys, time\n"
+            "from pathlib import Path\n"
+            "name = sys.argv[1]\n"
+            "with open('lock', 'a') as lock:\n"
+            "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "    assert len(list(Path().glob('active-*'))) < 2\n"
+            "    Path('active-' + name).touch()\n"
+            "    Path('started-' + name).write_text(os.environ.get('KATI_JOBSERVER_FIFO', ''))\n"
+            "deadline = time.monotonic() + 3\n"
+            "while not all(Path('started-' + n).exists() for n in 'ab'):\n"
+            "    if time.monotonic() > deadline: raise SystemExit('serialized siblings')\n"
+            "    time.sleep(0.01)\n"
+            "time.sleep(0.1)\n"
+            "Path('active-' + name).unlink()\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith('KATI_')}
+        env["TMPDIR"] = "."
+        result = subprocess.run([str(KATI), "-j2"], cwd=self.directory, env=env,
+                                capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual((sub / "done").read_text().splitlines(), ["finished"] * 4)
+        paths = [(sub / ("started-" + n)).read_text()
+                 for n in ("a", "b", "ax", "ay", "bx", "by")]
+        self.assertEqual(len(set(paths)), 1)
+        self.assertTrue(Path(paths[0]).is_absolute())
+        self.assertFalse(Path(paths[0]).exists())
+        self.assertEqual(list(self.directory.glob("kati-jobserver-*")), [])
+
     def test_recursive_siblings_serialize_without_usable_jobserver(self):
         self.makefile('all:\n\t@"$(MAKE)" -f children.mk all\n')
         (self.directory / "children.mk").write_text(
@@ -2741,6 +2945,41 @@ class BuildCorrectness(unittest.TestCase):
                                  [0, 2, 16])
                 self.assertEqual(os.read(fd, 3), tokens)
                 os.write(fd, b"xx")
+
+        # A wrapper may preserve the borrowed slot but drop the FIFO. The
+        # new transport must count that slot as part of the two-job limit.
+        env.pop("KATI_JOBSERVER_FIFO")
+        env["KATI_JOBSERVER_RESERVED"] = "1"
+        (self.directory / "counts").write_text("[0, 0, 0]")
+        result = subprocess.run([str(KATI), "-j2", "all"], cwd=self.directory,
+                                env=env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(json.loads((self.directory / "counts").read_text()),
+                         [0, 2, 16])
+
+    def test_recursive_literal_arguments_and_shell_fallback(self):
+        child = self.directory / "project"
+        child.mkdir()
+        (child / "Makefile").write_text(
+            "all:\n"
+            "\t@$(MAKE) -f child.mk \\\n\t\tVALUE=one/two+three:four first\n"
+            "\t@$(MAKE) -f child.mk VALUE='two words' second > redirected\n"
+            "\t@$(MAKE) -f child.mk VALUE=$$(printf third) third\n")
+        (child / "child.mk").write_text(
+            "first second third:\n"
+            "\t@printf '%s|%s|%s\\n' '$(VALUE)' '$(MAKELEVEL)' '$(PWD)' >> trace\n"
+            "\t@printf '%s' '$@'\n")
+        for pwd in (child, self.directory):
+            result = subprocess.run(
+                [str(KATI), "-C", "project", "-j4", "all"], cwd=self.directory,
+                env={**os.environ, "PWD": str(pwd)}, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            trace = child / "trace"
+            self.assertEqual(trace.read_text().splitlines(),
+                             [f"{value}|1|{child}" for value in
+                              ("one/two+three:four", "two words", "third")])
+            self.assertEqual((child / "redirected").read_text(), "second")
+            trace.unlink()
 
     def test_recursive_make_inherits_job_limit(self):
         self.makefile('all:\n\t@"$(MAKE)" -f child.mk all\n')
@@ -3066,6 +3305,23 @@ class BuildCorrectness(unittest.TestCase):
                       "all:\n\t@printf pass > result\n")
         self.direct("all")
         self.assertEqual((self.directory / "result").read_text(), "pass")
+
+    def test_newer_inputs_preserve_order_across_repeated_headers(self):
+        headers = [f"h{i}" for i in range(256)]
+        for index, name in enumerate(headers + ["out", "force"]):
+            path = self.directory / name
+            path.touch()
+            age = 300 if index in (7, 155, 255) else 100
+            os.utime(path, (age, age))
+        self.makefile(".PHONY: force\n"
+                      "headers := " + " ".join(headers) + "\n"
+                      "out: h155 force $(headers) force h7 $(headers) | order\n"
+                      "\t@printf '%s\\n' '$?' '$^' > trace\n"
+                      "$(headers) order:\n")
+        self.direct("-j8", "out")
+        expected = list(dict.fromkeys(["h155", "force"] + headers))
+        self.assertEqual((self.directory / "trace").read_text().splitlines(),
+                         ["h155 force h7 h255", " ".join(expected)])
 
     def test_newer_inputs_use_target_age_before_prerequisite_recipes(self):
         self.makefile("all: out\nout: dep\n"

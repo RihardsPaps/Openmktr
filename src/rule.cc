@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Intern ordinary prerequisites directly from their expanded text.
 // Skip unused wait groups and allocate deferred expressions on demand.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
@@ -25,6 +26,7 @@
 
 #include "rule.h"
 
+#include <algorithm>
 #include <cctype>
 
 #include "eval.h"
@@ -178,6 +180,7 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
     if (collect_groups)
       wait_group.push_back(input);
   };
+  std::string scratch;
   for (auto const& input : PrerequisiteWords(inputs_str, secondary_expansion)) {
     if (input == "|") {
       is_order_only = true;
@@ -190,23 +193,10 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
       continue;
     }
 
-    const std::string_view trimmed_input = TrimLeadingCurdir(input);
-    const bool current_directory = IsCurrentDirectoryPath(input);
-    std::string trimmed(trimmed_input);
-    // Keep parent-relative names intact.  GNU make uses the spelling of a
-    // prerequisite when matching it against pattern rules; collapsing
-    // "obj/../../../src/foo.o" to "src/foo.o" can change which rule applies.
-    // In particular, it would turn an output-relative prerequisite into a
-    // built-in .c.o fallback.  Ordinary paths are still canonicalized.
-    if (!(secondary_expansion && input.find('$') != std::string_view::npos) &&
-        trimmed.find("../") == std::string::npos && trimmed != "..")
-      NormalizeMakePath(&trimmed);
-    // Keep a standalone current-directory prerequisite distinct from an
-    // empty prerequisite. Recursive makefiles may use '.' as the dependency
-    // that triggers the recursive build of the output directory.
-    if (trimmed.empty() && current_directory)
-      trimmed = ".";
-    const bool has_wildcard = trimmed.find_first_of("*?[") != std::string::npos;
+    const auto trimmed = RulePath(input, &scratch, secondary_expansion);
+    const bool has_wildcard =
+        std::any_of(trimmed.begin(), trimmed.end(),
+                    [](char c) { return c == '*' || c == '?' || c == '['; });
 
     if (has_wildcard) {
       const auto& files = Glob(trimmed);

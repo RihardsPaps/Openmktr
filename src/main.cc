@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share one invocation-owned jobserver across direct recursive builds.
 // Avoid constructing the symbol table for unchanged regeneration requests.
 // Spawn supervised build stages in their own process groups without an
 // intermediate fork when they inherit the working directory.
@@ -1174,6 +1175,13 @@ static int Run(char** argv,
                err->msg.c_str());
     }
 
+    // Provide one budget across include remakes and normal goals. Without
+    // writable temporary storage, keep the serial recursive fallback.
+    std::optional<JobserverOwner> jobserver;
+    if (!g_flags.generate_ninja && g_flags.num_jobs > 1 && !g_flags.explain &&
+        !g_flags.is_syntax_check_only && !jobserver.emplace().Start())
+      LOG("cannot create direct jobserver; serializing recursive recipes");
+
     /*
      * GNU make compatibility:
      *
@@ -1520,6 +1528,9 @@ static int Run(char** argv,
           if (fclose(input) != 0)
             PERROR("close stdin Makefile copy failed");
         }
+        // The owner descriptor closes on exec, discarding any tokens. Do
+        // not advertise that empty FIFO to the restarted invocation.
+        jobserver.reset();
         execvp(argv[0], argv);
         ERROR(
             "*** failed to restart Kati after remaking included makefiles: %s",
@@ -1630,67 +1641,16 @@ static void FindFirstMakefile() {
 }
 
 namespace {
-// Keep launcher resources in one native parent. Its child closes the lease
-// and FIFO descriptors on exec; cancellation is forwarded before cleanup.
 struct NinjaLaunchResources {
   int lease = -1;
-  int fifo_fd = -1;
-  std::string fifo, load_state, recursion_state;
+  std::string load_state, recursion_state;
   ~NinjaLaunchResources() {
     if (lease >= 0)
       close(lease);
-    if (fifo_fd >= 0)
-      close(fifo_fd);
-    if (!fifo.empty())
-      unlink(fifo.c_str());
     if (!load_state.empty())
       unlink(load_state.c_str());
     if (!recursion_state.empty())
       unlink(recursion_state.c_str());
-  }
-  void CreateJobserver() {
-    const char* inherited = getenv("KATI_JOBSERVER_FIFO");
-    if (inherited && *inherited)
-      return;
-    const char* jobs = getenv("KATI_JOBS");
-    char* end = nullptr;
-    errno = 0;
-    unsigned long count = jobs ? strtoul(jobs, &end, 10) : 0;
-    if (!jobs || !*jobs || *end || errno || !count || *jobs == '-')
-      count = 1;
-    const char* temp = getenv("TMPDIR");
-    const std::string base = std::string(temp && *temp ? temp : "/tmp") +
-                             "/kati-jobserver-" + std::to_string(getpid());
-    for (size_t i = 0; i < 1024; ++i) {
-      const std::string path = base + (i ? "-" + std::to_string(i) : "");
-      if (mkfifo(path.c_str(), 0600) == 0) {
-        fifo = path;
-        break;
-      }
-      if (errno != EEXIST)
-        PERROR("cannot create jobserver FIFO %s", path.c_str());
-    }
-    if (fifo.empty())
-      ERROR("cannot create jobserver FIFO: too many name collisions");
-    fifo_fd = open(fifo.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fifo_fd < 0)
-      PERROR("open jobserver FIFO");
-    // A nonblocking fill also bounds oversized job counts to the transport's
-    // capacity instead of hanging before any reader has started.
-    const std::string tokens(1024, 'x');
-    unsigned long written = 0;
-    while (written < count) {
-      const ssize_t n = HANDLE_EINTR(
-          write(fifo_fd, tokens.data(),
-                std::min<unsigned long>(count - written, tokens.size())));
-      if (n < 0 && errno == EAGAIN)
-        break;
-      if (n <= 0)
-        PERROR("initialize jobserver FIFO");
-      written += n;
-    }
-    setenv("KATI_JOBSERVER_FIFO", fifo.c_str(), 1);
-    setenv("KATI_JOBS", std::to_string(written).c_str(), 1);
   }
 };
 }  // namespace
@@ -1729,7 +1689,9 @@ static int HandleRunNinja(const char* load,
     }
     unsetenv("OMKTR_GENERATION_LEASE_FD");
   }
-  resources.CreateJobserver();
+  JobserverOwner jobserver;
+  if (!jobserver.Start())
+    PERROR("cannot create jobserver FIFO");
   // Keep targets after -- completely opaque.
   double limit = *load ? ParseLoadLimit(load) : -1;
   bool load_set = *load;
@@ -1859,7 +1821,7 @@ static int HandleRunNinja(const char* load,
     unsetenv("KATI_RUNTIME_CONTEXT_FD");
   arguments.push_back(nullptr);
   if (!supervise && resources.recursion_state.empty() && state.empty() &&
-      resources.fifo.empty() && resources.lease < 0) {
+      !jobserver.owned() && resources.lease < 0) {
     // The ordinary path needs no additional supervisor or process boundary.
     execvp(arguments.front(), arguments.data());
     PERROR("exec Ninja failed");

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Grow the ready queue worker pool only on admission to real shell work.
 // Share the exact no-op shell check with scheduling and output cleanup.
 // Share direct shell eligibility with deferred recipe execution.
 // Expose process supervision independently from filesystem observations.
@@ -80,6 +81,7 @@ int RunCommand(const std::string& shell,
                int make_level = -1,
                const std::vector<std::string>* extra_env = nullptr,
                const std::vector<std::string>* unset_env = nullptr,
-               std::string_view cleanup_output = {});
+               std::string_view cleanup_output = {},
+               const std::function<void()>& admitted = {});
 
 #endif  // PROCESS_H_
