@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Delay target interning until a Makefile needs evaluation.
 // Share inherited and explicit options without changing recursive transport.
 // Resolve command-line precedence once and retain ordered export names.
 // Expose and version default-off generation-owned Ninja emission shards.
@@ -412,7 +413,8 @@ std::string Flags::LoadLimitOption() const {
   return load_limit < 0 ? "-l" : StringPrintf("-l%.17g", load_limit);
 }
 
-void Flags::Parse(int argc, char** argv) {
+std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
+  std::vector<std::string_view> goals;
   bool valid_graph_transport = true;
   if (const char* inherited = getenv("KATI_GRAPH_SETTINGS")) {
     valid_graph_transport = ReadInheritedGraphOptimizations(inherited, this);
@@ -626,7 +628,7 @@ void Flags::Parse(int argc, char** argv) {
           last_replacement[name] = cl_vars.size();
         cl_vars.push_back(arg);
       } else {
-        targets.push_back(Intern(TrimLeadingCurdir(arg)));
+        goals.push_back(TrimLeadingCurdir(arg));
       }
       continue;
     }
@@ -1023,4 +1025,5 @@ void Flags::Parse(int argc, char** argv) {
   const std::string transport = GraphOptimizationTransport();
   if (setenv("KATI_GRAPH_SETTINGS", transport.c_str(), 1) != 0)
     PERROR("export graph optimization controls");
+  return goals;
 }

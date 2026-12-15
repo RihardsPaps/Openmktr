@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow positional arguments until evaluation needs target symbols.
 // Share reuse modes and diagnostic argument positions.
 // Resolve command-line precedence once and retain ordered export names.
 // Expose policy controls separately from semantic admission model settings.
@@ -167,7 +168,7 @@ struct Flags {
   std::vector<std::string> writable;
   std::vector<Pattern> traced_variables_pattern;
 
-  void Parse(int argc, char** argv);
+  std::vector<std::string_view> Parse(int argc, char** argv);
   std::string LoadLimitOption() const;
 };
 

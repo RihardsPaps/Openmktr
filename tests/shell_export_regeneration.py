@@ -47,6 +47,21 @@ class ShellExportRegeneration(unittest.TestCase):
             root.mkdir()
             yield root, mode
 
+    def test_ordered_goals_survive_clean_and_dirty_regeneration(self):
+        makefile = self.root / "Makefile"
+        command = [str(BINARY), "--ninja", "--regen", "./second", "first"]
+        for marker in ("one", "two"):
+            makefile.write_text(
+                ".PHONY: first second\nfirst:\n\t@:\nsecond:\n"
+                f"\t@printf '%s' '{marker} $(MAKECMDGOALS)' > result\n")
+            subprocess.run(command, cwd=self.root, check=True)
+            graph = (self.root / "build.ninja").resolve(strict=True)
+            subprocess.run(command, cwd=self.root, check=True)
+            self.assertEqual((self.root / "build.ninja").resolve(strict=True), graph)
+            subprocess.run(["sh", "./ninja.sh"], cwd=self.root, check=True)
+            self.assertEqual((self.root / "result").read_text(),
+                             f"{marker} second first")
+
     def test_path_presence_is_part_of_the_stamp(self):
         (self.root / "Makefile").write_text("all:\n\t@:\n")
         command = [str(BINARY), "--ninja", "--regen", "-f", "Makefile", "all"]

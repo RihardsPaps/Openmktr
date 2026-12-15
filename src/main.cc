@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid constructing the symbol table for unchanged regeneration requests.
 // Spawn supervised build stages in their own process groups without an
 // intermediate fork when they inherit the working directory.
 // Reuse command-line names, avoid unused invocation encodings and borrow
@@ -1004,8 +1005,8 @@ SegfaultHandler::~SegfaultHandler() {
 
 static int Run(char** argv,
                const std::string& orig_args,
-               const char* invocation_dir) {
-  const auto& targets = g_flags.targets;
+               const char* invocation_dir,
+               std::vector<std::string_view> goals) {
   double start_time = GetWallTime();
   InvocationEnvironmentIdentity();
   if (g_flags.import_root && getenv("KATI_IMPORT_VALIDATE_ONLY")) {
@@ -1059,6 +1060,13 @@ static int Run(char** argv,
     printf("Explanation uses Make freshness decisions; recipes are not run.\n");
   }
 
+  // A clean stamp and the build supervisor need only the original argv.
+  // Intern in argument order before the bootstrap creates any other symbols.
+  auto& targets = g_flags.targets;
+  targets.reserve(goals.size());
+  for (auto goal : goals)
+    targets.push_back(Intern(goal));
+  std::vector<std::string_view>().swap(goals);
   std::vector<Stmt*> bootstrap_asts;
   ReadBootstrapMakefile(targets, &bootstrap_asts);
   if (Evaluator ev; ev.Start()) {
@@ -2221,7 +2229,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       return stamp_dump_main(argc, argv);
     }
   }
-  g_flags.Parse(argc, argv);
+  auto goals = g_flags.Parse(argc, argv);
   const bool capsules = g_flags.GraphOptimizationEnabled("graph_capsules");
   if (capsules && (g_flags.GraphOptimizationEnabled("resolved_subgraphs") ||
                    g_flags.GraphOptimizationEnabled("recipe_preparation") ||
@@ -2292,7 +2300,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
   // This depends on command line flags.
   if (g_flags.use_find_emulator)
     InitFindEmulator();
-  int r = Run(argv, orig_args, invocation_dir_buf);
+  int r = Run(argv, orig_args, invocation_dir_buf, std::move(goals));
   ReportAllStats(r == 0 ? &route : nullptr);
   return r;
 }

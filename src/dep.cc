@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid capsule state and observation callbacks on ordinary builds.
 // Keep live prerequisite resolution and its variable scopes on an explicit
 // stack. Move rebuilt plans as a unit while retaining published node identity.
 // Keep replay, expansion and wait workspaces off ordinary recursive paths.
@@ -159,6 +160,11 @@ CapsuleDemandSafety& CurrentCapsuleDemandSafety() {
 }
 
 namespace {
+
+bool UseCapsuleSession() {
+  return g_flags.generate_ninja &&
+         g_flags.graph_capsules != Flags::IncrementalEmission::kOff;
+}
 
 // A target-specific += suffix starts with a separator so it can be joined to
 // an inherited value. When that value expands to empty, GNU make omits the
@@ -1380,7 +1386,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   }
 
   void Build(std::vector<Symbol> targets, std::vector<NamedDepNode>* nodes) {
-    graph_capsule::Current().ordinary_demand_complete = false;
+    auto* capsules = UseCapsuleSession() ? &graph_capsule::Current() : nullptr;
+    if (capsules)
+      capsules->ordinary_demand_complete = false;
     if (targets.empty() && !g_flags.gen_all_targets) {
       const std::string default_goal = ev_->EvalVar(Intern(".DEFAULT_GOAL"));
       std::vector<std::string_view> goals;
@@ -1419,12 +1427,10 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       }
     }
 
-    // TODO: LogStats?
-    auto& admission = graph_capsule::Current().admission;
-    if (admission.active())
-      admission.BeginResolution();
+    if (capsules && capsules->admission.active())
+      capsules->admission.BeginResolution();
 
-    if (resolved_allowed_ && graph_capsule::Current().ordinary_recipe_proof &&
+    if (resolved_allowed_ && capsules && capsules->ordinary_recipe_proof &&
         add_parent_directory_edges_ && !ev_->vpaths().empty() &&
         g_flags.ArenaCapsules() && g_flags.capsule_arena_snapshot &&
         g_flags.graph_capsules == Flags::IncrementalEmission::kReuse &&
@@ -1451,9 +1457,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       bool valid = false;
     };
     const bool capture_aggregate =
-        graph_capsule::AggregateCaptureConfigured() &&
-        graph_capsule::Enabled() && g_flags.ArenaCapsules() && capsule_mode_ &&
-        !targets.empty() &&
+        capsule_mode_ && graph_capsule::AggregateCaptureConfigured() &&
+        graph_capsule::Enabled() && !targets.empty() &&
         (targets.size() == 1 ||
          (g_flags.capsule_arena_snapshot &&
           targets.size() <= graph_capsule::kTypedRootLimit)) &&
@@ -1465,28 +1470,28 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       auto* capture = capture_aggregate ? &captures[i] : nullptr;
       std::unique_ptr<CompactAggregateTrace> compact_trace;
       size_t bytes = 0, records = 0;
-      ObservationLog::AggregateStream stream =
-          [&](const ObservationRecord& record) {
-            if (compact_trace) {
-              ++records;
-              return compact_trace->Add(record);
-            }
-            const size_t charge = record.AccountedBytes();
-            if (charge > ObservationBlock::kByteLimit - bytes ||
-                records >= ObservationBlock::kRecordLimit)
-              return false;
-            const std::string encoded = record.Encode();
-            if (capture->wire.size() > ObservationBlock::kByteLimit - 8 ||
-                encoded.size() >
-                    ObservationBlock::kByteLimit - capture->wire.size() - 8)
-              return false;
-            AppendGraphString(encoded, &capture->wire);
-            bytes += charge;
-            ++records;
-            return true;
-          };
+      ObservationLog::AggregateStream stream;
       std::unique_ptr<ObservationLog> trace;
       if (capture && AggregateActionProof(target, nullptr, &capture->proof)) {
+        stream = [&](const ObservationRecord& record) {
+          if (compact_trace) {
+            ++records;
+            return compact_trace->Add(record);
+          }
+          const size_t charge = record.AccountedBytes();
+          if (charge > ObservationBlock::kByteLimit - bytes ||
+              records >= ObservationBlock::kRecordLimit)
+            return false;
+          const std::string encoded = record.Encode();
+          if (capture->wire.size() > ObservationBlock::kByteLimit - 8 ||
+              encoded.size() >
+                  ObservationBlock::kByteLimit - capture->wire.size() - 8)
+            return false;
+          AppendGraphString(encoded, &capture->wire);
+          bytes += charge;
+          ++records;
+          return true;
+        };
         if (targets.size() == 1 && !g_flags.capsule_arena_snapshot &&
             !g_flags.no_builtin_rules) {
           const Rule* root_rule = rules_.at(target).rules.front();
@@ -1506,9 +1511,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       }
       aggregate_trace_in_progress_ = static_cast<bool>(trace);
       mapped_provider_requested_ =
-          (targets.size() == 1 || MixedMappedIsland()) &&
+          capsule_mode_ && (targets.size() == 1 || MixedMappedIsland()) &&
           MappedProviderInput(target).IsValid();
-      availability_vpath_requested_ = targets.size() == 1 &&
+      availability_vpath_requested_ = capsule_mode_ && targets.size() == 1 &&
                                       targets == g_flags.targets &&
                                       VpathAvailabilityRoot(target);
       if (!trace && capsule_mode_ && resolved_allowed_ &&
@@ -1554,8 +1559,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       aggregate_trace_in_progress_ = false;
     }
 
-    if (admission.active()) {
-      admission.EndResolution();
+    if (capsules && capsules->admission.active()) {
+      capsules->admission.EndResolution();
       size_t edges = 0, complex_preparations = 0;
       bool empty_target_scope = rule_vars_.empty();
       for (const auto& node : *storage_) {
@@ -1568,12 +1573,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
              node->rule_vars->unexported().size()))
           empty_target_scope = false;
       }
-      admission.Graph(storage_->size(), edges, complex_preparations,
-                      empty_target_scope);
+      capsules->admission.Graph(storage_->size(), edges, complex_preparations,
+                                empty_target_scope);
     }
     if ((capsule_mode_ && graph_capsule::Enabled()) ||
-        (add_parent_directory_edges_ &&
-         graph_capsule::Current().ordinary_recipe_proof)) {
+        (add_parent_directory_edges_ && capsules &&
+         capsules->ordinary_recipe_proof)) {
       ReuseAttribution safety("capsule.cost.frontend_safety");
       auto& state = graph_capsule::Current();
       bool safe = state.recipe_epoch == ev_->recipe_snapshot_epoch();
@@ -9156,9 +9161,8 @@ void MakeDep(Evaluator* ev,
              std::vector<std::unique_ptr<DepNode>>* storage,
              bool add_parent_directory_edges) {
   ScopedTimeReporter tr("make dep (build)");
-  CurrentCapsuleDemandSafety() = {};
-  if (g_flags.graph_capsules != Flags::IncrementalEmission::kOff &&
-      g_flags.generate_ninja) {
+  if (UseCapsuleSession()) {
+    CurrentCapsuleDemandSafety() = {};
     auto db = std::make_shared<DepBuilder>(ev, rules, rule_vars,
                                            add_parent_directory_edges, storage);
     graph_capsule::Current().builder_owners.push_back(db);
@@ -9179,9 +9183,8 @@ void MakeDep(Evaluator* ev,
              std::vector<ResolvedRoot>* nodes,
              std::vector<std::unique_ptr<DepNode>>* storage,
              bool add_parent_directory_edges) {
-  CurrentCapsuleDemandSafety() = {};
-  if (g_flags.generate_ninja &&
-      g_flags.graph_capsules != Flags::IncrementalEmission::kOff) {
+  if (UseCapsuleSession()) {
+    CurrentCapsuleDemandSafety() = {};
     auto db = std::make_shared<DepBuilder>(ev, rules, rule_vars,
                                            add_parent_directory_edges, storage);
     graph_capsule::Current().builder_owners.push_back(db);
