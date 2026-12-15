@@ -68,6 +68,26 @@ versus 51.149 ms. A single-source change took 11.050 versus 11.493 ms and
 a graph change took 43.860 versus 47.555 ms. The paired intervals for both
 edit cases included zero. Treat these small samples as local measurements.
 
+## Graph shape and toolchain limits
+
+In a separate five-repeat run of `tests/bench.py`, converting 10,000 targets
+with 10,000 variable assignments took 120.453 ms versus 110.883 ms on main
+(+8.6%). Its unchanged regeneration check took 0.880 versus 0.832 ms (+5.7%).
+Flat and nested parallel execution medians rose by 1.9% and 0.2%. The suite
+ran one binary at a time, so these short comparisons are more sensitive to
+machine load than the rotated blocks above.
+
+On a different graph with 10,000 explicit source dependencies, converting
+the whole graph and asking Ninja for the first, middle and last targets
+took 200.277 versus 207.705 ms after settling, and 202.507 versus 210.401 ms
+after changing the last recipe (six rotated blocks). Each run checked all
+three products and verified that only the last output changed after the edit.
+
+Measurements use LLVM 22 throughout. The later [reference package
+refresh](dependencies.md) moved validation to LLVM 23. Unmodified main
+failed to compile there at an unqualified `back_inserter` in `src/command.cc`.
+No timings mix binaries from those two toolchains.
+
 These fixtures measure build overhead. They do not establish whole-project
 speedups or zero regressions across the [full matrix](core-refactor.md).
 The [benchmark instructions](../CONTRIBUTING.md#measure-performance) cover

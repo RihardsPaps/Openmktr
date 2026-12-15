@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Include the exception propagation declarations used by metadata workers.
 // Share bounded filesystem workers with generation publication.
 // Borrow environment strings while hashing and omit unused direct-mode digests.
 // Share the bounded stat identity encoding with generation validation.
@@ -61,6 +62,7 @@
 #include <atomic>
 #include <charconv>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <system_error>
 #include <thread>
