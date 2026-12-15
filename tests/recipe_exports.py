@@ -2,6 +2,7 @@
 # Copyright 2026 Openmktr contributors
 # SPDX-License-Identifier: MPL-2.0
 """Export evaluation boundaries, with expectations checked against GNU 4.4.1."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -58,6 +59,32 @@ class RecipeExports(unittest.TestCase):
 
                 invoke()
                 yield root, invoke
+
+    def test_literal_leaves_recheck_scoped_exports(self):
+        (self.root / "Makefile").write_text(
+            "export LABEL := global\nall: a b c d e\n"
+            "a:\n\t@:\nb:\n\t@printf b > b\nc:\n\t@:\n"
+            "d: LABEL = $(shell printf x >> effects; printf local)\n"
+            "d:\n\t@printenv LABEL > d\ne:\n\t@printenv LABEL > e\n")
+        stats = self.root / "stats.jsonl"
+        subprocess.run([str(BINARY), "--ninja", f"--stats_json={stats}", "all"],
+                       cwd=self.root, env={"PATH": os.environ["PATH"]}, check=True)
+        hits = sum(json.loads(line).get("counters", {}).get(
+            "recipe.static_inspection_hits", 0) for line in stats.read_text().splitlines())
+        self.assertGreater(hits, 0)
+        self.assertFalse((self.root / "effects").exists())
+        subprocess.run(["ninja", "-j4", "all"], cwd=self.root, check=True)
+        self.assertEqual((self.root / "effects").read_text(), "x")
+        self.assertEqual((self.root / "b").read_text(), "b")
+        self.assertEqual((self.root / "d").read_text(), "local\n")
+        self.assertEqual((self.root / "e").read_text(), "global\n")
+
+    def test_silent_noops_still_expand_changed_exports(self):
+        source = ("export VALUE := plain\n.PHONY: all a b c\nall: c\n"
+                  "a:\n\t@:\nb: a\n\t@:\n"
+                  "c: b\n\t@$(eval export VALUE = $$(shell printf x >> effects)):\n")
+        for root, _ in self.modes(source):
+            self.assertEqual((root / "effects").read_text(), "x")
 
     def test_two_recipe_lines_share_one_export_expansion(self):
         source = ("export VALUE = $(shell printf x >> counter; printf value)\n"

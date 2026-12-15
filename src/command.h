@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track literal export revisions for unobserved no-op recipes.
 // Retain ordered export names for one command evaluator.
 // Capture checked recipe reads during the original producer inspection.
 // Share recipe prefix parsing with direct scheduling.
@@ -62,6 +63,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "fileutil.h"
@@ -443,7 +445,9 @@ class CommandEvaluator {
   FileStamp target_age_;
   bool found_new_inputs_;
   void RecipeEnvironment(std::vector<std::string>* values,
-                         std::vector<std::string>* unsets);
+                         std::vector<std::string>* unsets,
+                         bool discard);
+  std::vector<std::pair<Symbol, uint64_t>> literal_exports_;
   std::map<std::string, char> export_names_;
   std::vector<std::string> ambient_;
   uint64_t export_epoch_ = UINT64_MAX;

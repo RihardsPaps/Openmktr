@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse static inspection and skip materializing unconsumed literal exports.
 // Keep no-op export handling consistent with the shell launcher.
 // Reuse ordered export names and avoid duplicate unobserved recipe reads.
 // Reuse metadata reads and scope checks in recipe preparation and replay.
@@ -146,6 +147,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <optional>
@@ -885,7 +887,7 @@ static bool EmptyRecipeScope(const Vars* scope) {
 static bool AmbientMatches(const std::vector<std::string>& ambient) {
   size_t i = 0;
   for (char** entry = environ; entry && *entry; ++entry)
-    if (i == ambient.size() || ambient[i++] != *entry)
+    if (i == ambient.size() || std::strcmp(ambient[i++].c_str(), *entry) != 0)
       return false;
   return i == ambient.size();
 }
@@ -902,23 +904,41 @@ static bool RememberAmbient(std::vector<std::string>* ambient) {
   return true;
 }
 
+static bool BindingsCurrent(
+    const std::vector<std::pair<Symbol, uint64_t>>& bindings) {
+  for (auto [name, revision] : bindings) {
+    const auto* var = name.PeekMaterializedGlobalVar();
+    if (!var || var->FingerprintRevision() != revision)
+      return false;
+  }
+  return true;
+}
+
 // Repeated static commands still expand separately. Only the choice between
 // static and deferred execution is invariant under these exact reads. Never
 // coalesce observation events during preparation capture or scoped lookup.
 struct StaticInspection {
   std::weak_ptr<const void> lifetime;
   uint64_t epoch = 0;
+  bool literal_leaf = false;
   std::string expression;
   std::vector<std::string> ambient;
   std::vector<std::pair<Symbol, uint64_t>> bindings;
 
   static bool Eligible(const DepNode& node, Evaluator* ev) {
     const auto* scope = ev->current_scope();
-    return !active_preparation && g_flags.ArenaCapsules() &&
-           graph_capsule::Enabled() && !node.export_all_variables &&
-           !node.double_colon && !node.runtime_inputs &&
-           !node.actual_inputs.empty() && node.cmds.size() == 1 &&
-           EmptyRecipeScope(scope) && !ev->HasAnyRecipeTargetUpdates() &&
+    if (active_preparation || node.export_all_variables || node.double_colon ||
+        node.runtime_inputs || node.cmds.size() != 1)
+      return false;
+    if (node.actual_inputs.empty()) {
+      if (!node.actual_order_only_inputs.empty() ||
+          !node.cmds.front()->IsLiteral() ||
+          !g_flags.GraphOptimizationEnabled("evaluation"))
+        return false;
+    } else if (!g_flags.ArenaCapsules() || !graph_capsule::Enabled()) {
+      return false;
+    }
+    return EmptyRecipeScope(scope) && !ev->HasAnyRecipeTargetUpdates() &&
            !ev->export_all_variables() && !ev->recipe_export_all() &&
            !g_flags.warn_undefined_variables && !g_flags.enable_debug &&
            !g_flags.dump_include_graph &&
@@ -927,30 +947,30 @@ struct StaticInspection {
   }
 
   bool Current(const DepNode& node, Evaluator* ev) const {
-    if (expression.empty() || lifetime.expired() ||
+    // Literal leaves have no expression reads or producer boundary. Their
+    // text still expands normally. Only the implicit reads can defer them.
+    if (literal_leaf != node.actual_inputs.empty() || lifetime.expired() ||
         lifetime.lock() != ev->ReplayLifetime().lock() ||
         epoch != ev->recipe_snapshot_epoch() ||
-        expression != node.cmds.front()->IncrementalIdentity())
+        (!literal_leaf &&
+         expression != node.cmds.front()->IncrementalIdentity()))
       return false;
-    if (!AmbientMatches(ambient))
-      return false;
-    for (auto [name, revision] : bindings) {
-      const auto* var = name.PeekMaterializedGlobalVar();
-      if (!var || var->FingerprintRevision() != revision)
-        return false;
-    }
-    return true;
+    return AmbientMatches(ambient) && BindingsCurrent(bindings);
   }
 
   void Remember(const DepNode& node,
                 Evaluator* ev,
                 const RecipeInspection& recipe,
                 const RecipeInspection& exports) try {
-    const auto identity = node.cmds.front()->IncrementalIdentity();
-    if (identity.empty() || identity.size() > 65536 ||
-        recipe.visited.size() + exports.visited.size() > 256)
+    if (recipe.visited.size() + exports.visited.size() > 256)
       return;
     StaticInspection next;
+    next.literal_leaf = node.actual_inputs.empty();
+    if (!next.literal_leaf) {
+      next.expression = node.cmds.front()->IncrementalIdentity();
+      if (next.expression.empty() || next.expression.size() > 65536)
+        return;
+    }
     if (!RememberAmbient(&next.ambient))
       return;
     for (const auto* set : {&recipe.visited, &exports.visited})
@@ -967,7 +987,6 @@ struct StaticInspection {
         }
         next.bindings.emplace_back(name, var->FingerprintRevision());
       }
-    next.expression = identity;
     next.lifetime = ev->ReplayLifetime();
     next.epoch = ev->recipe_snapshot_epoch();
     *this = std::move(next);
@@ -1057,27 +1076,22 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   inspection.conservative |= export_inspection.conservative;
   inspection.observable_message |= export_inspection.observable_message;
   inspection.automatic_freshness |= export_inspection.automatic_freshness;
-  // Keep the established static handling of recipes with no producer
-  // boundary. Export effects still belong to an executed target and require
-  // deferral even when that target has no prerequisites.
-  if (node.actual_inputs.empty() && node.actual_order_only_inputs.empty() &&
-      node.DoubleColon().inputs.empty() && !effectful_exports &&
-      !node.export_all_variables) {
-    ev->set_current_scope(nullptr);
-    return false;
-  }
   if (node.export_all_variables)
     inspection.dynamic = inspection.automatic_dynamic = true;
   // Export effects belong to an executed target even when it has no inputs.
   // A graph refresh or an up-to-date invocation must not execute them.
+  const bool has_inputs =
+      !node.actual_inputs.empty() || !node.actual_order_only_inputs.empty();
   const bool runtime_expansion =
       effectful_exports || node.export_all_variables ||
-      ((!node.actual_inputs.empty() ||
-        !node.actual_order_only_inputs.empty()) &&
+      (has_inputs &&
        (inspection.io || inspection.dynamic || inspection.observable_message ||
         inspection.automatic_freshness));
-  profile->inspection_seconds += RuntimeRecipeProfile::Now() - inspection_start;
-  ++profile->inspections;
+  if (runtime_expansion || has_inputs || !node.DoubleColon().inputs.empty()) {
+    profile->inspection_seconds +=
+        RuntimeRecipeProfile::Now() - inspection_start;
+    ++profile->inspections;
+  }
   if (runtime_expansion)
     ++profile->deferred;
   if (!runtime_expansion && node.DoubleColon().inputs.empty()) {
@@ -3976,10 +3990,12 @@ ExportMap RecipeExportNames(Evaluator* ev, bool export_all) {
   return names;
 }
 
-void ExpandEnvironment(Evaluator* ev,
-                       const ExportMap& names,
-                       std::vector<std::string>* values,
-                       std::vector<std::string>* unsets) {
+void ExpandEnvironment(
+    Evaluator* ev,
+    const ExportMap& names,
+    std::vector<std::string>* values,
+    std::vector<std::string>* unsets,
+    std::vector<std::pair<Symbol, uint64_t>>* literals = nullptr) {
   const bool observed = !ev->CanSummarizePreparedOperations();
   values->reserve(names.size());
   for (const auto& entry : names) {
@@ -3992,6 +4008,17 @@ void ExpandEnvironment(Evaluator* ev,
     }
     Symbol symbol = Intern(name);
     Var* variable = ev->LookupVar(symbol);
+    if (literals) {
+      const auto* recursive = dynamic_cast<RecursiveVar*>(variable);
+      if (variable->FingerprintRevision() && !variable->TargetAppend() &&
+          (!variable->IsDefined() || dynamic_cast<SimpleVar*>(variable) ||
+           (recursive && recursive->Expression()->IsLiteral()))) {
+        literals->emplace_back(symbol, variable->FingerprintRevision());
+      } else {
+        literals->clear();
+        literals = nullptr;
+      }
+    }
     if (!variable->IsDefined())
       continue;
     if (!ev->BeginExport(symbol)) {
@@ -4024,10 +4051,12 @@ void GetMakeEnvironment(Evaluator* ev,
   ExpandEnvironment(ev, RecipeExportNames(ev, export_all), values, unsets);
 }
 
-// Cache only the ordered names for ordinary unscoped recipes. Re-evaluate
-// every value, including recursive exports with effects, at each boundary.
+// A silent shell no-op consumes no environment. After the first expansion,
+// unchanged literal bindings need no more work. Always expand expressions
+// that can have effects, and preserve each observed or scoped lookup.
 void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
-                                         std::vector<std::string>* unsets) {
+                                         std::vector<std::string>* unsets,
+                                         bool discard) {
   if (ev_->recipe_export_all() || ev_->export_all_variables() ||
       (ev_->current_scope() && ev_->current_scope()->exported().size()) ||
       active_preparation || !ev_->CanSummarizePreparedOperations()) {
@@ -4036,6 +4065,7 @@ void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
   }
   if (export_epoch_ != ev_->recipe_snapshot_epoch() ||
       !AmbientMatches(ambient_)) {
+    literal_exports_.clear();
     if (!RememberAmbient(&ambient_)) {
       export_epoch_ = UINT64_MAX;
       GetMakeEnvironment(ev_, false, values, unsets);
@@ -4044,7 +4074,16 @@ void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
     export_names_ = RecipeExportNames(ev_, false);
     export_epoch_ = ev_->recipe_snapshot_epoch();
   }
-  ExpandEnvironment(ev_, export_names_, values, unsets);
+  if (discard && EmptyRecipeScope(ev_->current_scope()) &&
+      export_names_.size() <= 256 &&
+      g_flags.GraphOptimizationEnabled("evaluation")) {
+    if (!literal_exports_.empty() && BindingsCurrent(literal_exports_))
+      return;
+    literal_exports_.clear();
+    ExpandEnvironment(ev_, export_names_, values, unsets, &literal_exports_);
+  } else {
+    ExpandEnvironment(ev_, export_names_, values, unsets);
+  }
 }
 
 static std::string ExtractRecursiveDisplay(const DepNode& node, Evaluator* ev) {
@@ -4218,16 +4257,20 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
   const std::string command_shell = ev_->GetShell();
   const std::string command_shellflag = ev_->GetShellFlag();
   std::vector<std::string> environment, unsets;
+  auto silent_noop = [&](const Command& command) {
+    return !command.echo && !command.force_run &&
+           IsShellNoop(command_shell, command_shellflag, command.cmd);
+  };
   if (!result.empty())
-    RecipeEnvironment(&environment, &unsets);
+    RecipeEnvironment(&environment, &unsets,
+                      result.size() == 1 && silent_noop(result.front()));
   for (Command& command : result) {
     command.shell = command_shell;
     command.shellflag = command_shellflag;
     // Export expansion above retains its effects. A silent default-shell
     // colon cannot read the resulting environment; keep the existing no-op
     // representation for both scheduling and recursive import admission.
-    if (!command.echo && !command.force_run &&
-        IsShellNoop(command_shell, command_shellflag, command.cmd))
+    if (silent_noop(command))
       continue;
     if (&command == &result.back()) {
       command.environment = std::move(environment);
