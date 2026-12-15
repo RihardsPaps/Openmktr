@@ -47,6 +47,23 @@ class ShellExportRegeneration(unittest.TestCase):
             root.mkdir()
             yield root, mode
 
+    def test_path_presence_is_part_of_the_stamp(self):
+        (self.root / "Makefile").write_text("all:\n\t@:\n")
+        command = [str(BINARY), "--ninja", "--regen", "-f", "Makefile", "all"]
+        previous = None
+        for path in (None, "", None, "/usr/bin"):
+            environment = {} if path is None else {"PATH": path}
+            for repeat in range(2):
+                result = subprocess.run(command, cwd=self.root, env=environment,
+                                        text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                current = (self.root / "build.ninja").resolve(strict=True)
+                if repeat:
+                    self.assertEqual(current, previous)
+                else:
+                    self.assertNotEqual(current, previous)
+                previous = current
+
     def test_exported_value_is_preserved_by_validation(self):
         for root, mode in self.contexts():
             (root / "Makefile").write_text(

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Distinguish an empty PATH from an absent search path in regeneration.
 // Resolve the VPATH proof filename once per stamp validation.
 // Validate independent grouped probes in bounded batches.
 // Share VPATH probe names and namespaces in bounded regeneration proofs.
@@ -871,7 +872,7 @@ class StampChecker {
       const bool changed =
           s.empty()          ? InvocationEnvironmentIdentity() != s2
           : s == "MAKEFLAGS" ? NormalizeMakeFlags(val) != NormalizeMakeFlags(s2)
-                             : val != s2;
+                             : val != s2 || (!val_c_str && s == "PATH");
       if (changed) {
         if (g_flags.dump_kati_stamp) {
           printf("env %s: dirty (%s => %.*s)\n", s.c_str(), s2.c_str(),

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Record missing environment inputs, including PATH, as unset in the stamp.
 // Traverse live Ninja dependencies with an explicit postorder stack.
 // Track traversal by symbol and emit pinned bindings without a node index.
 // Share import validation and use the visited symbol set for alias checks.
@@ -4777,8 +4778,10 @@ class NinjaGenerator {
           e.str() == "KATI_IMPORT_STATIC_ONLY" ||
           e.str() == "KATI_IMPORT_SOURCE_LIST")
         continue;
-      std::string_view val(getenv(e.c_str()));
-      used_envs_.emplace(e.str(), std::string(val));
+      if (const char* value = getenv(e.c_str()))
+        used_envs_.emplace(e.str(), value);
+      else if (!Evaluator::used_undefined_vars().exists(e))
+        unset_envs_.push_back(e);
     }
     out.close();
     if (!out)
@@ -5096,10 +5099,12 @@ class NinjaGenerator {
       DumpString(fp, identity);
     }
 
-    DumpInt(fp, Evaluator::used_undefined_vars().size());
+    DumpInt(fp, Evaluator::used_undefined_vars().size() + unset_envs_.size());
     for (Symbol v : Evaluator::used_undefined_vars()) {
       DumpString(fp, v.str());
     }
+    for (Symbol v : unset_envs_)
+      DumpString(fp, v.str());
     const bool validate_environment =
         MakefileCacheManager::Get().requires_environment_validation();
     size_t extra_flags = 0;
@@ -5252,6 +5257,7 @@ class NinjaGenerator {
   const std::string shell_;
   const std::string shell_flags_;
   std::map<std::string, std::string> used_envs_;
+  std::vector<Symbol> unset_envs_;
   const std::string kati_binary_, recipe_directory_;
   std::string working_dir_;
   std::string working_prefix_, environment_prefix_, quoted_binary_,
