@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse literal separators when folding long continued expressions.
+// Parse single-delimiter function arguments without repeated string searches.
+// Avoid retaining transient literal assignments and unused identity strings.
+// Read plain variable and function names directly from the expression text.
 // Use built-in replay classification and avoid single-literal list allocations.
 // Share reference evaluation and pattern substitutions.
 // Read nested recipe expressions from their original storage.
@@ -38,6 +42,7 @@
 #include "graph_optimization.h"
 #include "incremental_eval.h"
 
+#include <array>
 #include <vector>
 
 #include "eval.h"
@@ -62,10 +67,13 @@ Value::Value(const Loc& loc) : Evaluable(loc) {}
 Value::~Value() {}
 
 std::string_view Value::IncrementalIdentity() const {
-  if (incremental_identity_.empty() &&
-      !AppendIncrementalIdentity(&incremental_identity_))
-    incremental_identity_.clear();
-  return incremental_identity_;
+  if (!incremental_identity_) {
+    auto identity = std::make_unique<std::string>();
+    if (!AppendIncrementalIdentity(identity.get()) || identity->empty())
+      return {};
+    incremental_identity_ = std::move(identity);
+  }
+  return *incremental_identity_;
 }
 
 std::string Value::DebugString(const Value* v) {
@@ -100,6 +108,37 @@ class Literal : public Value {
  private:
   std::string_view s_;
 };
+
+bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text) {
+  // Leave possible directives, computed names and multiline input to Parser.
+  if (text.empty() || (text.front() >= 'a' && text.front() <= 'z') ||
+      ev->incremental_evaluator()->enabled())
+    return false;
+  const size_t sep = text.find(":=");
+  if (sep == std::string_view::npos)
+    return false;
+  for (char c : text) {
+    if (c == '$' || c == '#' || c == '\\' || c == '\n' || c == '\r' || !c)
+      return false;
+  }
+  const auto name = TrimRightSpace(text.substr(0, sep));
+  const auto value = TrimLeftSpace(text.substr(sep + 2));
+  if (!IsShellIdentifier(name) || value.empty())
+    return false;
+
+  // := copies its result. Keep normal precedence, tracing and side effects
+  // through statement dispatch without retaining the expansion or its AST.
+  Literal lhs(name), rhs(value);
+  AssignStmt stmt;
+  stmt.set_loc(ev->loc());
+  stmt.lhs = &lhs;
+  stmt.rhs = &rhs;
+  stmt.orig_rhs = value;
+  stmt.op = AssignOp::COLON_EQ;
+  stmt.directive = AssignDirective::NONE;
+  stmt.Eval(ev);
+  return true;
+}
 
 class ValueList : public Value {
  public:
@@ -752,6 +791,29 @@ Value* ParseDollar(Loc* loc, std::string_view s, size_t* index_out) {
   }
 
   char terms[] = {cp, ':', ' ', '\t', '\n', '\r', 0};
+  // Plain names in expanded $(eval ...) text account for many short-lived
+  // Literal nodes. Borrow the token until lookup instead. Nested names,
+  // substitutions, escapes and diagnostic cases use the full parser below.
+  for (size_t i = 2; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c == cp) {
+      if (i == 2)
+        break;
+      *index_out = i + 1;
+      return new SymRef(start_loc, Intern(s.substr(2, i - 2)));
+    }
+    if (c == ' ' || c == '\t') {
+      if (const FuncInfo* fi = GetFuncInfo(s.substr(2, i - 2))) {
+        Func* func = new Func(start_loc, fi);
+        ParseFunc(loc, func, s, i + 1, terms, index_out);
+        return func;
+      }
+      break;
+    }
+    if (c == '$' || c == '\\' || c == ':' || c == '(' || c == '{' ||
+        c == '\n' || c == '\r' || c == '\0')
+      break;
+  }
   for (size_t i = 2;;) {
     size_t n;
     Value* vname =
@@ -854,16 +916,33 @@ Value* ParseExprImpl(Loc* loc,
   if (!s.empty() && s.back() == '\r')
     s.remove_suffix(1);
 
+  // Plain text dominates long assignments and the final argument of many
+  // builtins. Skip it in one tight scan while leaving nesting, escaping and
+  // delimiter handling to the same parser for every expression.
+  static constexpr auto special = [] {
+    std::array<bool, 256> table{};
+    for (char c : "$\\#(){}")
+      table[static_cast<unsigned char>(c)] = true;
+    return table;
+  }();
+  const bool skip_text =
+      !terms || ((terms[0] == ')' || terms[0] == '}') && !terms[1]);
   size_t b = 0;
   char save_paren = 0;
   int paren_depth = 0;
   size_t i;
   std::vector<Value*> list;
   for (i = 0; i < s.size(); i++) {
+    if (skip_text) {
+      while (i < s.size() && !special[static_cast<unsigned char>(s[i])])
+        ++i;
+      if (i == s.size())
+        break;
+    }
     Loc item_loc = *loc;
 
     char c = s[i];
-    if (terms && strchr(terms, c) && !save_paren) {
+    if (terms && !save_paren && strchr(terms, c)) {
       break;
     }
 
@@ -954,10 +1033,18 @@ Value* ParseExprImpl(Loc* loc,
         if (terms && strchr(terms, ' ')) {
           break;
         }
-        if (i > b) {
-          list.push_back(new Literal(TrimRightSpace(s.substr(b, i - b))));
+        const auto trimmed = TrimRightSpace(s.substr(b, i - b));
+        // Continued lists commonly already have the separator in their
+        // backing text. Keep it with the preceding literal when the result
+        // is already a list, so a list never becomes a bare literal.
+        if (!list.empty() && trimmed.size() < i - b &&
+            s[b + trimmed.size()] == ' ') {
+          list.push_back(new Literal(s.substr(b, trimmed.size() + 1)));
+        } else {
+          if (i > b)
+            list.push_back(new Literal(trimmed));
+          list.push_back(new Literal(std::string_view(" ")));
         }
-        list.push_back(new Literal(std::string_view(" ")));
         // Skip the current escaped newline
         i += 2;
         if (n == '\r' && i < s.size() && s[i] == '\n') {

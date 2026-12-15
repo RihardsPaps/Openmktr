@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Cover borrowed, normalized and deferred Make rule names.
+// Compare reverse word lookup with bounded forward iteration.
 // Own invocation state and publish coherent generations with typed freshness.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
@@ -48,6 +50,16 @@ void TestWordScanner() {
   ASSERT_EQ(ss[1], "bar");
   ASSERT_EQ(ss[2], "baz");
   ASSERT_EQ(ss[3], "hogeeeeeeeeeeeeeeee");
+
+  // Include prefixes ending inside words, after NUL and in trailing space.
+  constexpr char input[] = " \talpha beta\v\f\ngamma\r\n\0delta\0\0 xyz";
+  for (size_t n = 0; n <= sizeof(input); ++n) {
+    WordScanner words(std::string_view(input, n));
+    std::string_view last;
+    for (auto word : words)
+      last = word;
+    ASSERT_EQ(words.Last(), last);
+  }
 }
 
 void TestHasPrefix() {
@@ -144,6 +156,17 @@ static std::string NormalizeMakePath(std::string s) {
 }
 
 void TestNormalizePath() {
+  std::string scratch;
+  ASSERT_EQ(RulePath("././", &scratch), ".");
+  ASSERT_EQ(RulePath(".//file", &scratch), "file");
+  ASSERT_EQ(RulePath("./obj//./a.o", &scratch), "obj/a.o");
+  ASSERT_EQ(RulePath("obj/../src//a.c", &scratch), "obj/../src//a.c");
+  ASSERT_EQ(RulePath("/src/./dir//", &scratch), "/src/dir/");
+  ASSERT_EQ(RulePath("obj/..", &scratch), "");
+  ASSERT_EQ(RulePath("$(src)//a.c", &scratch, true), "$(src)//a.c");
+  ASSERT_EQ(RulePath("$(src)//a.c", &scratch), "$(src)/a.c");
+  const std::string path = "/workspace/include/ordinary-header.h";
+  assert(RulePath(path, &scratch).data() == path.data());
   ASSERT_EQ(TrimLeadingCurdir(".//ltmain.sh"), "ltmain.sh");
   ASSERT_EQ(TrimLeadingCurdir("././file"), "file");
   ASSERT_EQ(TrimLeadingCurdir("/absolute"), "/absolute");

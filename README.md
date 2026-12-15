@@ -1,4 +1,6 @@
 > FORK MODIFICATION NOTICE (2026)
+> Documented an optional profile-guided build and its training workload.
+> Documented shared job limits for direct recursive builds.
 > Documented checked VPATH provider regeneration and stamp migration.
 > Documented opt-in dependency graph reuse and its verification limits.
 > Reconciled current usage, Portage manager interfaces and measured performance.
@@ -113,6 +115,19 @@ dependency.
 The checked-in [build graph](build.ninja) uses C++17, Clang++, libc++, LLVM's
 lld linker, and ThinLTO. Ninja's `deps = gcc` setting names a compiler depfile
 format; it does not invoke GCC.
+
+### Optional profile-guided build
+
+From a fresh source directory in the reference Chimera environment, run
+`sh tools/build_profile.sh` to build and test `out/profile/use/omktr`.
+The script uses a synthetic library graph and the project's evaluation and
+recursion tests for LLVM profile training. It runs the correctness suite
+against the optimized binary and leaves the standard `./omktr` unchanged.
+
+Use matching Clang, LLD and llvm-profdata releases with the LLVM profiling
+runtime and the test dependencies in the [Dockerfile](Dockerfile). Set
+`JOBS` to limit parallelism. The script uses all available CPUs by default
+and refuses to overwrite an existing `out/profile` directory.
 
 ### Build and test in a container
 
@@ -426,6 +441,10 @@ flowchart LR
 See the [source layout](CONTRIBUTING.md#find-the-implementation) for implementation entry points.
 
 Recursive recipes using `$(MAKE)` invoke Openmktr through its executable path.
+Direct builds with `-jN` and more than one job share a FIFO jobserver across
+subdirectories. Each recursive shell lends its slot to its child. If Openmktr
+cannot create a FIFO in the temporary directory or use an inherited one,
+it serializes sibling recursive commands to keep concurrency bounded.
 Opaque child builds evaluate their own Makefiles at execution time. Aggressive mode can import eligible static child graphs (see the optimization guide). In Ninja mode,
 the generated launcher supplies the shared Openmktr jobserver for those children.
 

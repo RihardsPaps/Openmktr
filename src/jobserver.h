@@ -4,8 +4,31 @@
 #ifndef JOBSERVER_H_
 #define JOBSERVER_H_
 
+#include <string>
+#include "scoped_fd.h"
+
+// The launcher keeps one filled FIFO alive for the entire build. An
+// inherited FIFO remains the responsibility of the process that created it.
+class JobserverOwner {
+ public:
+  JobserverOwner() = default;
+  JobserverOwner(const JobserverOwner&) = delete;
+  JobserverOwner& operator=(const JobserverOwner&) = delete;
+  ~JobserverOwner();
+  bool Start();
+  bool owned() const { return !fifo_.empty(); }
+
+ private:
+  int fifo_fd_ = -1;
+  std::string fifo_;
+};
+
 // Check that the inherited jobserver can be opened as a read/write FIFO.
 bool IsKatiJobserverAvailable();
+
+// Coordinate timestamp-based writes by sibling submakes. Closing the
+// descriptor releases the lock, independently of the FIFO token leases.
+ScopedFd LockSiblingOutput(const std::string& output, int level);
 
 // Acquire and release one slot from the optional inherited Kati jobserver.
 // -1 means no slot; -2 is the inherited slot reserved by a parent recipe.
@@ -34,8 +57,8 @@ class RecipeAdmission {
   int fd_ = -1;
 };
 
-// A lease returns exactly the reservation it acquired. It never closes the
-// shared FIFO descriptor, whose lifetime belongs to the jobserver transport.
+// The reservation belongs to the process. Overlapping leases release a
+// shared token first, keeping the inherited slot for the final active job.
 class JobLease {
  public:
   explicit JobLease(bool acquire = true);

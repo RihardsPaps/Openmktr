@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse interned prerequisite names and already planned direct dependencies.
 // Avoid capsule state and observation callbacks on ordinary builds.
 // Keep live prerequisite resolution and its variable scopes on an explicit
 // stack. Move rebuilt plans as a unit while retaining published node identity.
@@ -294,7 +295,7 @@ void ApplyOutputPattern(const Rule& r,
     return;
   }
   if (r.output_patterns.empty()) {
-    copy(inputs.begin(), inputs.end(), back_inserter(*out_inputs));
+    out_inputs->insert(out_inputs->end(), inputs.begin(), inputs.end());
     return;
   }
   CHECK(r.output_patterns.size() == 1);
@@ -1219,7 +1220,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     for (const Rule* rule : rules) {
       bool is_suffix_list = false;
       for (Symbol output : rule->outputs) {
-        if (output == Intern(".SUFFIXES")) {
+        if (output.str() == ".SUFFIXES") {
           is_suffix_list = true;
           break;
         }
@@ -1418,11 +1419,10 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         }
       }
 
-      for (const auto& p : rules_) {
-        Symbol t = p.first;
+      for (Symbol t : OrderedTargets()) {
         if (!non_root_targets.exists(t) && !IsSpecialTarget(t) &&
             !IsActiveSuffixRule(t)) {
-          targets.push_back(p.first);
+          targets.push_back(t);
         }
       }
     }
@@ -3562,11 +3562,20 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       implicit_rules_->Add(rule->output_patterns.front().str(), rule.get(),
                            order->second, false);
     }
-    for (auto& p : rules_) {
-      auto vars = LookupRuleVars(p.first);
-      if (!vars) {
+    // Most builds have neither attribute. Otherwise preserve lexical
+    // evaluation order, including bindings added by an earlier expansion
+    // and newly introduced peers that sort after the current target.
+    if (std::none_of(rule_vars_.begin(), rule_vars_.end(), [&](const auto& p) {
+          return p.second->count(implicit_outputs_var_name_) ||
+                 p.second->count(validations_var_name_);
+        }))
+      return;
+    auto targets = OrderedTargets();
+    for (Symbol target : targets) {
+      auto* vars = LookupRuleVars(target);
+      if (!vars)
         continue;
-      }
+      RuleMerger& merger = rules_.at(target);
       auto var = vars->Lookup(implicit_outputs_var_name_);
       if (var->IsDefined()) {
         std::string implicit_outputs;
@@ -3574,8 +3583,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
         for (std::string_view output : WordScanner(implicit_outputs)) {
           Symbol sym = Intern(TrimLeadingCurdir(output));
-          rules_[sym].SetImplicitOutput(sym, p.first, &p.second);
-          p.second.implicit_outputs.push_back(sym);
+          rules_[sym].SetImplicitOutput(sym, target, &merger);
+          merger.implicit_outputs.push_back(sym);
+          targets.insert(sym);
         }
       }
 
@@ -3586,7 +3596,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
         for (std::string_view validation : WordScanner(validations)) {
           Symbol sym = Intern(TrimLeadingCurdir(validation));
-          p.second.validations.push_back(sym);
+          merger.validations.push_back(sym);
         }
       }
     }
@@ -3656,10 +3666,22 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     // merely an implicit-chain intermediate.  Automake, for example, lists
     // generated lexer.c in distdir prerequisites even when the current goal
     // is an executable; GNU make retains that generated source after build.
-    for (Symbol input : rule->inputs)
-      explicit_prerequisites_.insert(Intern(TrimLeadingCurdir(input.str())));
-    for (Symbol input : rule->order_only_inputs)
-      explicit_prerequisites_.insert(Intern(TrimLeadingCurdir(input.str())));
+    for (const auto* group : {&rule->inputs, &rule->order_only_inputs}) {
+      for (Symbol input : *group) {
+        const auto& name = input.str();
+        explicit_prerequisites_.insert(
+            HasPrefix(name, "./") ? Intern(TrimLeadingCurdir(name)) : input);
+      }
+    }
+    // Compiler depfiles often repeat the same empty header declarations.
+    // The first occurrence carries the source location; subsequent copies
+    // add no prerequisites, commands or attributes. Keep the full rule
+    // catalogue for Ninja replay and every suffix and double-colon rule.
+    const bool empty_declaration =
+        !g_flags.generate_ninja && !rule->is_double_colon &&
+        !rule->secondary_expansion && !rule->has_wait && rule->cmds.empty() &&
+        rule->inputs.empty() && rule->order_only_inputs.empty() &&
+        rule->output_patterns.empty() && dotless_suffixes_.empty();
     for (Symbol output : rule->outputs) {
       // Built-in suffix rules precede the user's makefile, but must never
       // become its default goal.  An empty .SUFFIXES declaration can make
@@ -3671,9 +3693,14 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           !IsActiveSuffixRule(output)) {
         first_rule_ = output;
       }
+      if (empty_declaration && output.get(0) != '.') {
+        if (empty_declarations_.exists(output))
+          continue;
+        empty_declarations_.insert(output);
+      }
       rules_[output].AddRule(output, rule);
 
-      if (output == Intern(".DEFAULT"))
+      if (output.str() == ".DEFAULT")
         default_rule_ = std::make_shared<Rule>(*rule);
 
       PopulateSuffixRule(rule, output);
@@ -3733,6 +3760,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   }
 
   Vars* LookupRuleVars(Symbol o) {
+    if (rule_vars_.empty())
+      return nullptr;
     auto found = rule_vars_.find(o);
 
     if (found != rule_vars_.end())
@@ -3785,8 +3814,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       // Only facts read by the pure feasibility search belong to its identity.
       // Recipe text/target-variable changes retain results; definition order,
       // rule presence, pattern prerequisites and suffix precedence do not.
-      for (const auto& rule : rules_)
-        text(rule.first.str());
+      for (Symbol target : OrderedTargets())
+        text(target.str());
       text("patterns");
       auto rule = [&](const Rule* r) {
         symbols(r->outputs);
@@ -5846,6 +5875,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       AttachChild(n, input, kind, child);
       parent->exports.reset();
       return child;
+    }
+    // Direct builds reuse a completed (or cyclic) provider before opening a
+    // child scope. Attach every occurrence: target-specific inheritance and
+    // automatic variables still depend on the individual parent edges.
+    if (parent && kind < 2 && !g_flags.generate_ninja && !g_flags.stats_json) {
+      const auto found = done_.find(*input);
+      if (found != done_.end()) {
+        AttachChild(n, input, kind, found->second);
+        return found->second;
+      }
     }
     ScopedInheritedExports local;
     auto& export_scope = parent ? parent->exports.emplace() : local;
@@ -8478,7 +8517,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       RecordStatCounter("dependency.ordinary_resolver_entries");
     LOG("BuildPlan: %s for %s", output.c_str(), needed_by.c_str());
 
-    demanded_outputs_.insert(output);
+    if (g_flags.generate_ninja)
+      demanded_outputs_.insert(output);
 
     auto found = done_.find(output);
     if (found != done_.end()) {
@@ -8975,7 +9015,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       return lhs.str() < rhs.str();
     }
   };
-  std::map<Symbol, RuleMerger, TargetComp> rules_;
+  std::set<Symbol, TargetComp> OrderedTargets() const {
+    std::set<Symbol, TargetComp> targets;
+    for (const auto& entry : rules_)
+      targets.insert(entry.first);
+    return targets;
+  }
+  // Look up the interned name on each edge. Only order-sensitive passes
+  // need to compare target strings. References survive insertion of peers.
+  std::unordered_map<Symbol, RuleMerger> rules_;
+  SymbolSet empty_declarations_;
   const std::unordered_map<Symbol, Vars*>& rule_vars_;
   struct CapsuleContractCertificate {
     const DepNode* node;

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow stable observation keys for repeated wildcard lookups.
 // Include the exception propagation declarations used by metadata workers.
 // Share bounded filesystem workers with generation publication.
 // Borrow environment strings while hashing and omit unused direct-mode digests.
@@ -901,12 +902,10 @@ class GlobCache {
       Invalidate();
       filesystem_epoch_ = filesystem_epoch;
     }
-    // WordScanner returns views into a larger expansion buffer.  Materialize
-    // the cache key before calling any C API: pat.data() is not required to
-    // point at a NUL-terminated string.
-    std::string key(pat);
-    auto& cached = live_[key];
-    if (cached.epoch != epoch_) {
+    auto found = live_.find(pat);
+    if (found == live_.end() || found->second.epoch != epoch_) {
+      // Only a fresh probe needs a NUL-terminated copy of the bounded word.
+      std::string key(pat);
       GlobMap::mapped_type files;
       if (strcspn(key.c_str(), "?*[\\") != key.size()) {
         glob_t gl = {};
@@ -925,7 +924,11 @@ class GlobCache {
           files.push_back(key);
       }
       auto [observation, first] =
-          observations_.try_emplace(key, std::move(files));
+          observations_.try_emplace(std::move(key), std::move(files));
+      // Map nodes survive rehash. Clear drops the views before their owners.
+      if (found == live_.end())
+        found = live_.try_emplace(observation->first).first;
+      auto& cached = found->second;
       if (first) {
         cached.files = &observation->second;
       } else {
@@ -945,7 +948,7 @@ class GlobCache {
     if (filesystem_epoch != FilesystemObservationEpoch() ||
         FilesystemEffectsActive())
       inconsistent_ = true;
-    return *cached.files;
+    return *found->second.files;
   }
 
   const GlobMap& GetAll() const { return observations_; }
@@ -972,7 +975,7 @@ class GlobCache {
     size_t epoch = 0;
     const GlobMap::mapped_type* files = nullptr;
   };
-  std::unordered_map<std::string, Result> live_;
+  std::unordered_map<std::string_view, Result> live_;
   GlobMap observations_;
   // Includes may still be iterating an earlier snapshot when an effect runs.
   std::deque<GlobMap::mapped_type> changed_;

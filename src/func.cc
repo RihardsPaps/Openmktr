@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow glob results during ordinary direct execution.
+// Scan lastword from the end and avoid retaining immediate eval temporaries.
 // Share replay metadata with dispatch and allocate call bindings together.
 // Share paired built-ins, file writes and diagnostic setup.
 // Share immediate shell expansion, captured environments and ordered replay.
@@ -313,11 +315,7 @@ void LastwordFunc(const std::vector<Value*>& args,
                   Evaluator* ev,
                   std::string* s) {
   const std::string&& text = args[0]->Eval(ev);
-  std::string_view last;
-  for (std::string_view tok : WordScanner(text)) {
-    last = tok;
-  }
-  s->append(last);
+  s->append(WordScanner(text).Last());
 }
 
 void JoinFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
@@ -342,12 +340,27 @@ void JoinFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 void WildcardFunc(const std::vector<Value*>& args,
                   Evaluator* ev,
                   std::string* s) {
-  const std::string&& pat = args[0]->Eval(ev);
+  std::string expanded;
+  std::string_view pat;
+  if (args[0]->IsLiteral()) {
+    pat = args[0]->GetLiteralValueUnsafe();
+  } else {
+    args[0]->Eval(ev, &expanded);
+    pat = expanded;
+  }
   COLLECT_STATS("func wildcard time");
   // Note GNU make does not delay the execution of $(wildcard) so we
   // do not need to check avoid_io here.
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(pat)) {
+    // Only Ninja regeneration consumes the native query log. Glob itself
+    // still records filesystem observations for direct execution.
+    if (!g_flags.generate_ninja && !ev->incremental_evaluator()->Observing() &&
+        !HasValidatedEvaluationPrefix()) {
+      for (const auto& file : Glob(tok))
+        ww.Write(file);
+      continue;
+    }
     std::vector<std::string> files;
     std::string packed;
     if (ReuseValidatedQuery(CommandOp::GLOB, std::string(tok), &packed)) {
@@ -519,26 +532,27 @@ void EvalFunc(const std::vector<Value*>& args, Evaluator* ev, std::string*) {
         "--strict-compat: $(eval) in a recipe changes Make state at "
         "execution time; Ninja expands recipes during conversion. "
         "Use direct mode or move the eval outside the recipe.");
-  // Keep backing text alive for the invocation: expression nodes borrow views.
   ev->CheckStack();
+  std::string text;
+  args[0]->Eval(ev, &text);
+  if (ev->avoid_io()) {
+    KATI_WARN_LOC(ev->loc(),
+                  "*warning*: $(eval) in a recipe is not recommended: %s",
+                  text.c_str());
+  }
+  if (TryEvalLiteralAssignment(ev, text))
+    return;
+
+  // Keep backing text alive for the invocation: expression nodes borrow views.
   struct EvalText {
     std::deque<std::string> buffers;
   };
   auto& buffers = SessionService<EvalText>().buffers;
-  buffers.emplace_back();
-  std::string* text = &buffers.back();
-  args[0]->Eval(ev, text);
-  if (ev->avoid_io()) {
-    KATI_WARN_LOC(ev->loc(),
-                  "*warning*: $(eval) in a recipe is not recommended: %s",
-                  text->c_str());
-  }
+  buffers.push_back(std::move(text));
   std::vector<Stmt*> stmts;
-  Parse(*text, ev->loc(), &stmts);
-  for (Stmt* stmt : stmts) {
+  Parse(buffers.back(), ev->loc(), &stmts);
+  for (Stmt* stmt : stmts)
     stmt->Eval(ev);
-    // delete stmt;
-  }
 }
 
 // A hack for Android build. We need to evaluate things like $((3+4))

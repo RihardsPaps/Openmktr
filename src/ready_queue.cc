@@ -12,11 +12,11 @@
 #include <stdexcept>
 #include <thread>
 
-ReadyQueueStats RunReadyQueue(const std::vector<ReadyTask>& tasks,
-                              size_t jobs,
-                              const std::function<void(size_t)>& execute,
-                              const std::function<bool(size_t)>& can_inline,
-                              const std::function<void()>& cancel) {
+ReadyQueueStats RunReadyQueue(
+    const std::vector<ReadyTask>& tasks,
+    size_t jobs,
+    const std::function<void(size_t, const std::function<void()>&)>& execute,
+    const std::function<void()>& cancel) {
   ReadyQueueStats stats;
   if (tasks.empty())
     return stats;
@@ -48,6 +48,7 @@ ReadyQueueStats RunReadyQueue(const std::vector<ReadyTask>& tasks,
   std::exception_ptr failure;
   bool stopping = false;
   size_t active = 0;
+  size_t blocking = 0;
   size_t finished = 0;
   std::vector<std::thread> workers;
   BuildSession* session = BuildSession::Active();
@@ -69,31 +70,31 @@ ReadyQueueStats RunReadyQueue(const std::vector<ReadyTask>& tasks,
           ++active;
           stats.peak_active = std::max(stats.peak_active, active);
         }
-        const bool inline_work =
-            tasks[id].inline_work || (can_inline && can_inline(id));
-        {
-          std::lock_guard<std::mutex> lock(mutex);
-          if (stopping)
+        bool admitted = false;
+        execute(id, [&] {
+          if (admitted)
             return;
-          if (inline_work) {
-            ++stats.inline_tasks;
-          } else {
-            // Pure metadata/no-op graphs create no threads. Expand the pool
-            // only when real work and additional ready tasks can overlap.
-            const size_t wanted =
-                std::min(jobs - 1, workers.size() + ready.size());
-            while (workers.size() < wanted) {
-              workers.emplace_back([&] {
-                SessionBinding binding(session);
-                work();
-              });
-            }
+          admitted = true;
+          // Only expand when all participants are busy. With a shared
+          // jobserver, this leaves one prospective reader instead of a
+          // full local pool blocked in every recursive invocation.
+          std::lock_guard<std::mutex> lock(mutex);
+          ++blocking;
+          if (!stopping && !ready.empty() && blocking > workers.size() &&
+              blocking < jobs) {
+            workers.emplace_back([&] {
+              SessionBinding binding(session);
+              work();
+            });
           }
-        }
-        execute(id);
+        });
         bool wake;
         {
           std::lock_guard<std::mutex> lock(mutex);
+          if (admitted)
+            --blocking;
+          else
+            ++stats.inline_tasks;
           --active;
           ++finished;
           for (size_t dependent : dependents[id])

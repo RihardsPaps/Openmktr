@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Pool append-only symbol index nodes for the invocation.
 // Read global slots once and join symbol names without copying the list.
 // Avoid binding allocations on reads and remove the unused thread guard.
 // Refuse new symbols before publishing a private resolver observation.
@@ -38,6 +39,7 @@
 #include <string.h>
 
 #include <deque>
+#include <memory_resource>
 #include <unordered_map>
 
 #include "incremental_eval.h"
@@ -226,7 +228,9 @@ class Symtab {
   }
 
  private:
-  std::unordered_map<std::string_view, Symbol> symtab_;
+  // Interned names are never erased. Reclaim index allocations together.
+  std::pmr::monotonic_buffer_resource index_storage_;
+  std::pmr::unordered_map<std::string_view, Symbol> symtab_{&index_storage_};
   std::deque<std::string> storage_;
   std::vector<std::string*> symbols_;
 };

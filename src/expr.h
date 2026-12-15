@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Allocate expression identities on demand and evaluate literal assignments.
 // Borrow already-computed expression identity for bounded optional reuse.
 // Own invocation state and publish coherent generations with typed freshness.
 // Validate serialized runtime expressions before lazily restoring their ASTs.
@@ -71,7 +72,8 @@ class Value : public Evaluable, public SessionAllocated<Value> {
   // Borrow only an identity already produced by an ordinary proof; do not
   // materialize evaluator-owned AST bytes for an optional memo lookup.
   std::string_view ExistingIncrementalIdentity() const {
-    return incremental_identity_;
+    return incremental_identity_ ? std::string_view(*incremental_identity_)
+                                 : std::string_view{};
   }
   // Opt in only when construction is complete and no live Var object is
   // embedded in the structural identity. Symbolic references remain reads.
@@ -106,8 +108,11 @@ class Value : public Evaluable, public SessionAllocated<Value> {
   virtual bool AppendIncrementalIdentity(std::string*) const { return false; }
 
  private:
-  mutable std::string incremental_identity_;
+  mutable std::unique_ptr<std::string> incremental_identity_;
 };
+
+// Handle a single literal := statement whose operands cannot escape the call.
+bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text);
 
 enum struct ParseExprOpt {
   NORMAL = 0,

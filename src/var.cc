@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid a leading separator when appending to an empty simple variable.
 // Keep visibility and diagnostic text only on annotated variables.
 // Prepare borrowed scope copies before publishing their bindings.
 // Invalidate frozen scope views on every binding/export mutation.
@@ -211,7 +212,8 @@ void SimpleVar::AppendVar(Evaluator* ev, Value* v) {
     SetTargetAppend(Value::NewExpr(v->Location(), TargetAppend(),
                                    Value::NewLiteral(" "),
                                    Value::NewLiteral(Intern(buf).str())));
-  v_.push_back(' ');
+  if (!v_.empty())
+    v_.push_back(' ');
   v_ += buf;
   definition_ = ev->CurrentFrame();
 }

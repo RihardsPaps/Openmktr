@@ -10,10 +10,11 @@
 
 // A resolved acyclic task graph. Workers never wait for prerequisite tasks:
 // a shared coordinator makes tasks ready and records completion under one lock.
-// The caller participates; both callbacks may run on bound worker threads.
+// The caller participates. An executing task calls its second argument when
+// admitted to blocking work. The callback is valid only during that task.
+// Metadata and no-op tasks need no extra worker or advance classification.
 struct ReadyTask {
   std::vector<size_t> dependencies;
-  bool inline_work = false;
 };
 
 struct ReadyQueueStats {
@@ -25,8 +26,7 @@ struct ReadyQueueStats {
 ReadyQueueStats RunReadyQueue(
     const std::vector<ReadyTask>& tasks,
     size_t jobs,
-    const std::function<void(size_t)>& execute,
-    const std::function<bool(size_t)>& can_inline = {},
+    const std::function<void(size_t, const std::function<void()>&)>& execute,
     const std::function<void()>& cancel = {});
 
 #endif  // READY_QUEUE_H_

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip directive lookups for expansions and uppercase assignments.
 // Parse export assignments once and store one conditional frame per endif.
 // Share rule comment scanning and borrow input while parsing.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -586,7 +587,9 @@ class Parser {
   }
 
   bool HandleDirective(std::string_view line) {
-    if (line.size() < 4)
+    // Expanded package templates are mostly variable assignments and
+    // references. Only lowercase words and -include can be directives.
+    if (line.size() < 4 || (line[0] != '-' && (line[0] < 'a' || line[0] > 'z')))
       return false;
     const auto directive = GetDirective(line);
     auto found = make_directives_.find(directive);

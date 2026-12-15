@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow already normalized rule targets and prerequisite names.
+// Read the last word without scanning the entire prefix.
 // Scan bounded words and lines without reading beyond a borrowed view.
 // Share word substitution and match once for empty replacements.
 // Share shell quoting, identifier checks and recursive command recognition.
@@ -69,6 +71,20 @@ WordScanner::Iterator WordScanner::begin() const {
 
 WordScanner::Iterator WordScanner::end() const {
   return {};
+}
+
+std::string_view WordScanner::Last() const {
+  size_t end = in_.size();
+  while (end && isSpace(in_[end - 1]))
+    --end;
+  // The forward iterator consumes one NUL after a word. A second NUL
+  // introduces an empty word, as does a NUL following whitespace.
+  if (end && !in_[end - 1])
+    --end;
+  size_t start = end;
+  while (start && in_[start - 1] && !isSpace(in_[start - 1]))
+    --start;
+  return in_.substr(start, end - start);
 }
 
 void WordScanner::Split(std::vector<std::string_view>* o) {
@@ -342,6 +358,33 @@ void NormalizeMakePath(std::string* o) {
     o->push_back('/');
 }
 
+std::string_view RulePath(std::string_view word,
+                          std::string* scratch,
+                          bool deferred) {
+  const auto path = TrimLeadingCurdir(word);
+  if (path.empty())
+    return IsCurrentDirectoryPath(word) ? "." : path;
+  // Ordinary names (including a single trailing slash) are already canonical.
+  // Parent-relative names must retain their spelling for pattern matching.
+  char previous = path.front() == '/' ? 0 : '/';
+  bool normalize = false;
+  for (char c : path) {
+    if (!c || (previous == '/' && (c == '.' || c == '/'))) {
+      normalize = true;
+      break;
+    }
+    previous = c;
+  }
+  if (!normalize || path == ".." || path.find("../") != path.npos ||
+      (deferred && word.find('$') != word.npos))
+    return path;
+  scratch->assign(path);
+  NormalizeMakePath(scratch);
+  if (scratch->empty() && IsCurrentDirectoryPath(word))
+    return ".";
+  return *scratch;
+}
+
 bool IsCurrentDirectoryPath(std::string_view s) {
   if (s.empty())
     return false;
@@ -490,6 +533,8 @@ std::string ConcatDir(std::string_view b, std::string_view n) {
 }
 
 std::string_view StripRuleComment(std::string_view line) {
+  if (line.find('#') == line.npos)
+    return line;
   bool escaped = false;
   for (size_t i = 0; i < line.size(); ++i) {
     if (line[i] == '#' && !escaped)

@@ -17,13 +17,14 @@ int main() {
   std::vector<ReadyTask> chain(100000);
   for (size_t i = 1; i < chain.size(); ++i)
     chain[i].dependencies.push_back(i - 1);
-  for (auto& task : chain)
-    task.inline_work = true;
   size_t next = 0;
-  const auto inline_stats =
-      RunReadyQueue(chain, 8, [&](size_t id) { assert(id == next++); });
+  const auto inline_stats = RunReadyQueue(
+      chain, 8, [&](size_t id, const auto&) { assert(id == next++); });
   assert(next == chain.size());
   assert(inline_stats.workers == 0);
+  const auto wide = RunReadyQueue(std::vector<ReadyTask>(1024), 32,
+                                  [](size_t, const auto&) {});
+  assert(wide.workers == 0 && wide.inline_tasks == 1024);
 
   std::vector<ReadyTask> diamond(258);
   for (size_t i = 1; i < 257; ++i) {
@@ -34,50 +35,50 @@ int main() {
     std::vector<std::atomic<int>> visits(diamond.size());
     for (auto& count : visits)
       count.store(0);
-    const auto stats = RunReadyQueue(diamond, jobs, [&](size_t id) {
-      for (size_t dep : diamond[id].dependencies)
-        assert(visits[dep].load() == 1);
-      assert(visits[id].fetch_add(1) == 0);
-    });
+    const auto stats =
+        RunReadyQueue(diamond, jobs, [&](size_t id, const auto& admitted) {
+          admitted();
+          for (size_t dep : diamond[id].dependencies)
+            assert(visits[dep].load() == 1);
+          assert(visits[id].fetch_add(1) == 0);
+        });
     assert(stats.workers <= jobs && stats.peak_active <= jobs);
     for (auto& count : visits)
       assert(count.load() == 1);
   }
   bool threw = false;
   try {
-    RunReadyQueue(diamond, 8,
-                  [](size_t) { throw std::runtime_error("worker failed"); });
+    RunReadyQueue(diamond, 8, [](size_t, const auto&) {
+      throw std::runtime_error("worker failed");
+    });
   } catch (const std::runtime_error&) {
     threw = true;
   }
   assert(threw);
   // No worker may outlive the exception or retain a reference to the callback.
-  RunReadyQueue(diamond, 2, [](size_t) {});
+  RunReadyQueue(diamond, 2, [](size_t, const auto&) {});
 
   // The caller can be running a long task when a worker fails. Cancellation
-  // must release that task before joining, and predicates retain the binding.
+  // must release that task before joining, and tasks retain the binding.
   {
     BuildSession session;
     std::mutex mutex;
     std::condition_variable cancelled;
     bool stop = false;
-    std::atomic<size_t> predicates{0};
+    std::atomic<size_t> participants{0};
     bool caught = false;
     try {
       RunReadyQueue(
           std::vector<ReadyTask>(2), 2,
-          [&](size_t id) {
+          [&](size_t id, const auto& admitted) {
+            ++participants;
+            admitted();
             assert(BuildSession::Active() == &session);
             if (id == 1)
               throw std::runtime_error("cancel participant");
             std::unique_lock<std::mutex> lock(mutex);
             assert(cancelled.wait_for(lock, std::chrono::seconds(5),
                                       [&] { return stop; }));
-          },
-          [&](size_t) {
-            assert(BuildSession::Active() == &session);
-            ++predicates;
-            return false;
           },
           [&] {
             std::lock_guard<std::mutex> lock(mutex);
@@ -87,11 +88,11 @@ int main() {
     } catch (const std::runtime_error&) {
       caught = true;
     }
-    assert(caught && predicates == 2 && stop);
+    assert(caught && participants == 2 && stop);
   }
   threw = false;
   try {
-    RunReadyQueue({{{1}, false}, {{0}, false}}, 2, [](size_t) {});
+    RunReadyQueue({{{1}}, {{0}}}, 2, [](size_t, const auto&) {});
   } catch (const std::logic_error&) {
     threw = true;
   }

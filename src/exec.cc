@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Batch completed prerequisite state reads on parallel ready nodes.
+// Grow the ready queue worker pool only on admission to real shell work.
+// Lend recursive shells' jobserver slots to their children.
+// Recheck shared file freshness under a sibling output lock.
 // Skip interruption cleanup probes for recipes that cannot write an output.
 // Use explicit stacks for serial builds and intermediate freshness.
 // Avoid irrelevant directory probes and repeated ignored-edge searches.
@@ -441,7 +445,7 @@ class Executor {
           result = StartNode(stack.top(), n.output.c_str(), &n, nullptr);
           continue;
         }
-        result = FinishNode(visit, nullptr);
+        result = FinishNode(visit, {});
       }
       stack.pop();
       if (stack.empty())
@@ -457,7 +461,7 @@ class Executor {
   void RunReadyNode(const DepNode& n,
                     const char* needed_by,
                     const FileStamp& timestamp,
-                    std::vector<Command>* prepared_commands) {
+                    const std::function<void()>& admitted) {
     Visit visit(n);
     if (StartNode(visit, needed_by, nullptr, &timestamp))
       return;
@@ -471,24 +475,24 @@ class Executor {
           return;
         }
       }
-      NodeState child;
-      {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        const auto completed = done_.find(d.second->output);
-        CHECK(completed != done_.end() &&
-              completed->second.outcome != NodeOutcome::Running);
-        child = completed->second;
-      }
-      ObserveChild(visit, d, order_only, child);
+      const auto completed = done_.find(d.second->output);
+      CHECK(completed != done_.end() &&
+            completed->second.outcome != NodeOutcome::Running);
+      ObserveChild(visit, d, order_only, completed->second);
     };
-    for (const auto& d : n.order_onlys)
-      visit_child(d, true);
-    for (const auto& d : n.deps)
-      visit_child(d, false);
-    FinishNode(visit, prepared_commands);
+    {
+      // The ready queue guarantees all these states are terminal. Acquire
+      // once per parent instead of contending once per included header.
+      std::lock_guard<std::mutex> lock(state_mu_);
+      for (const auto& d : n.order_onlys)
+        visit_child(d, true);
+      for (const auto& d : n.deps)
+        visit_child(d, false);
+    }
+    FinishNode(visit, admitted);
   }
 
-  NodeState FinishNode(Visit& visit, std::vector<Command>* prepared_commands) {
+  NodeState FinishNode(Visit& visit, const std::function<void()>& admitted) {
     const DepNode& n = visit.node;
     FileStamp output_ts = visit.output;
     FileStamp latest = visit.latest;
@@ -521,6 +525,21 @@ class Executor {
     const bool output_is_directory =
         !n.is_phony && stat(n.output.c_str(), &output_stat) == 0 &&
         S_ISDIR(output_stat.st_mode);
+
+    // Separate submakes may discover the same timestamp-based producer
+    // after the parent graph was scheduled. Hold ownership through the
+    // recipe and re-stat even if our earlier snapshot appeared current.
+    // Phony and action-only rules have no such shared freshness contract.
+    const bool shared_output = g_flags.make_level > 0 && !n.is_phony &&
+                               !output_is_directory && !n.cmds.empty() &&
+                               latest.exists() && !n.vpath_provider.IsValid();
+    auto ownership = shared_output
+                         ? LockSiblingOutput(n.output.str(), g_flags.make_level)
+                         : ScopedFd(-1);
+    if (ownership.get() >= 0)
+      output_ts = FileStamp::Read(n.output.c_str());
+    if (Cancelled())
+      return Complete(visit, NodeOutcome::Failed, output_ts);
 
     if (!DecideFreshness(Resolution(n, output_ts), latest, n.is_phony)
              .dirty() &&
@@ -587,9 +606,7 @@ class Executor {
     // runs. Expansion itself can invoke $(shell), $(file), or $(error).
     std::vector<Command> commands;
     std::string bootstrap_owner, bootstrap_identity;
-    if (prepared_commands) {
-      commands = std::move(*prepared_commands);
-    } else {
+    {
       std::lock_guard<std::mutex> lock(eval_mu_);
       std::unique_ptr<RuntimeRecipeReadCapture> capture;
       if (runtime_bootstrap_ && !g_flags.is_dry_run && !g_flags.is_question &&
@@ -747,8 +764,9 @@ class Executor {
         fflush(stdout);
       }
 
-      // Recursive children and forced dry-run commands inherit the current
-      // reservation without consuming another shared job token.
+      // A recursive recipe can also do work before or after the submake.
+      // Charge the shell once. RunCommand lends its slot to the child, so
+      // even a chain of submakes can make progress with just one slot.
       std::unique_lock<std::mutex> recursive_lock;
       if (recursive || dry_run)
         recursive_lock = LockRecursiveCommand(n);
@@ -756,7 +774,7 @@ class Executor {
         node_failed = true;
         break;
       }
-      const int result = RunRecipe(command, !recursive && !dry_run);
+      const int result = RunRecipe(command, !dry_run, admitted);
       ran_recipe = !dry_run;
       const bool interrupted =
           !dry_run && (GetBuildSignal() != 0 || WIFSIGNALED(result));
@@ -810,7 +828,9 @@ class Executor {
            GetBuildSignal();
   }
 
-  int RunRecipe(const Command& command, bool acquire_job_token) {
+  int RunRecipe(const Command& command,
+                bool acquire_job_token,
+                const std::function<void()>& admitted) {
     try {
       const auto mode = g_flags.output_sync;
       auto run = [&](const std::function<void(std::string_view)>& output) {
@@ -821,7 +841,7 @@ class Executor {
             mode == Flags::OutputSync::kNone ? RedirectStderr::NONE
                                              : RedirectStderr::STDOUT,
             nullptr, acquire_job_token, output, g_flags.make_level + 1,
-            &command.environment, &command.unset_environment);
+            &command.environment, &command.unset_environment, {}, admitted);
       };
       auto emit = [this](std::string_view data) {
         std::lock_guard<std::mutex> lock(output_mu_);
@@ -949,53 +969,6 @@ class Executor {
         command.cmd);
   }
 
-  bool CanPrepareInlineCommands(const DepNode& node) {
-    // Kbuild-style phony ':' recipes still need normal expansion (including
-    // exported values and target-specific shells). Prepare them once after
-    // successful prerequisites, then dispatch only if they require a shell.
-    if (runtime_bootstrap_ || !node.is_phony || node.cmds.size() != 1 ||
-        !node.cmds.front()->IsLiteral() || !node.DoubleColon().inputs.empty() ||
-        g_flags.is_touch || g_flags.is_question || Cancelled())
-      return false;
-    if (CommandPrefixes{}.Parse(node.cmds.front()->GetLiteralValueUnsafe()) !=
-        ":")
-      return false;
-    std::lock_guard<std::mutex> lock(state_mu_);
-    for (const auto* edges : {&node.deps, &node.order_onlys})
-      for (const auto& edge : *edges) {
-        const auto input = done_.find(edge.second->output);
-        if (input == done_.end() ||
-            (input->second.outcome != NodeOutcome::Succeeded &&
-             input->second.outcome != NodeOutcome::Built))
-          return false;
-      }
-    return true;
-  }
-
-  bool CanFinishInline(const DepNode& node, FileStamp timestamp) {
-    timestamp = Resolution(node, timestamp);
-    if (Cancelled())
-      return true;
-    if (timestamp == kNotExist || node.is_phony ||
-        !node.DoubleColon().inputs.empty() || FilesystemEffectsActive())
-      return false;
-    std::lock_guard<std::mutex> lock(state_mu_);
-    for (const auto& input : node.deps) {
-      if (input.second->is_phony || IsWhatIf(input.second->output))
-        return false;
-      auto completed = done_.find(input.second->output);
-      if (completed == done_.end() ||
-          (completed->second.outcome == NodeOutcome::Running))
-        return false;
-      const FileStamp input_time = completed->second.timestamp;
-      if (input_time > timestamp)
-        return false;
-    }
-    struct stat metadata;
-    return stat(node.output.c_str(), &metadata) == 0 &&
-           !S_ISDIR(metadata.st_mode);
-  }
-
   void RunReadyGraph(const std::vector<NamedDepNode>& roots) {
     std::vector<const DepNode*> nodes;
     std::vector<const char*> needed_by;
@@ -1010,7 +983,6 @@ class Executor {
         nodes.push_back(node);
         needed_by.push_back(parent);
         tasks.emplace_back();
-        tasks.back().inline_work = node->cmds.empty();
         colors.push_back(1);
         FileStamp timestamp = FileStamp::Read(node->output.c_str());
         if (timestamp == kNotExist && node->vpath_provider.IsValid())
@@ -1069,26 +1041,12 @@ class Executor {
     }
     RecordStatCounter("scheduler_nodes", nodes.size());
     done_.reserve(nodes.size());
-    std::vector<std::unique_ptr<std::vector<Command>>> prepared(nodes.size());
     const ReadyQueueStats stats = RunReadyQueue(
         // The caller and lazy workers share ready work. ProcessLease also
         // admits evaluation shells to the same job budget.
         tasks, static_cast<size_t>(job_limit_),
-        [&](size_t id) {
-          RunReadyNode(*nodes[id], needed_by[id], timestamps[id],
-                       prepared[id].get());
-        },
-        [&](size_t id) {
-          if (CanFinishInline(*nodes[id], timestamps[id]))
-            return true;
-          if (!prepared[id] && CanPrepareInlineCommands(*nodes[id])) {
-            std::lock_guard<std::mutex> lock(eval_mu_);
-            prepared[id] = std::make_unique<std::vector<Command>>(
-                ce_.Eval(*nodes[id], timestamps[id]));
-          }
-          return prepared[id] &&
-                 std::all_of(prepared[id]->begin(), prepared[id]->end(),
-                             [&](const Command& c) { return IsNoop(c); });
+        [&](size_t id, const std::function<void()>& admitted) {
+          RunReadyNode(*nodes[id], needed_by[id], timestamps[id], admitted);
         },
         [&] {
           cancel_requested_.store(true, std::memory_order_relaxed);
