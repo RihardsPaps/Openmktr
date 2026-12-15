@@ -77,6 +77,25 @@ Flat and nested parallel execution medians rose by 1.9% and 0.2%. The suite
 ran one binary at a time, so these short comparisons are more sensitive to
 machine load than the rotated blocks above.
 
+Repeating those four fixtures in 32 alternating pairs with two warmups
+confirmed the conversion cost. The table compares candidate and main
+medians. Intervals describe the median within-pair difference in milliseconds.
+
+| Workload | Main (ms) | Candidate (ms) | Change | Paired 95% interval (ms) |
+|---|---:|---:|---:|---:|
+| Convert | 108.112 | 116.039 | +7.3% | +6.662 to +8.852 |
+| Unchanged regeneration | 0.814 | 0.838 | +2.9% | +0.003 to +0.050 |
+| Flat parallel | 216.488 | 216.150 | -0.2% | -1.796 to -0.163 |
+| Nested parallel | 217.741 | 217.534 | -0.1% | -0.972 to +2.161 |
+
+All 32 conversions were slower. A separate instrumented run placed the
+largest increase in Ninja recipe evaluation. This case has 10,000 silent
+`:` recipes with no prerequisites. The candidate inspects inherited exports
+even on those edges because an exported Make expression can have effects.
+The timings do not isolate the cost of that check alone. The repeat verified
+all 10,000 dependencies, unchanged graph links on regeneration, and all 16
+outputs in each parallel run.
+
 On a different graph with 10,000 explicit source dependencies, converting
 the whole graph and asking Ninja for the first, middle and last targets
 took 200.277 versus 207.705 ms after settling, and 202.507 versus 210.401 ms
