@@ -148,6 +148,13 @@ class GraphOptimizations(unittest.TestCase):
         self.run_tool("--stat_logs=on", "all")
         self.assertNotIn("--stat_logs", (self.root / "make-command").read_text())
 
+    def test_graph_import_includes_its_string_declarations(self):
+        # log.h and libc++ can mask a missing declaration on the reference build.
+        source = (Path(__file__).resolve().parents[1] / 'src/graph_import.cc').read_text()
+        if re.search(r'\b(?:strcmp|strlen)\s*\(', source):
+            self.assertTrue('#include <cstring>' in source.splitlines(),
+                            'graph_import.cc must include <cstring> directly')
+
     def test_deferred_recursive_import_retains_exported_environment(self):
         child = self.root / "child"
         child.mkdir()
