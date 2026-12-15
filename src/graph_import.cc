@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <unordered_map>
@@ -752,7 +753,7 @@ bool StaticImportSources(std::vector<std::string>* files) {
       return false;
   std::set<std::string> seen, outputs;
   for (const char* name : g_flags.makefiles)
-    if (strcmp(name, "-") == 0 || !Inspect(name, &seen, &outputs))
+    if (std::strcmp(name, "-") == 0 || !Inspect(name, &seen, &outputs))
       return false;
   for (const auto& source : seen) {
     std::string absolute;
@@ -1059,7 +1060,7 @@ bool ValidateImportedGraph(const std::string& path) {
       // value belongs to this imported parent, including nested imports.
       for (const std::string& value : env)
         if (HasPrefix(value, "MAKELEVEL="))
-          setenv("MAKELEVEL", value.c_str() + strlen("MAKELEVEL="), 1);
+          setenv("MAKELEVEL", value.c_str() + std::strlen("MAKELEVEL="), 1);
       if (ImportEnvironment() != env)
         _exit(3);
     }
