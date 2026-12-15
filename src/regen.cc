@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resolve the VPATH proof filename once per stamp validation.
 // Validate independent grouped probes in bounded batches.
 // Share VPATH probe names and namespaces in bounded regeneration proofs.
 // Release over-budget VPATH proofs before constructing recipes.
@@ -670,7 +671,7 @@ class StampChecker {
     if (requires_evaluation == 2) {
       std::string proof, configuration, arguments, path, identity;
       if (!g_flags.GraphOptimizationEnabled("includes") ||
-          !ReadGraphCache(GetNinjaStampFilename() + ".includes", &proof))
+          !ReadGraphCache(stamp_filename + ".includes", &proof))
         RETURN_TRUE;
       std::string_view view(proof);
       if (!ConsumeGraphString(&view, &configuration) ||
@@ -748,17 +749,18 @@ class StampChecker {
     const auto metadata =
         monitored ? std::vector<FileMetadata>() : StatFiles(paths);
     const struct stat empty_metadata = {};
+    const std::filesystem::path proof_path(stamp_filename + ".vpath");
+    const std::string proof_name = proof_path.filename();
     for (int i = 0; i < num_files; i++) {
       s = paths[i];
       s2 = recorded[i];
       const bool generated_artifact = s2.compare(0, 10, "generated:") == 0;
       if (generated_artifact)
         s2.erase(0, 10);
-      const std::filesystem::path proof_path(VpathRegenProofPath());
-      const std::filesystem::path recorded_path(s);
-      bool is_vpath_proof = s == proof_path.string();
+      bool is_vpath_proof = s == proof_path.native();
       if (!is_vpath_proof &&
-          recorded_path.filename() == proof_path.filename()) {
+          std::string_view(s).substr(s.rfind('/') + 1) == proof_name) {
+        const std::filesystem::path recorded_path(s);
         std::error_code recorded_error, current_error;
         const auto recorded_parent = std::filesystem::canonical(
             recorded_path.parent_path(), recorded_error);

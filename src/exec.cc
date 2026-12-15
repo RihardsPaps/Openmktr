@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip interruption cleanup probes for recipes that cannot write an output.
 // Use explicit stacks for serial builds and intermediate freshness.
 // Avoid irrelevant directory probes and repeated ignored-edge searches.
 // Reuse buffered output storage when reading a synchronized recipe spool.
@@ -715,9 +716,13 @@ class Executor {
     bool node_failed = false;
     bool ran_recipe = false;
     const bool dry_run = g_flags.is_dry_run;
-    const std::string output_stamp = dry_run || n.precious || commands.empty()
-                                         ? ""
-                                         : GetOutputStamp(n.output.str());
+    // Expansion (including export side effects) is complete. Only a real
+    // command can leave a partial output for interruption cleanup.
+    std::string output_stamp;
+    if (!dry_run && !n.precious &&
+        !std::all_of(commands.begin(), commands.end(),
+                     [&](const Command& c) { return IsNoop(c); }))
+      output_stamp = GetOutputStamp(n.output.str());
     for (const Command& command : commands) {
       if (command.double_colon_group != static_cast<size_t>(-1))
         needs_build_.store(true, std::memory_order_relaxed);
@@ -755,7 +760,7 @@ class Executor {
       ran_recipe = !dry_run;
       const bool interrupted =
           !dry_run && (GetBuildSignal() != 0 || WIFSIGNALED(result));
-      if (interrupted && !n.precious)
+      if (interrupted && !output_stamp.empty())
         DeleteChangedOutput(n.output.str(), output_stamp);
       if (result == 0 && !interrupted)
         continue;
@@ -937,6 +942,13 @@ class Executor {
   }
 
  private:
+  bool IsNoop(const Command& command) const {
+    return IsShellNoop(
+        command.shell.empty() ? shell_ : command.shell,
+        command.shellflag.empty() ? shellflag_ : command.shellflag,
+        command.cmd);
+  }
+
   bool CanPrepareInlineCommands(const DepNode& node) {
     // Kbuild-style phony ':' recipes still need normal expansion (including
     // exported values and target-specific shells). Prepare them once after
@@ -1076,15 +1088,7 @@ class Executor {
           }
           return prepared[id] &&
                  std::all_of(prepared[id]->begin(), prepared[id]->end(),
-                             [&](const Command& command) {
-                               return command.cmd == ":" &&
-                                      (command.shell.empty()
-                                           ? shell_
-                                           : command.shell) == "/bin/sh" &&
-                                      (command.shellflag.empty()
-                                           ? shellflag_
-                                           : command.shellflag) == "-c";
-                             });
+                             [&](const Command& c) { return IsNoop(c); });
         },
         [&] {
           cancel_requested_.store(true, std::memory_order_relaxed);

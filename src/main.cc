@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Spawn supervised build stages in their own process groups without an
+// intermediate fork when they inherit the working directory.
 // Reuse command-line names, avoid unused invocation encodings and borrow
 // restart arguments. Share launch arguments, recipe dispatch and build
 // descriptor ownership. Finalize evaluation once after include remakes and
@@ -101,6 +103,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,17 +180,30 @@ static void InstallBuildSignals(const char* role) {
       PERROR("install %s signal handler", role);
 }
 
-// Keep the lock in the supervisor until the child (including Ninja's launcher)
-// has finished. Neither recipes nor restarted generation processes inherit it.
-static int BuildSubprocess(char** args, const char* directory) {
-  if (build_signal)
-    return 128 + build_signal;
-  sigset_t signals, previous;
-  sigemptyset(&signals);
-  for (int sig : {SIGHUP, SIGINT, SIGTERM})
-    sigaddset(&signals, sig);
-  if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0)
-    PERROR("block build signals");
+static pid_t StartBuildChild(char** args,
+                             const char* directory,
+                             const sigset_t& signals,
+                             const sigset_t& previous) {
+  // The supervisor keeps signals blocked until it can forward them. The
+  // child restores the original mask after establishing its own group.
+  posix_spawnattr_t attr;
+  if (!directory && posix_spawnattr_init(&attr) == 0) {
+    pid_t child;
+    const bool started =
+        posix_spawnattr_setpgroup(&attr, 0) == 0 &&
+        posix_spawnattr_setsigdefault(&attr, &signals) == 0 &&
+        posix_spawnattr_setsigmask(&attr, &previous) == 0 &&
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP |
+                                            POSIX_SPAWN_SETSIGDEF |
+                                            POSIX_SPAWN_SETSIGMASK) == 0 &&
+        posix_spawnp(&child, args[0], nullptr, &attr, args, environ) == 0;
+    posix_spawnattr_destroy(&attr);
+    if (started)
+      return child;
+  }
+
+  // Keep portable chdir support for -C and execvp's error handling if
+  // spawn cannot launch the requested program.
   pid_t child = fork();
   if (child < 0)
     PERROR("fork build");
@@ -206,6 +222,21 @@ static int BuildSubprocess(char** args, const char* directory) {
   // same group. Signals target the whole build, including parse-time shells.
   if (setpgid(child, child) != 0 && errno != EACCES && errno != ESRCH)
     PERROR("set build process group");
+  return child;
+}
+
+// Keep the lock in the supervisor until the child (including Ninja's launcher)
+// has finished. Neither recipes nor restarted generation processes inherit it.
+static int BuildSubprocess(char** args, const char* directory) {
+  if (build_signal)
+    return 128 + build_signal;
+  sigset_t signals, previous;
+  sigemptyset(&signals);
+  for (int sig : {SIGHUP, SIGINT, SIGTERM})
+    sigaddset(&signals, sig);
+  if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0)
+    PERROR("block build signals");
+  const pid_t child = StartBuildChild(args, directory, signals, previous);
   build_child = child;
   sigprocmask(SIG_SETMASK, &previous, nullptr);
   int status;
@@ -245,10 +276,12 @@ static int HandleBuild(int argc, char** argv) {
     generation.push_back(const_cast<char*>("--ninja_dir=.openmktr"));
   }
   char invocation_dir[PATH_MAX];
-  if (!getcwd(invocation_dir, sizeof(invocation_dir)))
-    PERROR("getcwd build");
-  if (g_flags.working_dir && chdir(g_flags.working_dir) != 0)
-    PERROR("chdir build");
+  if (g_flags.working_dir) {
+    if (!getcwd(invocation_dir, sizeof(invocation_dir)))
+      PERROR("getcwd build");
+    if (chdir(g_flags.working_dir) != 0)
+      PERROR("chdir build");
+  }
 
   // One lock per recipe working directory also serializes Ninja's log files
   // and builds with different suffixes or output directories. Never unlink it:
@@ -289,7 +322,8 @@ static int HandleBuild(int argc, char** argv) {
   {
     ScopedTimeReporter tr("graph validation and generation time");
     generation.push_back(nullptr);
-    status = BuildSubprocess(generation.data(), invocation_dir);
+    status = BuildSubprocess(generation.data(),
+                             g_flags.working_dir ? invocation_dir : nullptr);
   }
   if (status == 0) {
     std::string jobs = "-j" + std::to_string(g_flags.num_jobs);

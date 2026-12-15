@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep no-op export handling consistent with the shell launcher.
 // Reuse ordered export names and avoid duplicate unobserved recipe reads.
 // Reuse metadata reads and scope checks in recipe preparation and replay.
 // Parse recipe prefixes and build ordinary and single-shell commands once.
@@ -4225,8 +4226,8 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
     // Export expansion above retains its effects. A silent default-shell
     // colon cannot read the resulting environment; keep the existing no-op
     // representation for both scheduling and recursive import admission.
-    if (!command.echo && !command.force_run && command.cmd == ":" &&
-        command_shell == "/bin/sh" && command_shellflag == "-c")
+    if (!command.echo && !command.force_run &&
+        IsShellNoop(command_shell, command_shellflag, command.cmd))
       continue;
     if (&command == &result.back()) {
       command.environment = std::move(environment);

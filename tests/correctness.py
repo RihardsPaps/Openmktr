@@ -1357,7 +1357,17 @@ class BuildCorrectness(unittest.TestCase):
         self.assertFalse((self.directory / "dry-run-result").exists())
 
     def test_build_interrupt_releases_lock(self):
-        self.makefile("all:\n\t@touch started; sleep 10; touch stale\n")
+        for stage, makefile in (
+            ("generation", "X := $(shell touch started; sleep 10; touch stale)\nall:\n\t@:\n"),
+            ("execution", "all:\n\t@touch started; sleep 10; touch stale\n"),
+        ):
+            with self.subTest(stage=stage):
+                self.check_build_interrupt(makefile)
+
+    def check_build_interrupt(self, makefile):
+        for name in ("started", "recovered"):
+            (self.directory / name).unlink(missing_ok=True)
+        self.makefile(makefile)
         process = subprocess.Popen(
             [str(KATI), "build", "all"], cwd=self.directory,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -1369,7 +1379,7 @@ class BuildCorrectness(unittest.TestCase):
                 time.sleep(0.02)
             process.terminate()
             process.communicate(timeout=5)
-            self.assertNotEqual(process.returncode, 0)
+            self.assertEqual(process.returncode, 128 + signal.SIGTERM)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -1974,7 +1984,7 @@ class BuildCorrectness(unittest.TestCase):
                 with self.subTest(mode=mode, policy=policy):
                     self.makefile(
                         (".PRECIOUS: result\n" if policy == "precious" else "") +
-                        "all: result\nresult: input\n\t@python3 worker.py\n")
+                        "all: result\nresult: input\n\t@:\n\t@python3 worker.py\n")
                     output = self.directory / "result"
                     output.write_text("old")
                     os.utime(output, (time.time() - 10, time.time() - 10))

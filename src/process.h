@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share the exact no-op shell check with scheduling and output cleanup.
 // Share direct shell eligibility with deferred recipe execution.
 // Expose process supervision independently from filesystem observations.
 // Changed by the Openmktr fork, maintained by Rihards Paps and Haralds Paps.
@@ -50,6 +51,13 @@ enum struct RedirectStderr {
 };
 
 inline constexpr size_t kRecipeArgumentLimit = 120000;
+
+// Custom interpreters and flags can make even a single colon observable.
+inline bool IsShellNoop(std::string_view shell,
+                        std::string_view flags,
+                        std::string_view command) {
+  return command == ":" && shell == "/bin/sh" && flags == "-c";
+}
 
 inline bool IsSimpleRecipeShell(std::string_view shell,
                                 std::string_view flags) {

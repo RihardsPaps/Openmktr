@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use the same shell no-op predicate as the direct executor.
 // Share complete writes for oversized shell scripts with graph publication.
 // Keep capture pipes separate from closed standard descriptors during spawn.
 // Centralize spawn error checks and let each temporary recipe be removed once.
@@ -163,7 +164,7 @@ int RunCommandImpl(const std::string& shell,
   // Kbuild uses thousands of dummy recipes. The default shell's ':' has no
   // expansion, output, or side effects, so it needs neither a process nor a
   // jobserver token. Custom interpreters/flags can have observable behavior.
-  if (shell == "/bin/sh" && shellflag == "-c" && cmd == ":")
+  if (IsShellNoop(shell, shellflag, cmd))
     return 0;
 
   // A recipe owns one jobserver slot while its shell runs. Pass that slot to

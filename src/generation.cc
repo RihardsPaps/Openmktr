@@ -2891,11 +2891,13 @@ std::string ResolveGenerationArtifact(const std::string& path) {
 std::string GenerationPath(const std::string& directory,
                            const std::string& name) {
   const auto& pinned = SessionService<GenerationState>().directory;
+  if (pinned.empty())
+    return directory + "/" + name;
   const auto artifacts = Artifacts();
   const bool bundled =
       std::find(artifacts.begin(), artifacts.end(), name) != artifacts.end() ||
       name == ".kati_stamp" + Suffix() + ".tmp";
-  return (bundled && !pinned.empty() ? pinned : directory) + "/" + name;
+  return (bundled ? pinned : directory) + "/" + name;
 }
 GenerationReader::GenerationReader(const std::string& explicit_directory,
                                    EmissionValidation emission) {
