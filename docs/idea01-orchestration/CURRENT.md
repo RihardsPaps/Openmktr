@@ -22,14 +22,13 @@ at depths of 50,000 and 100,000, including in dry runs. A wide graph with
 
 Generation can synchronize independent private files concurrently. Publication
 waits for them all before committing the manifest. A synchronization error
-leaves the prior generation available. With the aggressive profile,
+leaves the prior generation available. With `--enable_graph_optimization=pinned_recipes`,
 [`omktr build` can pin recipe data](../pinned-recipe-dispatch.md) to the
 generation being executed.
 
 ## Experiments during conversion
 
-The following switches all default to `off`. The safe and aggressive profiles
-allow explicit opt-in. Use `shadow` to collect or compare records while
+The following switches all default to `off`. Use `shadow` to collect or compare records while
 keeping ordinary computation, and `reuse` to allow validated hits.
 `--graph_optimizations=off` disables these experiments. To exclude a single
 feature, use its name without the leading dashes, for example

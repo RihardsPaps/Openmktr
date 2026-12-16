@@ -3,6 +3,7 @@
 
 import json
 import os
+from graph_features import graph_flags, test_features
 import signal
 import random
 from pathlib import Path
@@ -109,7 +110,7 @@ class BuildCorrectness(unittest.TestCase):
     def test_directory_restat_tracks_real_directory_changes(self):
         root = self.directory
         for mode in ("direct", "build", "legacy"):
-            for profile in ("off", "safe", "aggressive"):
+            for profile in ("off", "default", "features"):
                 with self.subTest(mode=mode, profile=profile):
                     self.directory = root / (mode + "-" + profile)
                     self.directory.mkdir()
@@ -121,7 +122,7 @@ class BuildCorrectness(unittest.TestCase):
                     self.makefile(".KATI_RESTAT: dir\nall: result\ndir: seed\n"
                                   "\t@if test -f change; then cp seed dir/value; touch dir; fi\n"
                                   "result: dir\n\t@cp dir/value result\n")
-                    flags = ("--graph_optimizations=" + profile, "all")
+                    flags = (*graph_flags(profile), "all")
                     if mode == "legacy":
                         self.direct("--ninja", *flags)
                     def build():
@@ -156,7 +157,7 @@ class BuildCorrectness(unittest.TestCase):
                         expansion = '"' + expansion + '"'
                     self.makefile(".PHONY: all\nall:\n\t@unset X; printf '%s\\n' " +
                                   expansion + " > result\n")
-                    flags = ("--graph_optimizations=aggressive", "all")
+                    flags = ("--enable_graph_optimization=depfiles", "all")
                     if mode == "legacy":
                         self.direct("--ninja", *flags)
                         self.run_command("sh", "./ninja.sh", "-j2", "all")
@@ -175,7 +176,7 @@ class BuildCorrectness(unittest.TestCase):
                 self.directory.mkdir()
                 self.makefile(".ONESHELL:\n.PHONY: all\nall:\n"
                               "\t@cat > generated.sh <<'EOF'\n\t" + expected + "\tEOF\n")
-                flags = ("--graph_optimizations=aggressive", "all")
+                flags = ("--enable_graph_optimization=depfiles", "all")
                 if mode == "legacy":
                     self.direct("--ninja", *flags)
                     self.run_command("sh", "./ninja.sh", "-j2", "all")
@@ -198,7 +199,7 @@ class BuildCorrectness(unittest.TestCase):
                                   f"\t@{directory_command} sub && "
                                   "clang -c -MMD -MF first.d -o first.o first.c && "
                                   "clang -c -MMD -MF second.d -o second.o second.c\n")
-                    flags = ("--graph_optimizations=aggressive", "all")
+                    flags = ("--enable_graph_optimization=depfiles", "all")
                     if mode == "legacy":
                         self.direct("--ninja", *flags)
                         self.run_command("sh", "./ninja.sh", "-j2", "all")
@@ -218,7 +219,7 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile(".ONESHELL:\n.PHONY: all\nall:\n"
                       "\t@cd sub\n"
                       "\tclang -c -MMD -MF out.d -o out.o source.c\n")
-        self.direct("build", "--graph_optimizations=aggressive", "all")
+        self.direct("build", "--enable_graph_optimization=depfiles", "all")
         self.assertTrue((self.directory / "sub/out.o").is_file())
         graph = (self.directory / ".openmktr/build.ninja").read_text()
         self.assertNotIn("omktr_depfile =", graph)
@@ -235,7 +236,7 @@ class BuildCorrectness(unittest.TestCase):
                 self.makefile("all: out.o\nout.o: source.c\n"
                               f"\t@{wrapper} clang -c -MMD -MF out.d -o out.o source.c\n")
                 (self.directory / "source.c").write_text("int value;\n")
-                self.direct("build", "--graph_optimizations=aggressive", "all")
+                self.direct("build", "--enable_graph_optimization=depfiles", "all")
                 self.assertTrue((self.directory / "out.o").is_file())
                 graph = (self.directory / ".openmktr/build.ninja").read_text()
                 if wrapper_name in ("ccache", "sccache"):
@@ -253,7 +254,7 @@ class BuildCorrectness(unittest.TestCase):
             (self.directory / (name + ".c")).write_text(
                 f'#include "{name}.h"\nint value = VALUE;\n')
             (self.directory / (name + ".h")).write_text("#define VALUE 1\n")
-        command = ("build", "--graph_optimizations=aggressive", "all")
+        command = ("build", "--enable_graph_optimization=depfiles", "all")
         for name, other in (("second", "first"), ("first", "second")):
             (self.directory / "selection").write_text(name)
             self.direct(*command)
@@ -269,13 +270,13 @@ class BuildCorrectness(unittest.TestCase):
     def test_existing_directory_is_current_before_marker_creation(self):
         root = self.directory
         for mode in ("direct", "build", "legacy"):
-            for profile in ("off", "safe", "aggressive"):
+            for profile in ("off", "default", "features"):
                 with self.subTest(mode=mode, profile=profile):
                     self.directory = root / (mode + "-" + profile)
                     self.directory.mkdir()
                     (self.directory / "dir").mkdir()
                     self.makefile("all: dir\ndir:\n\t@mkdir dir\n")
-                    flags = ("--graph_optimizations=" + profile, "all")
+                    flags = (*graph_flags(profile), "all")
                     if mode == "legacy":
                         self.direct("--ninja", *flags)
                     for _ in range(2):
@@ -297,7 +298,7 @@ class BuildCorrectness(unittest.TestCase):
             '#include "header.h"\nint value = VALUE;\n')
         (self.directory / "header.h").write_text("#define VALUE 1\n")
         (self.directory / "cached.o").write_bytes(b"cached object")
-        command = ("build", "--graph_optimizations=aggressive", "all")
+        command = ("build", "--enable_graph_optimization=depfiles", "all")
         self.direct(*command)
         self.assertEqual((self.directory / "out.o").read_bytes(), b"cached object")
         self.assertFalse((self.directory / "out.d").exists())
@@ -320,13 +321,13 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("build", "all")
         self.assertEqual((self.directory / "result").read_text(), "xx")
 
-    def test_aggressive_depfile_remains_available_to_direct_builds(self):
+    def test_inferred_depfile_remains_available_to_direct_builds(self):
         self.makefile("all: out.o\n-include out.d\nout.o: source.c\n"
                       "\t@clang -MMD -MF out.d -c source.c -o out.o\n")
         (self.directory / "source.c").write_text(
             '#include "header.h"\nint value = VALUE;\n')
         (self.directory / "header.h").write_text("#define VALUE 1\n")
-        self.direct("build", "--graph_optimizations=aggressive", "all")
+        self.direct("build", "--enable_graph_optimization=depfiles", "all")
         self.assertTrue((self.directory / "out.d").is_file())
         before = (self.directory / "out.o").read_bytes()
         (self.directory / "header.h").write_text("#define VALUE 2\n")
@@ -339,7 +340,7 @@ class BuildCorrectness(unittest.TestCase):
                       "out.o: source.c\n"
                       "\t@clang -MMD -MF out.d -c source.c -o out.o\n")
         (self.directory / "source.c").write_text("int value;\n")
-        command = ("build", "--graph_optimizations=aggressive", "all")
+        command = ("build", "--enable_graph_optimization=depfiles", "all")
         self.direct(*command)
         self.direct(*command)
         with (self.directory / "out.d").open("a") as depfile:
@@ -493,20 +494,32 @@ class BuildCorrectness(unittest.TestCase):
         self.assertEqual(compact.returncode, 0, compact.stdout + compact.stderr)
         self.assertIn("BUILD   all", compact.stdout)
 
-    def test_make_default_job_count_is_serial(self):
-        self.makefile(".PHONY: all first second\nall: first second\n"
-                      "first:\n\t@sleep 0.1; touch first\n"
-                      "second:\n\t@test -f first\n")
+    def test_default_job_count_uses_available_cpus(self):
+        self.makefile(".PHONY: all\nall:\n"
+                      "\t@echo '$(MAKEFLAGS)' \"$$KATI_JOBS\" > limits\n")
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("KATI_") and
                        key not in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES")}
-        result = subprocess.run([str(KATI), "all"], cwd=self.directory,
-                                env=environment, capture_output=True,
-                                text=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cpus = sorted(os.sched_getaffinity(0))
+        for count in sorted({1, min(2, len(cpus)), len(cpus)}):
+            for mode in ((), ("build",)):
+                with self.subTest(count=count, mode=mode):
+                    result = subprocess.run(
+                        [str(KATI), *mode, "all"], cwd=self.directory,
+                        env=environment, capture_output=True, text=True, timeout=15,
+                        preexec_fn=lambda: os.sched_setaffinity(0, cpus[:count]))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((self.directory / "limits").read_text().split(),
+                                     [f"-j{count}", str(count)])
+
+    def test_make_explicit_single_job_is_serial(self):
+        self.makefile(".PHONY: all first second\nall: first second\n"
+                      "first:\n\t@sleep 0.1; touch first\n"
+                      "second:\n\t@test -f first\n")
+        self.direct("-j1", "all")
 
     def test_pattern_commands_can_replace_their_own_target_bindings(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "ninja"):
                 with self.subTest(profile=profile, mode=mode):
                     outputs = [self.directory / f"headers/h{i}" for i in range(32)]
@@ -518,7 +531,7 @@ class BuildCorrectness(unittest.TestCase):
                         "headers/%: COMMAND = $(eval $@: COMMAND := "
                         "printf new > $@)mkdir -p headers; printf old > $@\n"
                         "headers/%:\n\t$(COMMAND)\n\t$(COMMAND)\n")
-                    args = ["--graph_optimizations=" + profile, "-j4", "all"]
+                    args = [*graph_flags(profile), "-j4", "all"]
                     if mode == "ninja":
                         args.insert(0, "build")
                     self.direct(*args)
@@ -571,7 +584,7 @@ class BuildCorrectness(unittest.TestCase):
                 self.assertEqual((self.directory / "result").read_text(), "new")
 
     def test_recipe_target_assignment_updates_active_binding(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "ninja"):
                 with self.subTest(profile=profile, mode=mode):
                     (self.directory / "result").unlink(missing_ok=True)
@@ -582,7 +595,7 @@ class BuildCorrectness(unittest.TestCase):
                         "\t$(eval result: COMMAND := printf middle > result)\n"
                         "\t$(eval result: COMMAND := printf new > result)\n"
                         "\t$(COMMAND)\n")
-                    args = ["--graph_optimizations=" + profile, "all"]
+                    args = [*graph_flags(profile), "all"]
                     if mode == "ninja":
                         args.insert(0, "build")
                     self.direct(*args)
@@ -742,38 +755,38 @@ class BuildCorrectness(unittest.TestCase):
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertNotEqual((self.directory / "out.o").read_bytes(), original)
 
-    def test_aggressive_mode_automatically_imports_compiler_depfiles(self):
+    def test_depfile_inference_automatically_imports_compiler_depfiles(self):
         self.makefile("all: out.o\nout.o: source.c\n"
                       "\t@clang -c -MMD -MF $(@:.o=.d) -o $@ $<\n")
         (self.directory / "source.c").write_text(
             '#include "header.h"\nint value = VALUE;\n')
         header = self.directory / "header.h"
         header.write_text("#define VALUE 1\n")
-        self.direct("build", "--graph_optimizations=aggressive", "-j2", "all")
+        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
         self.assertIn("omktr_depfile = out.d.tmp\n",
                       (self.directory / ".openmktr/build.ninja").read_text())
         original = (self.directory / "out.o").read_bytes()
         header.write_text("#define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2
         os.utime(header, (future, future))
-        self.direct("build", "--graph_optimizations=aggressive", "-j2", "all")
+        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
         self.assertNotEqual((self.directory / "out.o").read_bytes(), original)
 
-    def test_aggressive_mode_imports_nasm_depfiles(self):
+    def test_depfile_inference_imports_nasm_depfiles(self):
         self.makefile("all: out.o\nout.o: source.asm\n"
                       "\t@nasm -f elf64 -MD out.d -o $@ $<\n")
         (self.directory / "source.asm").write_text(
             "%include \"header.inc\"\nsection .data\nvalue: db VALUE\n")
         header = self.directory / "header.inc"
         header.write_text("%define VALUE 1\n")
-        self.direct("build", "--graph_optimizations=aggressive", "-j2", "all")
+        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
         self.assertIn("omktr_depfile = out.d.tmp\n",
                       (self.directory / ".openmktr/build.ninja").read_text())
         original = (self.directory / "out.o").read_bytes()
         header.write_text("%define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2
         os.utime(header, (future, future))
-        self.direct("build", "--graph_optimizations=aggressive", "-j2", "all")
+        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
         self.assertNotEqual((self.directory / "out.o").read_bytes(), original)
 
     def test_detection_declines_compound_recipes_without_changing_failure(self):
@@ -1070,14 +1083,14 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "Makefile").write_text(text, encoding="utf-8")
 
     def run_command(self, *args, success=True):
-        profile = os.environ.get("OMKTR_TEST_GRAPH_PROFILE")
-        if (profile and args and args[0] == str(KATI) and
+        extra = test_features()
+        if (extra and args and args[0] == str(KATI) and
                 ("--ninja" in args or (len(args) > 1 and args[1] == "build")) and
-                not any(arg.startswith("--graph_optimizations=") for arg in args)):
-            if profile not in ("off", "safe", "aggressive"):
-                raise ValueError("Invalid OMKTR_TEST_GRAPH_PROFILE")
-            insertion = args.index("--") if "--" in args else len(args)
-            args = (*args[:insertion], f"--graph_optimizations={profile}", *args[insertion:])
+                not any(arg.startswith(("--graph_optimizations=", "--enable_graph_optimization="))
+                        for arg in args)):
+            # Test defaults precede case-specific overrides, including disables.
+            insertion = 2 if args[1] == "build" else 1
+            args = (*args[:insertion], *extra, *args[insertion:])
         result = subprocess.run(
             args, cwd=self.directory, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=15, check=False,

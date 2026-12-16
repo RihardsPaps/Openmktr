@@ -6,6 +6,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -100,6 +101,30 @@ class ProfileBuildTests(unittest.TestCase):
                 self.assertEqual(len(version), 1)
                 self.assertIn("OMKTR_SOURCE_REVISION=fixture-revision", version[0])
                 self.assertIn(f"out/profile/{mode}/version_generated.cc", version[0])
+
+    def test_runtime_selection_and_overrides(self):
+        compiler = self.root / "clang++"
+        compiler.write_text(
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  *" -o /dev/null") exit "$PROBE_STATUS" ;;\n'
+            '  *) printf "%s\\n" "$@" ;;\n'
+            'esac\n')
+        compiler.chmod(0o755)
+        for graph, status, static in [("build.ninja", 0, True), ("build.ninja", 1, False),
+                                      ("dynamic.ninja", 0, False), ("local.ninja", 1, True)]:
+            with self.subTest(graph=graph, probe=status):
+                if graph != "build.ninja":
+                    shutil.copy(ROOT / graph, self.root)
+                command = subprocess.check_output(
+                    ["ninja", "-f", graph, "-t", "commands", "omktr"],
+                    cwd=self.root, text=True).splitlines()[-1]
+                env = dict(os.environ, PROBE_STATUS=str(status),
+                           PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+                args = subprocess.check_output(
+                    ["sh", "-c", command], cwd=self.root, env=env, text=True).splitlines()
+                self.assertIn("-stdlib=libc++", args)
+                self.assertEqual("-static-libstdc++" in args, static)
 
     def test_profile_use_snapshots_input_and_detects_changed_reuse(self):
         metadata = self.generate("use", profile_data=self.profile)

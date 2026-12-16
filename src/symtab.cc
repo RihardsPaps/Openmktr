@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip non-variable symbols when enumerating materialized globals.
+// Size the initial symbol storage for byte symbols and bootstrap bindings.
 // Pool append-only symbol index nodes for the invocation.
 // Read global slots once and join symbol names without copying the list.
 // Avoid binding allocations on reads and remove the unused thread guard.
@@ -58,6 +60,20 @@ struct SymbolBindings {
   std::vector<SymbolData> entries;
 };
 #define g_symbol_data (SessionService<SymbolBindings>().entries)
+
+bool Symbol::MaterializedGlobals(std::vector<Symbol>* names) {
+  names->clear();
+  const auto& entries = g_symbol_data;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    // Preserve the original sorted restoration order for lazy definitions.
+    if (entries[i].restore)
+      return false;
+    if (entries[i].gv->IsDefined() &&
+        entries[i].gv->Origin() != VarOrigin::AUTOMATIC)
+      names->push_back(Symbol(i));
+  }
+  return true;
+}
 
 Var* Symbol::PeekMaterializedGlobalVar() const {
   const auto& entries = g_symbol_data;
@@ -155,6 +171,10 @@ ScopedGlobalVar::~ScopedGlobalVar() {
 class Symtab {
  public:
   Symtab() {
+    // Every invocation starts with 256 byte symbols plus built-ins. Leave
+    // room for environment and makefile names without growing both vectors.
+    symbols_.reserve(512);
+    g_symbol_data.reserve(512);
     Symbol s = InternImpl("");
     CHECK(s.v_ == 0);
 
@@ -228,8 +248,9 @@ class Symtab {
   }
 
  private:
-  // Interned names are never erased. Reclaim index allocations together.
-  std::pmr::monotonic_buffer_resource index_storage_;
+  // Cover the initial nodes and bucket arrays in one allocation. Sizing the
+  // resource instead of reserving buckets keeps .VARIABLES iteration intact.
+  std::pmr::monotonic_buffer_resource index_storage_{32 * 1024};
   std::pmr::unordered_map<std::string_view, Symbol> symtab_{&index_storage_};
   std::deque<std::string> storage_;
   std::vector<std::string*> symbols_;

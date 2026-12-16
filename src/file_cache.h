@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Record the freshness edges of generated include groups.
 // Keep include directory dependencies in the shared file set.
 // Keep include-producer freshness separate from parsed-source content reuse.
 // Track fixdep record contents independently of compiler rewrite timestamps.
@@ -33,7 +34,9 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "file.h"
 
@@ -66,6 +69,23 @@ class MakefileCacheManager {
   }
   bool IsIncludeFreshnessDep(const std::string& path) const {
     return include_freshness_deps_.count(ObservationPath(path)) != 0;
+  }
+  // Check all normal input timestamps against the generated include.
+  // Only independent generated leaves can also tolerate metadata changes.
+  void AddIncludeEdge(const std::string& input,
+                      const std::string& output,
+                      bool leaf) {
+    include_edges_[output].push_back(input);
+    include_freshness_deps_.erase(ObservationPath(output));
+    if (leaf) {
+      AddContentFileDep(input);
+      include_freshness_deps_.erase(ObservationPath(input));
+    }
+  }
+  const std::vector<std::string>* IncludeInputs(
+      const std::string& output) const {
+    const auto it = include_edges_.find(output);
+    return it == include_edges_.end() ? nullptr : &it->second;
   }
   void RequireEvaluation() { require_evaluation_ = true; }
   void RequireEnvironmentValidation() {
@@ -107,6 +127,7 @@ class MakefileCacheManager {
   std::unordered_set<std::string> content_file_deps_;
   std::unordered_set<std::string> generated_graph_deps_;
   std::unordered_set<std::string> include_freshness_deps_;
+  std::unordered_map<std::string, std::vector<std::string>> include_edges_;
   bool require_evaluation_ = false;
   bool require_environment_validation_ = false;
   bool require_include_evaluation_ = false;

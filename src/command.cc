@@ -1,4 +1,13 @@
 // FORK MODIFICATION NOTICE (2026)
+// Validate and restore native timestamp operands from pinned recipe records.
+// Compute runtime sidecar checksums once and reuse known variable symbols.
+// Share normalized prerequisite spellings across deferred recipes.
+// Validate deferred build recipes against the caller environment.
+// Keep adopted dynamic recipes stable until execution or a context change.
+// Validate global bindings before repeating large runtime snapshots.
+// Share large runtime binding tables across recipes and their identities.
+// Avoid publishing unobserved included-makefile recipe payloads.
+// Inspect fixed-prefix flag selections without invalidating every recipe.
 // Reuse the ready graph's input metadata until the first filesystem effect.
 // Resolve newer prerequisites in one pass over dependency aliases.
 // Reuse static inspection and skip materializing unconsumed literal exports.
@@ -64,6 +73,7 @@
 // Compare retained recipe definitions without copying or rebuilding records.
 // Read recursive expressions through the mutation-controlled variable API.
 // Release deferred expansion admission before ordinary compiler execution.
+// Recognize literal compiler commands with shell paths in their arguments.
 // Pin freshness dispatch records in the launcher's sealed runtime snapshot.
 // Index sealed snapshots once and share bounded logarithmic lookup helpers.
 // Expand deferred import environments only in an isolated observed helper.
@@ -196,6 +206,9 @@ namespace {
 constexpr std::string_view kExternalRuntimeInputsRecipe = "runtime-recipe-v11";
 constexpr std::string_view kInlineRuntimeInputsRecipe = "runtime-recipe-v12";
 constexpr std::string_view kRuntimeContextArgumentRecipe = "runtime-recipe-v13";
+constexpr std::string_view kSharedBindingsRecipe = "runtime-recipe-v14";
+static_assert(kSharedBindingsRecipe.size() ==
+              kExternalRuntimeInputsRecipe.size());
 constexpr char kRuntimeContextPrefix[] = ".kati_runtime-context-";
 static_assert(kExternalRuntimeInputsRecipe.size() ==
               kInlineRuntimeInputsRecipe.size());
@@ -207,6 +220,7 @@ struct RuntimeSnapshotCache {
   uint64_t epoch = UINT64_MAX;
   std::string path, bytes, preparation_context;
   bool preparation_oversized = false;
+  std::vector<std::pair<Symbol, uint64_t>> revisions;
 };
 
 struct PreparationState {
@@ -305,8 +319,11 @@ Var* PreparationLookup(Evaluator* ev, Symbol name, bool peek = false) {
   return var;
 }
 
-std::string PreparationPublish(const std::string& base,
+std::string PreparationPublish(const std::string& prefix,
                                const std::string& bytes) {
+  if (!active_preparation)
+    return PublishHashedGraphObject(prefix, bytes);
+  const std::string base = prefix + GraphDigest(bytes);
   const std::string path = PublishGraphObject(base, bytes);
   PreparationEvent('o', base, bytes, path);
   return path;
@@ -315,6 +332,29 @@ std::string PreparationPublish(const std::string& base,
 void PreparationDependency(const std::string& path) {
   PreparationEvent('d', path);
   MakefileCacheManager::Get().AddGeneratedGraphDep(path);
+}
+
+// Keep the two tables separate. Local definitions participate in the
+// initial identity, but an observed recipe only depends on the definitions
+// it actually read. Export attributes always participate in its structure.
+std::string PublishBindings(const std::string& prefix,
+                            const std::string& bytes) {
+  if (bytes.empty())
+    return {};
+  std::string path = active_preparation
+                         ? PreparationPublish(prefix, bytes)
+                         : PublishRepeatedGraphObject(prefix, bytes);
+  PreparationDependency(path);
+  return path;
+}
+
+std::string ReadBindings(std::string_view version, std::string field) {
+  if (version != kSharedBindingsRecipe || field.empty())
+    return field;
+  std::string bytes;
+  if (!ReadGraphCache(field, &bytes))
+    ERROR("missing or corrupt runtime bindings; regenerate the Ninja graph");
+  return bytes;
 }
 
 bool ReadRuntimeInputs(bool inlined,
@@ -350,8 +390,8 @@ FileStamp RuntimeInputTimestamp(const DepNode& node, Symbol input) {
 }
 
 // Structural inspection never evaluates a variable or a function. Literal
-// names also cover call's macro operand. Computed references require a full
-// environment snapshot because their eventual names depend on runtime input.
+// names also cover call's macro operand. Unresolved computed references
+// require a full environment snapshot.
 struct RecipeInspection : capsule_arena::SafetySummary {
   RecipeInspection(Evaluator* evaluator, std::unordered_set<Symbol> names)
       : ev(evaluator), visited(std::move(names)) {}
@@ -359,7 +399,43 @@ struct RecipeInspection : capsule_arena::SafetySummary {
   std::unordered_set<Symbol> visited;
   std::vector<std::string> read_names;
   bool non_recording = false;
-  void Variable(std::string_view name) {
+  bool resolve_selectors = false;
+
+  // A name such as flags.$(MODE) is fixed when MODE is a file-defined
+  // constant. Record both reads without expanding either definition. Only
+  // attempt this in a separate pass over a recipe free of function calls.
+  bool ConstantSelector(std::string_view record) {
+    std::string_view name, kind, head, tail, prefix, selector;
+    if (!ConsumeGraphStringView(&record, &name) || !record.empty() ||
+        !ConsumeGraphStringView(&name, &kind) || kind != "list" ||
+        !ConsumeGraphStringView(&name, &head) ||
+        !ConsumeGraphStringView(&name, &tail) || !name.empty() ||
+        !ConsumeGraphStringView(&head, &kind) || kind != "literal" ||
+        !ConsumeGraphStringView(&head, &prefix) || !head.empty() ||
+        prefix.empty() || !ConsumeGraphStringView(&tail, &kind) ||
+        kind != "reference" || !ConsumeGraphStringView(&tail, &selector) ||
+        !tail.empty() || !IsShellIdentifier(selector))
+      return false;
+    Symbol symbol = PreparationIntern(selector);
+    Var* var = PreparationLookup(ev, symbol);
+    if (var->Origin() != VarOrigin::FILE || var->TargetAppend())
+      return false;
+    std::string_view suffix;
+    if (auto* recursive = dynamic_cast<RecursiveVar*>(var)) {
+      if (!recursive->Expression()->IsLiteral())
+        return false;
+      suffix = recursive->Expression()->GetLiteralValueUnsafe();
+    } else if (auto* simple = dynamic_cast<SimpleVar*>(var)) {
+      suffix = simple->String();
+    } else {
+      return false;
+    }
+    visited.insert(symbol);
+    Variable(std::string(prefix).append(suffix));
+    return true;
+  }
+
+  void Variable(std::string_view name, Symbol known = Symbol()) {
     if (non_recording)
       read_names.emplace_back(name);
     references_make |= name == "MAKE";
@@ -370,7 +446,9 @@ struct RecipeInspection : capsule_arena::SafetySummary {
     any_automatic |=
         name.size() <= 2 && !name.empty() &&
         std::string_view("@%<^+|?*").find(name[0]) != std::string_view::npos;
-    Symbol symbol = non_recording ? FindSymbol(name) : PreparationIntern(name);
+    Symbol symbol = known.IsValid() ? known
+                    : non_recording ? FindSymbol(name)
+                                    : PreparationIntern(name);
     if (!symbol.IsValid() || !visited.insert(symbol).second)
       return;
     // Lookup records environment/undefined dependencies without expanding a
@@ -393,8 +471,12 @@ struct RecipeInspection : capsule_arena::SafetySummary {
     }
     if (auto* recursive = dynamic_cast<RecursiveVar*>(var))
       Expression(recursive->Expression()->IncrementalIdentity());
-    else if (var->IsDefined() && var->Origin() != VarOrigin::AUTOMATIC)
+    else if (var->IsDefined() && var->Origin() != VarOrigin::AUTOMATIC) {
+      if (resolve_selectors &&
+          var->String().find('$') != std::string_view::npos)
+        dynamic = true;
       may_recurse |= IsRecursiveKatiCommand(var->String());
+    }
   }
   void Expression(std::string_view record) {
     if (non_recording)
@@ -410,6 +492,9 @@ struct RecipeInspection : capsule_arena::SafetySummary {
     }
     if (kind == "literal") {
       if (ConsumeGraphStringView(&record, &field)) {
+        // Keep the original runtime context for shell variable reads.
+        if (resolve_selectors && field.find('$') != std::string_view::npos)
+          dynamic = true;
         field = field.substr(
             std::min(field.size(), field.find_first_not_of(" \t\r\n@-+")));
         may_recurse |= IsRecursiveKatiCommand(field);
@@ -422,8 +507,14 @@ struct RecipeInspection : capsule_arena::SafetySummary {
       return;
     }
     if (kind == "dynamic-reference") {
+      if (resolve_selectors && ConstantSelector(record))
+        return;
       dynamic = true;
       automatic_dynamic = true;
+    }
+    if (resolve_selectors && kind != "list") {
+      dynamic = true;
+      return;
     }
     if (kind == "substitution") {
       // A substitution reference has a statically named variable in the
@@ -519,6 +610,33 @@ void AppendExports(const ExportMap& exports, std::string* bytes) {
   }
 }
 
+struct RecipeExports {
+  ExportMap ordered;
+  std::string bytes;
+  std::weak_ptr<const void> lifetime;
+  uint64_t epoch = 0;
+
+  const RecipeExports& Get(const Evaluator& ev) {
+    // Scoped exports and preparation transcripts must see their own reads.
+    // Ordinary global exports have the same lifetime as the snapshot.
+    const bool share =
+        ev.exports().size() >= 64 && !active_preparation &&
+        (!ev.current_scope() || !ev.current_scope()->exported().size());
+    RecipeExports& result = share ? SessionService<RecipeExports>() : *this;
+    if (share && !result.lifetime.expired() &&
+        result.lifetime.lock() == ev.ReplayLifetime().lock() &&
+        result.epoch == ev.recipe_snapshot_epoch())
+      return result;
+    result.ordered = GlobalExports(ev);
+    AddRecipeExports(ev, &result.ordered);
+    result.bytes.clear();
+    AppendExports(result.ordered, &result.bytes);
+    result.lifetime = ev.ReplayLifetime();
+    result.epoch = ev.recipe_snapshot_epoch();
+    return result;
+  }
+};
+
 void AppendAmbientContext(const Evaluator& ev, std::string* bytes) {
   AppendGraphString(g_flags.is_silent_mode ? "silent" : "echo", bytes);
   for (auto assignment : g_flags.cl_vars)
@@ -603,15 +721,23 @@ void ObservePreparationReceipt(const std::string& path,
         {ObservationKind::OutputReceipt, {path, std::move(context), receipt}});
 }
 
+constexpr char kAdoptionPrefix[] = "runtime-adoption-v1:";
+
 bool ReuseRuntimeReads(const std::string& path,
                        const std::string& structural,
                        const DepNode& node,
                        Evaluator* ev,
                        std::string* identity,
-                       std::string* generation) {
+                       std::string* generation,
+                       std::string* adoption) {
   std::string payload;
   if (!ReadGraphCache(path, &payload))
     return false;
+  if (HasPrefix(payload, kAdoptionPrefix) &&
+      payload.size() > sizeof(kAdoptionPrefix) && payload.size() < 128) {
+    *adoption = std::move(payload);
+    return false;
+  }
   // All views remain inside this owned payload. Keep the public generation
   // output owned, including the existing malformed-record fallback behavior.
   std::string_view owner, success, version, key, previous_identity, definitions;
@@ -762,6 +888,7 @@ RuntimeRecipeReadCapture::RuntimeRecipeReadCapture(const Command& command,
   }
   if (fields.size() != 13 ||
       (fields[0] != kExternalRuntimeInputsRecipe &&
+       fields[0] != kSharedBindingsRecipe &&
        fields[0] != kInlineRuntimeInputsRecipe &&
        !(fields[0] == kRuntimeContextArgumentRecipe && fields[8].empty())))
     ERROR("incompatible bootstrap runtime metadata");
@@ -816,10 +943,11 @@ RuntimeRecipeReadCapture::RuntimeRecipeReadCapture(const Command& command,
     cached_globals = std::move(globals);
   }
   impl_->globals = cached_globals;
-  impl_->locals.bytes = std::move(fields[6]);
+  impl_->locals.bytes = ReadBindings(fields[0], std::move(fields[6]));
   Impl::Decode(&impl_->locals);
   std::unordered_map<Symbol, bool> exports;
-  data = fields[7];
+  const auto attributes = ReadBindings(fields[0], std::move(fields[7]));
+  data = attributes;
   while (!data.empty()) {
     std::string name, exported;
     if (!ConsumeGraphString(&data, &name) ||
@@ -1001,7 +1129,8 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
                                    Evaluator* ev,
                                    const std::string& directory,
                                    RuntimeRecipeProfile* profile,
-                                   std::vector<Command>* commands) {
+                                   std::vector<Command>* commands,
+                                   bool bootstrap = false) {
   if (node.cmds.empty())
     return false;
   RecordStatCounter("recipe.runtime_construction_calls");
@@ -1022,6 +1151,21 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   RecipeInspection inspection{ev, {}};
   for (Value* value : node.cmds)
     inspection.Expression(value->IncrementalIdentity());
+  // Retry only opaque, single-line recipes. Leave functions, scoped bindings
+  // and shell expansions on the deferred path, where their inputs are live.
+  if (inspection.automatic_dynamic && node.cmds.size() == 1 &&
+      EmptyRecipeScope(ev->current_scope()) &&
+      !ev->HasAnyRecipeTargetUpdates() && !node.export_all_variables &&
+      !node.double_colon) {
+    RecipeInspection resolved{ev, {}};
+    resolved.resolve_selectors = true;
+    resolved.Expression(node.cmds.front()->IncrementalIdentity());
+    if (!resolved.dynamic && !resolved.conservative && !resolved.may_recurse &&
+        !resolved.automatic_freshness) {
+      resolved.resolve_selectors = false;
+      inspection = std::move(resolved);
+    }
+  }
   // Keep command-expression effects separate from the implicit environment
   // reads below. A pure recursive $(MAKE) command can be safely recognized
   // for graph import even when an exported environment variable itself uses
@@ -1043,15 +1187,22 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   // expanding the recipe. Its include paths and overrides are dependencies
   // even when the recipe never spells $(MAKEFLAGS).
   inspection.Variable("MAKEFLAGS");
+  // The evaluator already interned the export and scope keys. Retain the
+  // original interning order whenever an observer could see the events.
+  const bool reuse_symbols =
+      !active_preparation && ev->CanSummarizePreparedOperations();
   RecipeInspection export_inspection{ev, {}};
+  auto inspect_export = [&](Symbol key) {
+    export_inspection.Variable(key.str(), reuse_symbols ? key : Symbol());
+  };
   for (const auto& entry : ev->exports())
     if (entry.second)
-      export_inspection.Variable(entry.first.str());
+      inspect_export(entry.first);
   for (Symbol name : CommandLineExportNames()) {
     auto exported = ev->exports().find(name);
     if (exported == ev->exports().end() &&
         !ev->cancelled_inherited_exports().count(name))
-      export_inspection.Variable(name.str());
+      inspect_export(name);
   }
   // Inherited names remain exported after a makefile assigns a new value.
   // Their current origin alone no longer describes that export attribute.
@@ -1059,15 +1210,16 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
     const std::string_view value(*entry);
     const std::string_view name = value.substr(0, value.find('='));
     if (!HasPrefix(name, "KATI_") && !HasPrefix(name, "OMKTR_")) {
-      auto exported = ev->exports().find(PreparationIntern(name));
+      Symbol symbol = PreparationIntern(name);
+      auto exported = ev->exports().find(symbol);
       if (exported == ev->exports().end() || exported->second)
-        export_inspection.Variable(name);
+        inspect_export(symbol);
     }
   }
   if (ev->current_scope())
     for (Symbol name : ev->current_scope()->exported())
       if (ev->current_scope()->IsExported(name))
-        export_inspection.Variable(name.str());
+        inspect_export(name);
   const bool effectful_exports =
       export_inspection.io || export_inspection.dynamic ||
       export_inspection.observable_message || export_inspection.conservative ||
@@ -1103,20 +1255,35 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
     ev->set_current_scope(nullptr);
     return false;
   }
-  inspection.visited.insert(export_inspection.visited.begin(),
-                            export_inspection.visited.end());
   inspection.dynamic |= inspection.conservative;
   inspection.automatic_dynamic |= inspection.conservative;
   // Deferred recipes resolve these expressions after their prerequisites
   // complete. Their sidecar records the complete variable/environment
-  // context, so they do not make Makefile evaluation itself an unconditional
-  // regeneration dependency.
+  // context. For bootstrap recipes this is only sufficient when the
+  // separate include check also certifies a quiet pass. The evaluator
+  // still records shell and wildcard reads and rejects observable effects.
   if (inspection.io || inspection.dynamic) {
-    if (g_flags.graph_optimizations == Flags::GraphOptimizations::kAggressive)
+    if (g_flags.GraphOptimizationEnabled("pinned_recipes") ||
+        (g_flags.graph_optimizations != Flags::GraphOptimizations::kOff &&
+         g_flags.pinned_recipe_dispatch && !g_flags.import_root &&
+         (!bootstrap || g_flags.GraphOptimizationEnabled("includes")) &&
+         !active_preparation && !graph_capsule::Enabled()))
       PreparationRequirement(true);
     else
       PreparationRequirement(false);
   }
+  // Included makefiles run in this process. Only dynamic reads can use a
+  // bootstrap receipt (see ReuseRuntimeReads). In particular, a missing
+  // depfile often expands to no command after a wildcard check.
+  if (bootstrap && (!inspection.dynamic || node.export_all_variables)) {
+    ev->set_current_scope(nullptr);
+    return false;
+  }
+  // Dynamic scopes already keep all definitions. Only merge export
+  // dependencies if they can affect symbol or prerequisite selection.
+  if (!inspection.dynamic || !inspection.automatic_dynamic)
+    inspection.visited.insert(export_inspection.visited.begin(),
+                              export_inspection.visited.end());
   const double context_start = RuntimeRecipeProfile::Now();
   std::string payload;
   AppendGraphString(kExternalRuntimeInputsRecipe, &payload);
@@ -1160,12 +1327,43 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
            inspection.visited.count(PreparationIntern(name + "D")) ||
            inspection.visited.count(PreparationIntern(name + "F"));
   };
-  std::unordered_set<Symbol> runtime_prerequisites;
+  // Header-heavy builds repeat the same paths across thousands of recipes.
+  // Symbol spellings are immutable within a session. Keep normalization
+  // results across recipes but scope membership to this recipe alone.
+  struct Prerequisites {
+    struct Entry {
+      Symbol normalized;
+      unsigned seen = 0;
+    };
+    std::vector<Entry> entries;
+    unsigned generation = 0;
+  };
+  auto& prerequisites = SessionService<Prerequisites>();
+  if (++prerequisites.generation == 0) {
+    prerequisites.entries.clear();
+    ++prerequisites.generation;
+  }
+  auto& entries = prerequisites.entries;
   auto retain_prerequisite = [&](Symbol input) {
-    runtime_prerequisites.insert(input);
-    std::string normalized(input.str());
-    NormalizePath(&normalized);
-    runtime_prerequisites.insert(PreparationIntern(normalized));
+    const size_t index = input.val();
+    if (index >= entries.size())
+      entries.resize(g_symbols->size());
+    entries[index].seen = prerequisites.generation;
+    Symbol normalized = entries[index].normalized;
+    if (!reuse_symbols || !normalized.IsValid()) {
+      std::string path(input.str());
+      NormalizePath(&path);
+      normalized = PreparationIntern(path);
+      entries[index].normalized = normalized;
+    }
+    if (static_cast<size_t>(normalized.val()) >= entries.size())
+      entries.resize(g_symbols->size());
+    entries[normalized.val()].seen = prerequisites.generation;
+  };
+  auto retained = [&](Symbol name) {
+    const size_t index = name.val();
+    return index < entries.size() &&
+           entries[index].seen == prerequisites.generation;
   };
   std::string runtime_normal_inputs, runtime_order_only_inputs;
   for (const auto* inputs :
@@ -1211,17 +1409,54 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   auto& context_epoch = snapshot.epoch;
   auto& full_context_path = snapshot.path;
   std::string context_path;
-  if (inspection.dynamic && context_evaluator == ev &&
-      context_epoch == ev->recipe_snapshot_epoch() &&
-      full_context_path.compare(0, directory.size() + 1, directory + "/") ==
-          0) {
+  const bool same_snapshot =
+      inspection.dynamic && context_evaluator == ev &&
+      full_context_path.compare(0, directory.size() + 1, directory + "/") == 0;
+  bool reuse = same_snapshot && context_epoch == ev->recipe_snapshot_epoch();
+  // A rule or target-local assignment also advances the snapshot epoch.
+  // Compare the complete set of serializable global bindings in symbol order
+  // before sorting names or encoding expressions again. Never coalesce
+  // observed intern events, lazy restoration or unversioned definitions.
+  std::vector<Symbol> defined;
+  std::vector<std::pair<Symbol, uint64_t>> revisions;
+  const bool indexed = inspection.dynamic && !reuse && !active_preparation &&
+                       ev->CanSummarizePreparedOperations() &&
+                       Symbol::MaterializedGlobals(&defined);
+  if (indexed) {
+    revisions.reserve(defined.size());
+    for (Symbol symbol : defined) {
+      Var* var = symbol.PeekMaterializedGlobalVar();
+      const auto* recursive = dynamic_cast<RecursiveVar*>(var);
+      if (!recursive && !dynamic_cast<SimpleVar*>(var))
+        continue;
+      if (!var->FingerprintRevision() ||
+          (recursive &&
+           !recursive->Expression()->SupportsFingerprintMemoization())) {
+        revisions.clear();
+        break;
+      }
+      revisions.emplace_back(symbol, var->FingerprintRevision());
+    }
+    if (same_snapshot && !revisions.empty() &&
+        revisions == snapshot.revisions) {
+      RecordStatCounter("recipe.unchanged_global_snapshots");
+      context_epoch = ev->recipe_snapshot_epoch();
+      snapshot.preparation_context.clear();
+      reuse = true;
+    }
+  }
+  if (reuse) {
     context_path = full_context_path;
   } else {
     std::string globals;
     std::vector<std::string_view> selected;
-    selected.reserve(inspection.dynamic ? g_symbols->size()
-                                        : inspection.visited.size());
-    if (inspection.dynamic) {
+    selected.reserve(indexed              ? defined.size()
+                     : inspection.dynamic ? g_symbols->size()
+                                          : inspection.visited.size());
+    if (indexed) {
+      for (Symbol symbol : defined)
+        selected.push_back(symbol.str());
+    } else if (inspection.dynamic) {
       for (size_t i = 0; i < g_symbols->size(); ++i)
         selected.push_back(*(*g_symbols)[i]);
     } else {
@@ -1240,13 +1475,13 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
           (dynamic_cast<SimpleVar*>(var) || dynamic_cast<RecursiveVar*>(var)))
         AppendGraphString(RecipeVariable(symbol, var), &globals);
     }
-    context_path = PreparationPublish(
-        directory + "/" + kRuntimeContextPrefix + GraphDigest(globals),
-        globals);
+    context_path =
+        PreparationPublish(directory + "/" + kRuntimeContextPrefix, globals);
     if (inspection.dynamic) {
       context_evaluator = ev;
       context_epoch = ev->recipe_snapshot_epoch();
       full_context_path = context_path;
+      snapshot.revisions = std::move(revisions);
       snapshot.preparation_context.clear();
       snapshot.preparation_oversized =
           globals.size() > RecipePreparationCache::kLimit / 2;
@@ -1266,20 +1501,22 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
     const std::string definitions =
         graph_capsule::Current().ordinary_recipe_proof && !active_preparation
             ? PublishRepeatedGraphObject(prefix, canonical_definitions)
-            : PreparationPublish(prefix + GraphDigest(canonical_definitions),
-                                 canonical_definitions);
+            : PreparationPublish(prefix, canonical_definitions);
     AppendGraphString(definitions, &identity);
   } else if (!inspection.dynamic || node.export_all_variables)
     AppendGraphString(context_path, &identity);
   // Target-specific bindings override the shared global definitions.
-  std::vector<std::string_view> names;
+  std::vector<std::pair<std::string_view, Symbol>> names;
   if (ev->current_scope()) {
+    names.reserve(ev->current_scope()->size());
     for (const auto& entry : *ev->current_scope())
-      names.push_back(entry.first.str());
+      names.emplace_back(entry.first.str(), entry.first);
   }
-  std::sort(names.begin(), names.end());
-  for (std::string_view name : names) {
-    Symbol symbol = PreparationIntern(name);
+  std::sort(names.begin(), names.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (const auto& entry : names) {
+    Symbol symbol =
+        reuse_symbols ? entry.second : PreparationIntern(entry.first);
     if (!inspection.dynamic && !inspection.visited.count(symbol))
       continue;
     Var* var = PreparationLookup(ev, symbol, true);
@@ -1287,13 +1524,27 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
       continue;
     AppendGraphString(RecipeVariable(symbol, var), &variables);
   }
-  AppendGraphString(variables, &payload);
   profile->context_seconds += RuntimeRecipeProfile::Now() - context_start;
   const double metadata_start = RuntimeRecipeProfile::Now();
-  std::string exports;
-  auto ordered_exports = GlobalExports(*ev);
-  AddRecipeExports(*ev, &ordered_exports);
-  AppendExports(ordered_exports, &exports);
+  RecipeExports local_exports;
+  const RecipeExports& attributes = local_exports.Get(*ev);
+  const auto& ordered_exports = attributes.ordered;
+  std::string_view exports = attributes.bytes;
+  std::string export_path;
+  // The v11 layout repeats locals twice and exports three times. Use checked
+  // immutable objects for large tables without adding files for small rules.
+  if (!canonical_plan && (variables.size() >= 8192 || exports.size() >= 8192)) {
+    payload.replace(version_offset, kExternalRuntimeInputsRecipe.size(),
+                    kSharedBindingsRecipe);
+    identity.replace(version_offset, kExternalRuntimeInputsRecipe.size(),
+                     kSharedBindingsRecipe);
+    variables =
+        PublishBindings(directory + "/.kati-runtime-locals-", variables);
+    export_path = PublishBindings(directory + "/.kati-runtime-exports-",
+                                  attributes.bytes);
+    exports = export_path;
+  }
+  AppendGraphString(variables, &payload);
   AppendGraphString(exports, &payload);
   // Automatic prerequisite data changes when depfiles populate. Freshness
   // is checked against the real graph inputs; it is not a command change.
@@ -1372,7 +1623,7 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
     // Retain runtime metadata only for prerequisites that the recipe's
     // automatic variables can observe. Other compiler depfile inputs affect
     // freshness through the graph without changing the recipe context.
-    if (!runtime_prerequisites.count(input.first))
+    if (!retained(input.first))
       continue;
     const Symbol names[] = {input.first, input.second->output,
                             input.second->lexical_output};
@@ -1388,7 +1639,7 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   }
   for (const auto* edges : {&node.deps, &node.order_onlys}) {
     for (const auto& input : *edges) {
-      if (!runtime_prerequisites.count(input.first))
+      if (!retained(input.first))
         continue;
       const DepNode& child = *input.second;
       const bool provider = !child.is_phony &&
@@ -1482,8 +1733,7 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
     AppendGraphString(runtime_input_data, &runtime_inputs_field);
   } else {
     const std::string runtime_inputs_path = PreparationPublish(
-        directory + "/.kati-runtime-inputs-" + GraphDigest(runtime_input_data),
-        runtime_input_data);
+        directory + "/.kati-runtime-inputs-", runtime_input_data);
     PreparationDependency(runtime_inputs_path);
     AppendGraphString(runtime_inputs_path, &runtime_inputs_field);
   }
@@ -1495,19 +1745,43 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
               !node.is_phony
           ? directory + "/.kati_runtime-reads-" + GraphDigest(structural)
           : "";
-  std::string generation = "0";
-  if (!observation.empty() && !ReuseRuntimeReads(observation, structural, node,
-                                                 ev, &identity, &generation)) {
-    // Missing or invalid observations must never reuse an identity retained
-    // from an older, differently observed context. Fail conservatively.
-    AppendGraphString(
-        std::to_string(getpid()) + ":" +
-            std::to_string(
-                std::chrono::system_clock::now().time_since_epoch().count()) +
-            ":" +
-            std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count()),
-        &identity);
+  std::string generation = "0", adoption;
+  if (!observation.empty() &&
+      !ReuseRuntimeReads(observation, structural, node, ev, &identity,
+                         &generation, &adoption)) {
+    // A current prebuilt target (or an elided intermediate) never ran, so
+    // it cannot have an observed read set. Give this adoption a stable token
+    // and bind it to the complete immutable input and global context. The
+    // runtime unlinks this record before actual execution, just like a read
+    // set. A lost or corrupt record can therefore never resurrect an older
+    // context identity, even when the intermediate no longer exists.
+    auto fresh_token = [] {
+      return std::to_string(getpid()) + ":" +
+             std::to_string(
+                 std::chrono::system_clock::now().time_since_epoch().count()) +
+             ":" +
+             std::to_string(
+                 std::chrono::steady_clock::now().time_since_epoch().count());
+    };
+    struct stat st;
+    if (!bootstrap && !active_preparation && g_flags.pinned_recipe_dispatch &&
+        !g_flags.import_root && !graph_capsule::Enabled() &&
+        (node.intermediate ||
+         (lstat(node.output.c_str(), &st) == 0 && S_ISREG(st.st_mode)))) {
+      if (adoption.empty() && lstat(observation.c_str(), &st) != 0 &&
+          errno == ENOENT) {
+        adoption = kAdoptionPrefix + fresh_token();
+        if (!WriteGraphCache(observation, adoption))
+          adoption.clear();
+      }
+      if (!adoption.empty()) {
+        AppendGraphString(runtime_inputs_field, &identity);
+        AppendGraphString(environment_names, &identity);
+      }
+    } else {
+      adoption.clear();
+    }
+    AppendGraphString(adoption.empty() ? fresh_token() : adoption, &identity);
   }
   AppendGraphString(observation, &payload);
   AppendGraphString(structural, &payload);
@@ -1528,8 +1802,8 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   ev->set_current_scope(nullptr);
   profile->metadata_seconds += RuntimeRecipeProfile::Now() - metadata_start;
   const double publish_start = RuntimeRecipeProfile::Now();
-  const std::string path = PreparationPublish(
-      directory + "/.kati_runtime-" + GraphDigest(payload), payload);
+  const std::string path =
+      PreparationPublish(directory + "/.kati_runtime-", payload);
   std::string executable = GetExecutablePath();
   std::string quoted_path = path;
   EscapeShell(&executable);
@@ -1542,9 +1816,8 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   command.runtime_may_recurse = may_recurse;
   command.runtime_identity_proven = canonical_plan;
   command.display_cmd = std::move(recursive_display);
-  const bool admitted =
-      may_recurse &&
-      g_flags.graph_optimizations == Flags::GraphOptimizations::kAggressive;
+  const bool admitted = may_recurse && g_flags.graph_optimizations !=
+                                           Flags::GraphOptimizations::kOff;
   command.cmd = "\"" + executable +
                 (admitted ? "\" --internal-evaluate-recipe-admitted \""
                           : "\" --internal-evaluate-recipe \"") +
@@ -1989,6 +2262,18 @@ void ReplayPreparation(const RecipePreparationRecordView& record,
 
 double RuntimeRecipeProfile::Now() {
   return g_flags.enable_stat_logs ? GetMonotonicTime() : 0;
+}
+
+bool PrepareBootstrapReads(const DepNode& node,
+                           Evaluator* ev,
+                           const std::string& directory,
+                           std::vector<Command>* commands) {
+  if (node.cmds.empty())
+    return false;
+  ev->set_current_scope(node.rule_vars);
+  ev->ApplyRecipeTargetUpdates(node.lexical_output);
+  RuntimeRecipeProfile profile;
+  return ConstructRuntimeRecipe(node, ev, directory, &profile, commands, true);
 }
 
 bool MakeRuntimeRecipe(const DepNode& node,
@@ -2846,14 +3131,42 @@ bool PinnedRecipeArguments(std::string_view bytes,
     if (!ConsumeGraphStringView(&bytes, &field) ||
         field.find('\0') != std::string_view::npos)
       return false;
-  if (!bytes.empty() || fields.back() != state ||
+  std::string_view guard;
+  if (!ConsumeGraphStringView(&bytes, &guard) || !bytes.empty() ||
+      fields.back() != state ||
       (fields[0] != "--internal-run-recipe" &&
        fields[0] != "--internal-run-admitted-recipe" &&
        fields[0] != "--internal-run-recursive-recipe"))
     return false;
-  if (arguments)
+  // The guard carries four operands and at most eight explicit paths.
+  // Longer prerequisite lists are represented by one manifest path.
+  std::array<std::string_view, 12> check;
+  size_t count = 0;
+  while (!guard.empty()) {
+    if (count == check.size() ||
+        !ConsumeGraphStringView(&guard, &check[count]) ||
+        check[count].empty() ||
+        check[count].find('\0') != std::string_view::npos)
+      return false;
+    ++count;
+  }
+  if (count) {
+    if (check[0] == "--internal-low-resolution-manifest-current") {
+      if (count != 4 || (check[2] != "0" && check[2] != "1"))
+        return false;
+    } else if ((check[0] != "--internal-low-resolution-output-current" &&
+                check[0] != "--internal-low-resolution-up-to-date") ||
+               count < 4 || check[2] != std::to_string(count - 4) ||
+               check[3] != "0") {
+      return false;
+    }
+  }
+  if (arguments) {
     for (auto field : fields)
       arguments->emplace_back(field);
+    for (size_t i = 0; i < count; ++i)
+      arguments->emplace_back(check[i]);
+  }
   return true;
 }
 }  // namespace
@@ -2904,7 +3217,7 @@ void PrepareRuntimeContexts(const std::string& manifest) {
   if (ReadGraphCache(dispatch, &dispatch_payload)) {
     std::string_view records(dispatch_payload), dispatch_version;
     if (!ConsumeGraphStringView(&records, &dispatch_version) ||
-        dispatch_version != "pinned-recipes-v1")
+        dispatch_version != "pinned-recipes-v2")
       ERROR("invalid pinned recipe manifest; regenerate the Ninja graph");
     std::unordered_set<std::string_view> names;
     while (!records.empty()) {
@@ -2989,6 +3302,70 @@ void PrepareRuntimeContexts(const std::string& manifest) {
 #endif
 }
 
+// A narrow shell subset for compilation with directory variables. Only allow
+// literal tools, optional assignments and separate && tokens. Expansion may
+// change arguments, never the executable. Unknown wrappers (env, sh, ...),
+// command substitutions and more complex shell syntax retain the lock.
+static bool IsSimpleCompileRecipe(const Command& command) {
+  if ((command.shell != "/bin/sh" && command.shell != "/bin/bash" &&
+       command.shell != "/usr/bin/bash") ||
+      command.shellflag != "-c" ||
+      command.cmd.find_first_of("\r\n\v\f") != std::string::npos)
+    return false;
+  bool executable = false;
+  bool compiler = false;
+  bool compile = false;
+  for (std::string_view word : WordScanner(command.cmd)) {
+    if (word == "&&") {
+      executable = compiler = false;
+      continue;
+    }
+    bool quoted = false;
+    for (size_t i = 0; i < word.size(); ++i) {
+      const char c = word[i];
+      if (c == '"') {
+        quoted = !quoted;
+      } else if (c == '\\' && i + 1 < word.size() && word[i + 1] == '"') {
+        ++i;
+      } else if (c == '$') {
+        if (i + 1 == word.size() || !IsShellIdentifier(word.substr(i + 1, 1)))
+          return false;
+      } else if (!isalnum(static_cast<unsigned char>(c)) &&
+                 std::string_view("_./+-=,:%").find(c) ==
+                     std::string_view::npos) {
+        return false;
+      }
+    }
+    if (quoted)
+      return false;
+    if (executable) {
+      if (compiler && word == "-c")
+        compile = true;
+      continue;
+    }
+    const size_t equal = word.find('=');
+    if (equal != std::string_view::npos &&
+        IsShellIdentifier(word.substr(0, equal)))
+      continue;
+    if (word.find_first_of("$\"\\") != std::string_view::npos)
+      return false;
+    executable = true;
+    std::string_view name = Basename(word);
+    if (name == "cd" || name == "mkdir" || name == "mv")
+      continue;
+    const size_t dash = name.rfind('-');
+    if (dash != std::string_view::npos && dash + 1 < name.size() &&
+        name.find_first_not_of("0123456789.", dash + 1) ==
+            std::string_view::npos)
+      name = name.substr(0, dash);
+    compiler = name == "cc" || name == "c++" || name == "clang" ||
+               name == "clang++" || name == "gcc" || name == "g++";
+    if (!compiler)
+      return false;
+  }
+  return compile;
+}
+
 static int ExpandOrRunRuntimeRecipe(const char* path,
                                     bool admitted,
                                     std::vector<Command>* expansion,
@@ -3018,7 +3395,8 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
   const bool bound_context = version == kRuntimeContextArgumentRecipe;
   const bool inline_inputs =
       bound_context || version == kInlineRuntimeInputsRecipe;
-  if (!inline_inputs && version != kExternalRuntimeInputsRecipe)
+  if (!inline_inputs && version != kExternalRuntimeInputsRecipe &&
+      version != kSharedBindingsRecipe)
     ERROR("incompatible runtime recipe sidecar; regenerate the Ninja graph");
   if (bound_context != (context_argument != nullptr))
     ERROR(
@@ -3180,9 +3558,10 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
     }
   };
   restore_variables(globals.bytes, globals.owner, globals.validated);
-  const auto local_variables = std::make_shared<const std::string>(take(&data));
+  const auto local_variables =
+      std::make_shared<const std::string>(ReadBindings(version, take(&data)));
   restore_variables(*local_variables, local_variables, false);
-  storage = take(&data);
+  storage = ReadBindings(version, take(&data));
   record = storage;
   while (!record.empty()) {
     std::string name = take(&record);
@@ -3366,12 +3745,14 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
     }
   }
   const bool needs_admission =
+      admission->held() &&
       std::any_of(expanded.begin(), expanded.end(), [](const Command& command) {
         // A shell variable or substitution can select the executable after
         // Make expansion. Absence of a literal recursion marker is then not
         // proof that this command is safe to run beside another child build.
         return IsRecursiveKatiCommand(command.cmd) ||
-               command.cmd.find_first_of("$`") != std::string::npos;
+               (command.cmd.find_first_of("$`") != std::string::npos &&
+                !IsSimpleCompileRecipe(command));
       });
   if (!needs_admission)
     admission->Release();
@@ -4018,9 +4399,11 @@ void ExpandEnvironment(
     const ExportMap& names,
     std::vector<std::string>* values,
     std::vector<std::string>* unsets,
-    std::vector<std::pair<Symbol, uint64_t>>* literals = nullptr) {
+    std::vector<std::pair<Symbol, uint64_t>>* literals = nullptr,
+    std::vector<Symbol>* symbols = nullptr) {
   const bool observed = !ev->CanSummarizePreparedOperations();
   values->reserve(names.size());
+  size_t index = 0;
   for (const auto& entry : names) {
     const std::string& name = entry.first;
     if (!IsShellIdentifier(name) || IsRecursiveTransportVariable(name))
@@ -4029,7 +4412,17 @@ void ExpandEnvironment(
       unsets->push_back(name);
       continue;
     }
-    Symbol symbol = Intern(name);
+    // Only the unobserved, stable export map supplies a symbol index.
+    // Always perform the lookup and expansion in the live target scope.
+    Symbol symbol;
+    if (symbols && index < symbols->size()) {
+      symbol = (*symbols)[index];
+    } else {
+      symbol = Intern(name);
+      if (symbols)
+        symbols->push_back(symbol);
+    }
+    ++index;
     Var* variable = ev->LookupVar(symbol);
     if (literals) {
       const auto* recursive = dynamic_cast<RecursiveVar*>(variable);
@@ -4094,6 +4487,7 @@ void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
       GetMakeEnvironment(ev_, false, values, unsets);
       return;
     }
+    export_symbols_.clear();
     export_names_ = RecipeExportNames(ev_, false);
     export_epoch_ = ev_->recipe_snapshot_epoch();
   }
@@ -4103,9 +4497,11 @@ void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
     if (!literal_exports_.empty() && BindingsCurrent(literal_exports_))
       return;
     literal_exports_.clear();
-    ExpandEnvironment(ev_, export_names_, values, unsets, &literal_exports_);
+    ExpandEnvironment(ev_, export_names_, values, unsets, &literal_exports_,
+                      &export_symbols_);
   } else {
-    ExpandEnvironment(ev_, export_names_, values, unsets);
+    ExpandEnvironment(ev_, export_names_, values, unsets, nullptr,
+                      &export_symbols_);
   }
 }
 

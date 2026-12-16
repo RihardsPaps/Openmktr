@@ -75,14 +75,29 @@ class PortageWrapper(unittest.TestCase):
     def test_manager_defaults_precede_explicit_arguments(self):
         result = self.invoke('--graph_optimizations=off', '-j1',
                              OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile',
-                             OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS='safe',
+                             OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS='default',
                              OMKTR_PORTAGE_RECURSIVE_CACHE='1',
                              OMKTR_PORTAGE_STRICT_COMPAT='1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['args'],
                          ['build', '--strict-compat', '--recursive_cache',
-                          '--graph_optimizations=safe', '--graph_optimizations=off', '-j1'])
+                          '--graph_optimizations=default', '--graph_optimizations=off', '-j1'])
         self.assertEqual(self.invoke(OMKTR_PORTAGE_RECURSIVE_CACHE='bad').returncode, 2)
+
+    def test_individual_feature_flags(self):
+        names = ('recursive', 'monitor', 'depfiles', 'statement_replay', 'pinned_recipes')
+        result = self.invoke('--enable_graph_optimization=recursive',
+                             OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS=','.join(names),
+                             OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS='recursive')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['args'],
+                         ['--enable_graph_optimization=' + name for name in reversed(names)]
+                         + ['--disable_graph_optimization=recursive', '--enable_graph_optimization=recursive'])
+        for invalid in ('monitor,', 'depfiles,,monitor', '--strict-compat'):
+            self.assertEqual(self.invoke(OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS=invalid).returncode, 2)
+        for previous in ('safe', 'aggressive'):
+            result = self.invoke(OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS=previous)
+            self.assertEqual(json.loads(result.stdout)['args'], ['--graph_optimizations=default'])
 
     def test_arguments_environment_and_cwd(self):
         args = ['-j4', '-l2.5', '-C', 'a b', 'DESTDIR=/image with spaces',

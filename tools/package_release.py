@@ -87,9 +87,10 @@ def package(version, revision, repository, output):
 Source commit: {revision}
 
 This dynamically linked binary was built and tested in the pinned Chimera
-image from Dockerfile. It requires musl and compatible LLVM libc++ runtime
-libraries. It is not a standalone binary for glibc Linux. Install the matching
-runtime libraries from your musl distribution. Ninja is required for generated
+image from Dockerfile. It requires musl and the shared libraries listed in
+runtime-dependencies.txt. The default build embeds LLVM libc++ and libc++abi
+when their archives are available. Install the listed shared libraries from
+your musl distribution. Ninja is required for generated
 graphs; recipes use the shell and tools supplied by your Makefile.
 The optional `omktr workspace` frontend additionally requires Python 3.14 or
 newer with its standard-library lzma module (and compression.zstd or the
@@ -140,8 +141,8 @@ Build-time runtime dependencies (paths refer to the test container):
         f'Source revision: `{revision}`.\n\n'
         'Assets include the versioned source ZIP, a Linux x86_64 musl binary '
         'archive with licenses and source-access information, and SHA256SUMS. '
-        'The binary requires compatible musl and LLVM libc++ runtime libraries; '
-        'see README.txt and runtime-dependencies.txt inside the archive.\n\n'
+        'The binary requires musl and compatible runtime libraries. '
+        'See README.txt and runtime-dependencies.txt inside the archive.\n\n'
         'The release pipeline passed the Chimera unit tests, version generator, '
         'correctness, Make compatibility regressions, direct/Ninja snapshot '
         'regressions, include-dump smoke test, and ASan/UBSan checks before '

@@ -38,8 +38,12 @@ class NativeTk(unittest.TestCase):
                     view['table'].selection_set('cat/pkg'); root.update()
                     self.assertIn('conflicting activation modes', view['hint'].get())
                     view['table'].selection_set('other/pkg'); root.update()
+                    self.assertEqual(view['variables']['graph'].get(), 'default')
+                    self.assertEqual(view['variables']['enabled_graph_optimizations'].get(), '')
+                    view['variables']['enabled_graph_optimizations'].set('depfiles')
                     view['variables']['jobs'].set('4'); view['stage']('configure')
                     self.assertEqual(view['controller'].pending['packages'], ['other/pkg'])
+                    self.assertEqual(view['controller'].pending['values']['enabled_graph_optimizations'], 'depfiles')
                 except Exception as exc: failures.append(exc)
                 finally: root.destroy()
             with mock.patch.object(tk,'Tk',return_value=root), mock.patch.object(root,'mainloop',side_effect=interact):

@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Return a mutation token for borrowed simple-variable text.
+// Expose immediate, read-only access to the final argument of a built-in.
 // Distinguish empty definitions from expressions that expand to nothing.
 // Allocate expression identities on demand and evaluate literal assignments.
 // Borrow already-computed expression identity for bounded optional reuse.
@@ -32,6 +34,7 @@
 #ifndef EXPR_H_
 #define EXPR_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -69,6 +72,17 @@ class Evaluable {
 
 class Value : public Evaluable, public SessionAllocated<Value> {
  public:
+  // Use fresh scratch storage. A borrowed result is valid only until the
+  // next evaluation, which may reassign or unbind the referenced variable.
+  virtual std::string_view EvalImmediate(Evaluator* ev,
+                                         std::string* scratch,
+                                         uint64_t* revision = nullptr) const {
+    if (revision)
+      *revision = 0;
+    Eval(ev, scratch);
+    return *scratch;
+  }
+
   std::string_view IncrementalIdentity() const;
   // Borrow only an identity already produced by an ordinary proof; do not
   // materialize evaluator-owned AST bytes for an optional memo lookup.

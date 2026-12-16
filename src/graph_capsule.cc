@@ -3929,6 +3929,7 @@ std::optional<size_t> WorkerFlagsCapacityBound(const Flags& flags,
       !meter.String(flags.ninja_jobserver_fifo) ||
       !meter.String(flags.executable_path) ||
       !meter.String(flags.evaluation_context) ||
+      !meter.Strings(flags.enabled_graph_optimizations) ||
       !meter.Strings(flags.disabled_graph_optimizations) ||
       !meter.Strings(flags.old_files) || !meter.Strings(flags.what_if_files) ||
       !meter.Strings(flags.include_dirs) ||

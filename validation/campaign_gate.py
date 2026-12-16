@@ -192,7 +192,8 @@ def run_gate(source, binary, report, sanitized=False, only=None):
     report.mkdir(parents=True,exist_ok=False)
     before = source_hashes(source)
     environment = dict(os.environ, OMKTR_BINARY=str(binary), LC_ALL='C', TZ='UTC')
-    environment.pop('OMKTR_TEST_GRAPH_PROFILE',None)
+    environment.pop('OMKTR_TEST_GRAPH_FEATURES',None)
+    feature_env = {'OMKTR_TEST_GRAPH_FEATURES':'recursive,monitor,depfiles,statement_replay,pinned_recipes'}
     runner = Runner(report, env=environment, diagnostic_timeout=900)
     receipt = {'schema':1, 'kind':'sanitizer' if sanitized else 'portable',
                'candidate_sha256':digest(binary), 'source_sha256':before,
@@ -205,13 +206,13 @@ def run_gate(source, binary, report, sanitized=False, only=None):
     for name in SANITIZED if sanitized else NORMAL:
         suites.append((name,[sys.executable,'-c',REPORTER,str(source/'tests'/(name+'.py')),
                              str(report/'failures')], {'ASAN_OPTIONS':'detect_leaks=0'} if sanitized else {}))
-    suites.append(('correctness-aggressive',
+    suites.append(('correctness-features',
         [sys.executable,'-c',REPORTER,str(source/'tests/correctness.py'),str(report/'failures')],
-        {'OMKTR_TEST_GRAPH_PROFILE':'aggressive',**({'ASAN_OPTIONS':'detect_leaks=0'} if sanitized else {})}))
+        {**feature_env,**({'ASAN_OPTIONS':'detect_leaks=0'} if sanitized else {})}))
     if not sanitized:
-        suites += [('regression-aggressive',
+        suites += [('regression-features',
             [sys.executable,'-c',REPORTER,str(source/'tests/regression.py'),str(report/'failures')],
-            {'OMKTR_TEST_GRAPH_PROFILE':'aggressive'}),
+            feature_env),
             ('include-dump',['sh','testcase/dump/run.sh'],{})]
     receipt['expected_groups']=[name for name,_,_ in suites]
     receipt['complete_gate']=only is None

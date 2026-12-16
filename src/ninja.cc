@@ -1,4 +1,13 @@
 // FORK MODIFICATION NOTICE (2026)
+// Discover static recursive fanout after repeated native Ninja builds.
+// Seal optional native timestamp checks alongside pinned recipe commands.
+// Bind generated include leaves to their consuming makefile.
+// Pass ordinary timestamp checks to the recipe supervisor in build mode.
+// Share large literal shell export blocks across ordinary Ninja recipes.
+// Bound synthetic .PRECIOUS output names for long build paths.
+// Keep internal intermediate goal handling outside recipe identities.
+// Preserve and restat linked VPATH outputs across dummy recipes.
+// Exclude precious intermediate files from post-build cleanup.
 // Record missing environment inputs, including PATH, as unset in the stamp.
 // Traverse live Ninja dependencies with an explicit postorder stack.
 // Track traversal by symbol and emit pinned bindings without a node index.
@@ -61,6 +70,8 @@
 // Cache command prefixes and source local environment objects after chdir.
 // Measure recursive import preflight and Kbuild dependency inventory work.
 // Scope raw Ninja admission by launcher PID without changing command hashes.
+// Hand off deferred recursion admission in safe graphs as well.
+// Batch immutable prerequisite manifests for ordinary Ninja generation.
 // Reuse output metadata within an emitted edge until an effect invalidates it.
 // Supervise generated launches and jobserver cleanup natively.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -966,8 +977,7 @@ class NinjaGenerator {
         can_pin_recipes &&
         (pin_canonical_recipes_ ||
          (!graph_capsule::Enabled() && g_flags.pinned_recipe_dispatch &&
-          g_flags.graph_optimizations ==
-              Flags::GraphOptimizations::kAggressive)) &&
+          g_flags.GraphOptimizationEnabled("pinned_recipes"))) &&
         PinnedRecipesSupported();
     // Command expansion is complete. Capture exports once before serializing
     // the graph so every recipe refers to this immutable environment snapshot.
@@ -1044,7 +1054,7 @@ class NinjaGenerator {
     graph_capsule::Current().admission.Publish();
     if (!pinned_recipes_.empty()) {
       std::string dispatch;
-      AppendGraphString("pinned-recipes-v1", &dispatch);
+      AppendGraphString("pinned-recipes-v2", &dispatch);
       const std::string path = PinnedRecipeManifestPath(PinnedGraphFilename());
       if (!WriteGraphCacheParts(path, {dispatch, pinned_recipes_}))
         ERROR("cannot publish pinned recipe manifest");
@@ -2731,9 +2741,30 @@ class NinjaGenerator {
       // The shared target environment is evaluated once, then installed only
       // after literal compiler inference has inspected the recipe syntax.
       if (common_environment) {
-        cmd_buf =
-            EscapeCommandEnvironment(commands.front().environment_prefix) +
-            cmd_buf;
+        const auto& prefix = commands.front().environment_prefix;
+        // A large set of explicit exports otherwise forces a separate script
+        // file for every edge. Source the exact same shell statements at the
+        // same position, after chdir and inside the freshness guard. As with
+        // env.sh the collision-checked path participates in command identity.
+        // Keep captured emissions self-contained and custom shells inline.
+        if (prefix.size() >= 8192 && !emission_capture_ && !emission_shards_ &&
+            command_shell == "/bin/sh" && command_shellflag == "-c" &&
+            prefix.find('\n') == std::string::npos) {
+          if (last_exports_ != prefix) {
+            const auto path = PublishGraphObject(
+                GetFilename(".omktr-objects/exports-") + GraphDigest(prefix),
+                prefix, true);
+            EmissionDependency(path);
+            std::string absolute;
+            AbsPath(path, &absolute);
+            last_exports_source_ =
+                EscapeCommandEnvironment(". " + ShellQuote(absolute) + "; ");
+            last_exports_ = prefix;
+          }
+          cmd_buf = last_exports_source_ + cmd_buf;
+        } else {
+          cmd_buf = EscapeCommandEnvironment(prefix) + cmd_buf;
+        }
       }
       // env.sh alone is invisible to Ninja's command hash. Repeat its stable
       // global exports here so an environment change schedules this edge and
@@ -2742,8 +2773,6 @@ class NinjaGenerator {
       // target-specific export prefixes already present in cmd_buf.
       if (managed_workspace)
         cmd_buf = EscapeCommandEnvironment(workspace_environment_) + cmd_buf;
-      if (!intermediate_proof_nodes_.empty())
-        cmd_buf = "unset KATI_NINJA_GOALS KATI_NINJA_DEFAULT_GOALS; " + cmd_buf;
       std::string recipe_state;
       if (!node->is_phony) {
         if (workspace_recipe_dir_.empty()) {
@@ -2791,6 +2820,11 @@ class NinjaGenerator {
           return;
         }
       }
+      // The wrapper's private variables disappear from the graph once all
+      // precious intermediates exist. This must not change recipe identities
+      // or regenerate unrelated files when the next graph is emitted.
+      if (!intermediate_proof_nodes_.empty())
+        cmd_buf = "unset KATI_NINJA_GOALS KATI_NINJA_DEFAULT_GOALS; " + cmd_buf;
       const std::string recipe_unchanged =
           recipe_state.empty() ? ""
           : has_depfile        ? "false && "
@@ -2805,20 +2839,31 @@ class NinjaGenerator {
                     false) == node->DoubleColon().has_prerequisites.end();
       // BusyBox test -nt compares whole seconds. Use the native stat helper
       // once for the complete input set, preserving Ninja's subsecond changes.
-      auto inputs_current = [&](Symbol output) {
-        std::string condition;
+      std::string native_guard;
+      std::string pinned_guard;
+      auto inputs_current = [&](Symbol output, bool supervise = false) {
+        std::string condition = supervise ? "" : quoted_binary_;
+        auto operand = [&](std::string_view value, bool quote = false) {
+          condition += ' ';
+          if (quote)
+            condition += ShellQuote(value);
+          else
+            condition += value;
+          if (supervise && use_pinned_recipes_)
+            AppendGraphString(value, &pinned_guard);
+        };
         if (node->deps.size() <= 8) {
           // Small lists cost less to pass directly than to publish, validate
           // and read another immutable object. Wide compiler input lists use
           // the manifest below to stay clear of argument-size limits.
-          condition = quoted_binary_ +
-                      (node->low_resolution
-                           ? " --internal-low-resolution-output-current "
-                           : " --internal-low-resolution-up-to-date ") +
-                      ShellQuote(output.str()) + " " +
-                      std::to_string(node->deps.size()) + " 0";
+          operand(node->low_resolution
+                      ? "--internal-low-resolution-output-current"
+                      : "--internal-low-resolution-up-to-date");
+          operand(output.str(), true);
+          operand(std::to_string(node->deps.size()));
+          operand("0");
           for (const NamedDepNode& dep : node->deps)
-            condition += " " + ShellQuote(dep.first.str());
+            operand(dep.first.str(), true);
         } else {
           std::string inputs;
           AppendGraphString("ninja-inputs-v1", &inputs);
@@ -2830,13 +2875,26 @@ class NinjaGenerator {
               ERROR("cannot create Ninja input manifest directory");
             input_manifest_dir_ready_ = true;
           }
-          const std::string manifest = EmissionPublish(
-              GetFilename(".kati-inputs%s") + "/" + GraphDigest(inputs),
-              inputs);
-          condition =
-              quoted_binary_ + " --internal-low-resolution-manifest-current " +
-              ShellQuote(output.str()) + " " +
-              (node->low_resolution ? "1 " : "0 ") + ShellQuote(manifest);
+          // Captured fragments replay immutable standalone publications.
+          // Ordinary graphs can share the same bounded packs as recipes.
+          const std::string directory = GetFilename(".kati-inputs%s");
+          const std::string manifest =
+              emission_capture_ || g_flags.emission_shards ||
+                      graph_capsule::Enabled()
+                  ? EmissionPublish(directory + "/" + GraphDigest(inputs),
+                                    inputs)
+                  : RecipeStateBatch::PublishInputs(directory, inputs);
+          operand("--internal-low-resolution-manifest-current");
+          operand(output.str(), true);
+          operand(node->low_resolution ? "1" : "0");
+          operand(manifest, true);
+        }
+        if (supervise) {
+          // The supervisor already runs the native timestamp checker. Pass
+          // its flag and operands directly, without spawning a shell and a
+          // second copy of the executable for every current output.
+          native_guard = std::move(condition);
+          return std::string();
         }
         // A changed context sidecar can schedule a current consumer even when
         // Ninja restats its deliberately absent intermediate inputs. Reuse
@@ -2851,16 +2909,17 @@ class NinjaGenerator {
       // Deferred recipes reserve a normal Ninja job token before they are
       // expanded. Their runtime executor passes that reservation to a
       // recursive child when the expanded command actually invokes Make.
-      // Serialize known recursive commands and opaque expressions that may
-      // recurse into shared outputs. Bounded nonrecursive recipes stay
-      // parallel.
-      use_local_pool = commands.front().runtime_sidecar.empty()
-                           ? IsRecursiveKatiCommand(cmd_buf)
-                           : commands.front().runtime_may_recurse;
-      if (g_flags.graph_optimizations ==
-              Flags::GraphOptimizations::kAggressive &&
-          !commands.front().runtime_sidecar.empty())
-        use_local_pool = false;
+      // The depth-one pool cannot release a slot after expansion. Use the
+      // same lock as known recursive commands until the evaluator can prove
+      // that a deferred recipe is safe to run alongside other jobs.
+      const bool runtime = !commands.front().runtime_sidecar.empty();
+      const bool use_admission =
+          g_flags.graph_optimizations != Flags::GraphOptimizations::kOff;
+      const bool admitted_recipe =
+          runtime && commands.front().runtime_may_recurse && use_admission;
+      use_local_pool =
+          runtime ? commands.front().runtime_may_recurse && !use_admission
+                  : IsRecursiveKatiCommand(cmd_buf);
       // The helper already supervises the recipe process. Record the output
       // there after admission instead of launching another copy of the tool
       // and a shell subshell/trap wrapper for every file recipe. An absolute
@@ -2874,6 +2933,8 @@ class NinjaGenerator {
       }
       // A current VPATH provider needs a local link so Ninja can track the
       // rule's output without copying the source into the build tree.
+      const bool preserve_link =
+          vpath_output && PreservesVpathLink(commands, shell_, shell_flags_);
       if (vpath_output) {
         const std::string output = ShellQuote(node->output.str());
         const std::string provider = ShellQuote(node->vpath_provider.str());
@@ -2906,9 +2967,11 @@ class NinjaGenerator {
         const std::string_view parent = Dirname(node->output.str());
         if (!parent.empty() && parent != ".")
           materialize = "mkdir -p " + ShellQuote(parent) + " && " + materialize;
+        if (!preserve_link)
+          cmd_buf = "if [ -L " + output + " ]; then rm -f " + output +
+                    "; fi; " + cmd_buf;
         cmd_buf = local_current + "; then :; el" + current + "; then " +
-                  materialize + "; else " + "if [ -L " + output +
-                  " ]; then rm -f " + output + "; fi; " + cmd_buf + "; fi";
+                  materialize + "; else " + cmd_buf + "; fi";
       }
       // Ninja has no build-log entry for files that predate a newly emitted
       // graph, and runs their recipes even when make would find them current.
@@ -2940,23 +3003,31 @@ class NinjaGenerator {
       // Order-only prerequisites may run, but they do not make an existing
       // output stale. Ninja has no prior build-log entry for such an output.
       if (make_freshness_guard && !vpath_output && !node->is_phony &&
-          node->deps.empty() && node->validations.empty()) {
-        cmd_buf = "if " + recipe_unchanged + "[ -e " +
-                  ShellQuote(freshness_output.str()) + " ]; then :; else " +
-                  cmd_buf + "; fi";
-      } else if (make_freshness_guard && !vpath_output && !node->is_phony &&
-                 !node->deps.empty() && !has_phony_input &&
-                 node->validations.empty()) {
-        // A missing ordinary output cannot be current. Reject it in the
-        // existing shell before starting the native timestamp probe. Missing
-        // intermediate consumers may still have a reusable closure proof.
-        const std::string exists =
-            consumer_proof.empty()
-                ? "[ -e " + ShellQuote(freshness_output.str()) + " ] && "
-                : "";
-        const std::string current = "if " + recipe_unchanged + exists +
-                                    inputs_current(freshness_output);
-        cmd_buf = current + "; then :; else " + cmd_buf + "; fi";
+          !has_phony_input && node->validations.empty()) {
+        const bool supervise =
+            g_flags.pinned_recipe_dispatch && !g_flags.import_root &&
+            !emission_capture_ && !emission_shards_ &&
+            !graph_capsule::Enabled() && !directory_output &&
+            !recipe_state.empty() && intermediate_proof.empty() &&
+            consumer_proof.empty() && command_shell == "/bin/sh" &&
+            command_shellflag == "-c";
+        if (supervise) {
+          // Zero normal inputs reduces the native check to output existence.
+          inputs_current(freshness_output, true);
+        } else if (node->deps.empty()) {
+          cmd_buf = "if " + recipe_unchanged + "[ -e " +
+                    ShellQuote(freshness_output.str()) + " ]; then :; else " +
+                    cmd_buf + "; fi";
+        } else {
+          // Missing intermediate consumers may still have a reusable proof.
+          const std::string exists =
+              consumer_proof.empty()
+                  ? "[ -e " + ShellQuote(freshness_output.str()) + " ] && "
+                  : "";
+          const auto check = inputs_current(freshness_output);
+          cmd_buf = "if " + recipe_unchanged + exists + check +
+                    "; then :; else " + cmd_buf + "; fi";
+        }
       }
       if (directory_output) {
         const std::string marker = ShellQuote(directory_marker);
@@ -2998,16 +3069,12 @@ class NinjaGenerator {
       const bool helper_recipe = token_recipe || use_local_pool ||
                                  !cleanup_output.empty() ||
                                  !recipe_state.empty();
-      const bool admitted_recipe =
-          !commands.front().runtime_sidecar.empty() &&
-          commands.front().runtime_may_recurse &&
-          g_flags.graph_optimizations == Flags::GraphOptimizations::kAggressive;
       const char* recipe_helper =
           admitted_recipe ? " --internal-run-admitted-recipe "
           : token_recipe  ? " --internal-run-recipe "
                           : " --internal-run-recursive-recipe ";
       const bool recipe_in_rsp = cmd_buf.size() > 100 * 1000;
-      const std::string cleanup_arg =
+      std::string cleanup_arg =
           recipe_state.empty()
               ? (cleanup_output.empty() ? "" : " " + ShellQuote(cleanup_output))
               : " " + ShellQuote(cleanup_output) + " " +
@@ -3016,11 +3083,7 @@ class NinjaGenerator {
           std::string(emission_shards_ && IsPackedRecipeState(recipe_state)
                           ? "OMKTR_REQUIRE_RECIPE_AUTHORITY=1 "
                           : "") +
-          (g_flags.graph_optimizations ==
-                       Flags::GraphOptimizations::kAggressive &&
-                   (use_local_pool ||
-                    (!commands.front().runtime_sidecar.empty() &&
-                     commands.front().runtime_may_recurse))
+          (use_admission && (use_local_pool || admitted_recipe)
                ? "KATI_NINJA_RECURSION_STATE=$omktr_recursion_lock "
                : "");
       // Included compiler depfiles can grow the freshness guard and runtime
@@ -3058,6 +3121,9 @@ class NinjaGenerator {
                  shell_bytes(command_shell), shell_bytes(command_shellflag),
                  shell_bytes(cmd_buf), cleanup_output, recipe_state})
           AppendGraphString(argument, &arguments);
+        // Keep the generation-specific timestamp inputs out of the pinned
+        // command hash. The supervisor restores them from the sealed record.
+        AppendGraphString(pinned_guard, &arguments);
         std::string record;
         AppendGraphString("recipe:" + cleanup_output, &record);
         AppendGraphString(recipe_state, &record);
@@ -3079,6 +3145,7 @@ class NinjaGenerator {
           }
         }
       }
+      cleanup_arg += native_guard;
       if (cmd_buf.size() > 4096 && helper_recipe) {
         // Store the unexpanded script once, outside Ninja's in-memory graph.
         // cmd_buf contains Ninja escaping; the interpreter consumes shell
@@ -3093,7 +3160,8 @@ class NinjaGenerator {
         script_path = EmissionPublish(
             GetFilename(".kati_script-") + GraphDigest(script), script);
         EmissionDependency(script_path);
-        cmd_buf = admission_prefix + ninja_binary_ +
+        cmd_buf = (native_guard.empty() ? "" : working_prefix_) +
+                  admission_prefix + ninja_binary_ +
                   (admitted_recipe ? " --internal-run-admitted-recipe-file "
                    : token_recipe  ? " --internal-run-recipe-file "
                                    : " --internal-run-recursive-recipe-file ") +
@@ -3164,7 +3232,7 @@ class NinjaGenerator {
         rule_key += depfile;
       rule_key += '\0';
       const bool effective_restat =
-          node->is_restat ||
+          node->is_restat || preserve_link ||
           (((!commands.front().runtime_sidecar.empty() &&
              !commands.front().runtime_freshness_only) ||
             !script_path.empty() || !proof_dependency.empty()) &&
@@ -3395,6 +3463,7 @@ class NinjaGenerator {
     // Keep their cache namespace versioned when output naming semantics change.
     AppendGraphString("directory-marker-v6-runtime-environment",
                       &import_identity);
+    AppendGraphString(g_flags.GraphOptimizationIdentity(), &import_identity);
     AppendGraphString(GetFileIdentity(kati_binary_), &import_identity);
     AppendGraphString(node.output.str(), &import_identity);
     AppendGraphString(nn.commands.front().cmd, &import_identity);
@@ -3743,7 +3812,7 @@ class NinjaGenerator {
     std::string transferred_output;
     AbsPath(node.output.str(), &transferred_output);
     auto claim_output = [&](const std::string& path, bool reject_duplicate) {
-      // Aggressive imports may use filesystem aliases, but two graphs must
+      // Imported graphs may use filesystem aliases, but two graphs must
       // never acquire the same physical output through different spellings.
       std::string ancestor = path;
       std::string suffix;
@@ -3856,12 +3925,45 @@ class NinjaGenerator {
     return true;
   }
 
+  bool RepeatedStaticFanout() {
+    // Discovery launches a generator for every child. Reserve that cost for
+    // repeated native builds of independent, always-run directory targets.
+    constexpr size_t kMinimumChildren = 8;
+    if (!g_flags.pinned_recipe_dispatch || !g_flags.ninja_dir ||
+        g_flags.use_ninja_phony_output || g_flags.make_level ||
+        g_flags.is_dry_run || g_flags.is_touch || g_flags.is_question ||
+        g_flags.keep_going || g_flags.load_limit_set ||
+        g_flags.detect_depfiles || nodes_.size() < kMinimumChildren)
+      return false;
+    std::unordered_set<std::string> children;
+    std::string key;
+    for (const NinjaNode& nn : nodes_) {
+      if (nn.commands.empty())
+        continue;
+      if (!nn.node || !nn.node->is_phony || !nn.node->deps.empty() ||
+          !nn.node->order_onlys.empty() || nn.commands.size() != 1)
+        return false;
+      std::vector<std::string> args;
+      if (!ParseImportCommand(nn.commands.front(), &args) ||
+          (args.size() != 3 && (args.size() != 4 || args[3] != "all")) ||
+          args[1] != "-C" || args[2].empty() || args[2] == "." ||
+          args[2] == ".." || args[2].find('/') != std::string::npos ||
+          !children.insert(args[2]).second)
+        return false;
+      AppendGraphString(nn.node->output.str(), &key);
+      AppendGraphString(nn.commands.front().display_cmd, &key);
+    }
+    return children.size() >= kMinimumChildren &&
+           WarmRecursiveFanout(generation_id_, GraphDigest(key));
+  }
+
   void PrepareImports() {
     // Terminal packets retain ordinary recursive recipe execution. Import
     // graph rewriting cannot inspect an omitted interior pointer graph.
     if (graph_capsule::Enabled())
       return;
-    if (!g_flags.GraphOptimizationEnabled("recursive"))
+    const bool forced = g_flags.GraphOptimizationEnabled("recursive");
+    if (!forced && !g_flags.AdaptiveRecursiveImport())
       return;
     if (!g_flags.use_ninja_phony_output || g_flags.make_level >= 32) {
       if (g_flags.import_root || !cycle_edges_.empty() ||
@@ -3872,6 +3974,8 @@ class NinjaGenerator {
             command->op == CommandOp::WRITE || command->op == CommandOp::APPEND)
           return;
     }
+    if (!forced && !RepeatedStaticFanout())
+      return;
     for (const NinjaNode& nn : nodes_) {
       bool recursive = false;
       for (const Command& command : nn.commands)
@@ -4159,9 +4263,16 @@ class NinjaGenerator {
       // command reachable through a synthetic output; the recipe freshness
       // guard still tests the real file and prevents needless compilation.
       directory_marker = "__kati_precious_";
-      for (unsigned char c : node->output.str()) {
-        directory_marker += "0123456789abcdef"[c >> 4];
-        directory_marker += "0123456789abcdef"[c & 15];
+      // Hex encoding can turn a valid multi-component path into a single
+      // component exceeding Linux NAME_MAX. Keep existing short names stable
+      // and distinguish the digest namespace with a non-hex prefix.
+      if (node->output.str().size() > (255 - directory_marker.size()) / 2) {
+        directory_marker += "h" + GraphDigest(node->output.str());
+      } else {
+        for (unsigned char c : node->output.str()) {
+          directory_marker += "0123456789abcdef"[c >> 4];
+          directory_marker += "0123456789abcdef"[c & 15];
+        }
       }
     }
     const std::string& target = EscapeBuildTarget(
@@ -4563,8 +4674,7 @@ class NinjaGenerator {
     // recursive invocations.
     if (!g_flags.import_root) {
       out << "pool local_pool\n depth = 1\n";
-      if (g_flags.graph_optimizations ==
-          Flags::GraphOptimizations::kAggressive) {
+      if (g_flags.graph_optimizations != Flags::GraphOptimizations::kOff) {
         std::string lock_path;
         AbsPath(GetFilename(".kati-recursion-lock%s"), &lock_path);
         out << "omktr_recursion_lock = "
@@ -4732,7 +4842,7 @@ class NinjaGenerator {
         const DepNode* node = ninja_node.node;
         if (!node)
           continue;
-        if (node->intermediate &&
+        if (node->intermediate && !node->precious &&
             seen_intermediates.insert(node->output).second)
           intermediate_outputs.push_back(node->output);
       }
@@ -5026,7 +5136,9 @@ class NinjaGenerator {
     for (size_t i = 0; i < metadata_paths.size(); ++i) {
       const auto& path = metadata_paths[i];
       const bool parsed = cache.IsParsedMakefile(path);
-      if ((ninja_depfiles_.count(path) && !parsed) ||
+      if ((ninja_depfiles_.count(path) && !parsed &&
+           !cache.IsContentFileDep(path) &&
+           !cache.IsIncludeFreshnessDep(path)) ||
           is_generated_directory_dep(path))
         continue;
       const bool generated = cache.IsGeneratedGraphDep(path);
@@ -5052,8 +5164,16 @@ class NinjaGenerator {
       for (size_t i = 0; i < inputs.size(); ++i) {
         const auto& input = inputs[i];
         AppendGraphString(input.path, &proof);
-        AppendGraphString(input.include_content ? contents[i] : input.identity,
-                          &proof);
+        if (const auto* prerequisites = cache.IncludeInputs(input.path)) {
+          std::string edge = "include-edge-v1:";
+          AppendGraphString(contents[i], &edge);
+          for (const std::string& prerequisite : *prerequisites)
+            AppendGraphString(prerequisite, &edge);
+          AppendGraphString(edge, &proof);
+        } else {
+          AppendGraphString(
+              input.include_content ? contents[i] : input.identity, &proof);
+        }
       }
       evaluation =
           WriteGraphCache(GetNinjaStampFilename() + ".includes", proof) ? 2 : 1;
@@ -5241,6 +5361,7 @@ class NinjaGenerator {
   std::vector<EmissionReplacement> pinned_replacements_;
   SymbolSet active_nodes_;
   std::unordered_set<std::string> cycle_edges_;
+  std::string last_exports_, last_exports_source_;
   bool emission_enabled_ = false;
   EmissionRecord* emission_capture_ = nullptr;
   EmissionShards* emission_shards_ = nullptr;

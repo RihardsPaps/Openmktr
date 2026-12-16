@@ -44,7 +44,7 @@ def main():
     parser.add_argument('--cxx', default='clang++')
     parser.add_argument('--ninja-dir', type=Path)
     parser.add_argument('--jobs', type=int, default=32)
-    parser.add_argument('--lanes', nargs='+', choices=['gnu', 'direct', 'safe', 'aggressive'], default=['gnu', 'direct', 'safe'])
+    parser.add_argument('--lanes', nargs='+', choices=['gnu', 'direct', 'default', 'off'], default=['gnu', 'direct', 'default'])
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--release-version', default='25.2.7.2')
     parser.add_argument('--incremental', action='store_true',
@@ -225,7 +225,11 @@ def main():
         prepared = run(lane+'-bootstrap', [tool, '-j'+str(args.jobs), 'MAKE='+tool, 'ALL_LANGS='+langs, 'bootstrap', 'fetch', 'install-gdb-printers'], build)
         if prepared['exit_code']:
             continue
-        command = [tool]+([] if lane in ('gnu', 'direct') else ['build','--graph_optimizations='+lane])+['-j'+str(args.jobs),'-rs','-f',str(source/'Makefile.gbuild'),'MAKE='+tool,'ALL_LANGS='+langs,'build']
+        prefix = [tool] if lane in ('gnu', 'direct') else [tool, 'build']
+        if lane == 'off':
+            prefix.append('--graph_optimizations=off')
+        command = [*prefix, '-j'+str(args.jobs), '-rs', '-f', str(source/'Makefile.gbuild'),
+                   'MAKE='+tool, 'ALL_LANGS='+langs, 'build']
         extra = dict(SRCDIR=str(source),BUILDDIR=str(build),WORKDIR=str(build/'workdir'))
         built = run(lane+'-build', command, build, extra)
         if 'configure_through_build_seconds' not in data:

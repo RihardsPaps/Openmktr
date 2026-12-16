@@ -61,7 +61,7 @@ def main():
 
     try:
         failed = old / "linux-j8-s0-baseline"
-        phase = execute([str(tool), "build", "-j8", "--graph_optimizations=safe", *common, "all"],
+        phase = execute([str(tool), "build", "-j8", *common, "all"],
                         failed, "linux recovery after external sed prerequisite fix")
         rows.append(dict(mode="recovery", scenario="recovery", phase=phase,
                          artifacts=artifacts(failed), reference_eligible=False))
@@ -70,8 +70,8 @@ def main():
         # the corrected environment, not from retained pre-fix initramfs bytes.
         template = old / "linux-configuration"
         expected_config = digest(template / ".config")
-        modes = (("ninja-safe", ["build", "-j8", "--graph_optimizations=safe"]),
-                 ("ninja-aggressive", ["build", "-j16", "--graph_optimizations=aggressive"]),
+        modes = (("ninja-off", ["build", "-j8", "--graph_optimizations=off"]),
+                 ("ninja-default", ["build", "-j16"]),
                  ("direct", ["-j8"]))
         for mode, options in modes:
             build = root / mode
@@ -107,13 +107,13 @@ def main():
         raise
     finally:
         changed = source_manifest(source) != before_source
-        report = dict(protocol="Linux recovery plus fresh safe/aggressive Ninja and direct correctness; no timing inference",
+        report = dict(protocol="Linux recovery plus fresh off/default Ninja and direct correctness; no timing inference",
                       original_campaign=str(old), tool_sha256=digest(tool), environment=env,
                       image=os.environ.get("OMKTR_BENCHMARK_IMAGE_ID"),
                       harness_sha256=digest(Path(__file__)), rows=rows, failures=failures,
                       performance_defects=defects, source_changes=changed, consumed_commands=budget.used,
                       correctness_passed=len(rows) == 10 and not failures and not changed,
-                      statistical_performance_qualification=False, default_promotion="retain safe")
+                      statistical_performance_qualification=False, default_profile="default")
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         budget.close()
         if changed:

@@ -49,9 +49,9 @@ class ManagerTests(unittest.TestCase):
     def test_tui_can_clear_graph_exclusions(self):
         from unittest import mock
         import types
-        self.apply(values={'disabled_graph_optimizations':'monitor'})
+        self.apply(values={'disabled_graph_optimizations':'monitor', 'enabled_graph_optimizations':'recursive'})
         keys = iter([ord(' '), ord('c'), ord('r'), 10, ord('s'), ord('q')])
-        replies = iter([b'none', *([b''] * (len(m.OPTIONS)-1))])
+        replies = iter([b'none', b'none', *([b''] * (len(m.OPTIONS)-2))])
         screen = mock.Mock()
         screen.getmaxyx.return_value = (30, 120)
         screen.getch.side_effect = lambda: next(keys)
@@ -60,6 +60,37 @@ class ManagerTests(unittest.TestCase):
         with mock.patch.dict('sys.modules', curses=fake), mock.patch.object(m, 'save', side_effect=lambda b, p:b.apply(p)):
             m.tui(self.backend)
         self.assertEqual(self.backend.show('cat/pkg')['settings']['disabled_graph_optimizations'], '')
+        self.assertEqual(self.backend.show('cat/pkg')['settings']['enabled_graph_optimizations'], '')
+
+    def test_default_graph_and_individual_features(self):
+        self.assertEqual(m.settings({})['graph'], 'default')
+        self.assertEqual(m.settings({})['enabled_graph_optimizations'], '')
+        self.apply(values={'enabled_graph_optimizations':'statement_replay,monitor,monitor',
+                           'disabled_graph_optimizations':'recursive,depfiles'})
+        info = self.backend.show('cat/pkg')
+        self.assertEqual(info['state'], 'managed')
+        self.assertEqual(info['settings']['enabled_graph_optimizations'], 'monitor,statement_replay')
+        self.assertEqual(info['settings']['disabled_graph_optimizations'], 'depfiles,recursive')
+        self.assertIn('export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS="monitor,statement_replay"',
+                      m.environment(info['settings']))
+        for invalid in ('unknown', 'monitor,', 3):
+            with self.assertRaises(ValueError):
+                m.settings({'enabled_graph_optimizations':invalid})
+
+    def test_previous_graph_settings_are_read_only_until_save(self):
+        for graph in ('safe', 'aggressive'):
+            with self.assertRaises(ValueError):
+                m.settings({'graph':graph})
+            for legacy in (True, False):
+                previous = m.environment({'jobs':'7'}, legacy=legacy).replace('"default"', f'"{graph}"')
+                previous = previous.replace('"enabled_graph_optimizations": "", ', '')
+                previous = previous.replace('export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS=""\n', '')
+                values, valid = m.managed_settings(previous)
+                self.assertTrue(valid)
+                self.assertEqual(values['graph'], 'default')
+                self.assertEqual(values['enabled_graph_optimizations'], '')
+                self.assertEqual(values['jobs'], '7')
+                self.assertFalse(m.managed_settings(previous + '# edited\n')[1])
 
     def test_snapshot_large_catalog_and_external_edit(self):
         from unittest import mock

@@ -1,4 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Compress unbranched literal prefixes in the implicit rule trie.
+// Check inherited binding coverage once per large target scope revision.
+// Avoid unused direct leaf scopes and literal second-pass work.
+// Retain first-pass implicit chain inputs under secondary expansion.
+// Honor .PRECIOUS patterns on the selected implicit rule and its cache key.
 // Omit redundant provider probes for canonical absolute direct outputs.
 // Reuse interned prerequisite names and already planned direct dependencies.
 // Avoid capsule state and observation callbacks on ordinary builds.
@@ -128,6 +133,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <bitset>
 #include <cstddef>
 #include <cstring>
 #include <deque>
@@ -369,6 +375,20 @@ class RuleTrie {
 
   using Matches = std::vector<std::pair<const Rule*, size_t>>;
 
+  // After registration, compare a shared directory prefix in one pass. Stop
+  // at every candidate list and every branch to preserve selection order.
+  void Compact() {
+    while (rules_.empty() && children_.size() == 1) {
+      prefix_.push_back(children_.begin()->first);
+      std::unique_ptr<RuleTrie> child(children_.begin()->second);
+      children_.clear();
+      children_.swap(child->children_);
+      rules_.swap(child->rules_);
+    }
+    for (const auto& child : children_)
+      child.second->Compact();
+  }
+
   // Existence checks need neither a candidate list nor its definition order.
   bool Get(Symbol output, Matches* matches = nullptr) const {
     const bool found = GetMatches(output.str(), matches);
@@ -387,6 +407,11 @@ class RuleTrie {
 
  private:
   bool GetMatches(std::string_view name, Matches* matches) const {
+    if (!prefix_.empty()) {
+      if (!HasPrefix(name, prefix_))
+        return false;
+      name.remove_prefix(prefix_.size());
+    }
     bool found = false;
     for (const Entry& ent : rules_) {
       if ((ent.suffix.empty() && name.empty()) ||
@@ -405,6 +430,7 @@ class RuleTrie {
            found;
   }
 
+  std::string prefix_;
   std::vector<Entry> rules_;
   std::unordered_map<char, RuleTrie*> children_;
 };
@@ -535,7 +561,8 @@ struct RuleMerger {
   static void ApplyChainInputs(const Rule& rule,
                                const std::vector<Symbol>& normal,
                                const std::vector<Symbol>& order_only,
-                               DepNode* n) {
+                               DepNode* n,
+                               bool first_pass = false) {
     // Literal prerequisites don't introduce intermediates. Suffix rules
     // encode their substitution without a percent token.
     std::vector<Symbol> chain;
@@ -543,7 +570,10 @@ struct RuleMerger {
       for (Symbol input : *list)
         if (rule.is_suffix_rule || input.str().find('%') != std::string::npos)
           chain.push_back(input);
-    ApplyOutputPattern(rule, n->lexical_output, chain, &n->implicit_inputs);
+    if (first_pass)
+      ApplyFirstPass(rule, n->lexical_output, chain, &n->implicit_inputs);
+    else
+      ApplyOutputPattern(rule, n->lexical_output, chain, &n->implicit_inputs);
   }
 
   static void ApplyFirstPass(const Rule& rule,
@@ -1028,6 +1058,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     ScopedTimeReporter tr("make dep (populate)");
     ReadSuffixList(rules);
     PopulateRules(rules);
+    implicit_rules_->Compact();
     // TODO?
     // LOG_STAT("%zu variables", ev->mutable_vars()->size());
     LOG_STAT("%zu explicit rules", rules_.size());
@@ -5051,7 +5082,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     return rule_merger != nullptr;
   }
 
-  static std::string ResolvedRuleDescriptor(const Rule& rule) {
+  std::string ResolvedRuleDescriptor(const Rule& rule) const {
     std::string result;
     for (const auto* list : {&rule.outputs, &rule.output_patterns, &rule.inputs,
                              &rule.order_only_inputs})
@@ -5070,6 +5101,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     for (bool flag : {rule.is_double_colon, rule.is_suffix_rule,
                       rule.secondary_expansion, rule.has_wait})
       flags += flag ? '1' : '0';
+    for (Symbol pattern : rule.output_patterns)
+      flags += precious_.exists(pattern) ? '1' : '0';
     AppendGraphString(flags, &result);
     std::string commands;
     for (Value* command : rule.cmds) {
@@ -5605,11 +5638,62 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     canonical_prerequisites_.emplace(input, result);
     return result;
   }
-  static void InheritRuleVars(DepNode* child, const DepNode* parent) {
-    if (!parent->rule_vars || parent->rule_vars->empty())
+  bool NeedsRuleScope(const DepNode& n) const {
+    // A source leaf has no recipe or children to inherit its scope. Ninja
+    // omits bare sources, but keep declared rules, graph proofs and imports.
+    return (g_flags.generate_ninja &&
+            (n.has_rule || n.is_phony || resolved_contexts_ ||
+             g_flags.import_root)) ||
+           g_flags.explain || !n.cmds.empty() || !n.actual_inputs.empty() ||
+           !n.actual_order_only_inputs.empty() ||
+           !n.actual_validations.empty() || !extra_prereqs_.empty();
+  }
+
+  // Inheritance only fills missing names. Shared prerequisites can already
+  // have every binding in hundreds of distinct parent scopes. Use exact,
+  // builder-local name indices so a subset check needs no variable lookups.
+  // Beyond the index budget an incomplete parent always takes the full path.
+  struct ScopeNames {
+    uint64_t revision = 0;
+    std::bitset<256> names;
+    bool complete = true;
+  };
+  const ScopeNames& BindingNames(const Vars& scope) {
+    auto& result = scope_names_[scope.ScopeToken()];
+    if (result.revision != scope.ScopeRevision()) {
+      result = {};
+      for (const auto& item : scope) {
+        auto it = binding_indices_.find(item.first);
+        if (it == binding_indices_.end()) {
+          if (binding_indices_.size() == result.names.size()) {
+            result.complete = false;
+            continue;
+          }
+          it = binding_indices_.emplace(item.first, binding_indices_.size())
+                   .first;
+        }
+        result.names.set(it->second);
+      }
+      result.revision = scope.ScopeRevision();
+    }
+    return result;
+  }
+  void InheritRuleVars(DepNode* child, const DepNode* parent) {
+    if (!parent->rule_vars || parent->rule_vars->empty() ||
+        !NeedsRuleScope(*child))
       return;
     if (!child->rule_vars)
       child->rule_vars = new Vars;
+    const Vars& source = *parent->rule_vars;
+    const Vars& target = *child->rule_vars;
+    if (source.size() >= 16 && target.size() >= source.size() &&
+        source.ScopeToken() && target.ScopeToken() &&
+        !source.exported().size() && !source.unexported().size()) {
+      const auto& required = BindingNames(source);
+      if (required.complete &&
+          (required.names & ~BindingNames(target).names).none())
+        return;
+    }
     bool changed = false;
     for (const auto& item : *parent->rule_vars)
       if (child->rule_vars->find(item.first) == child->rule_vars->end()) {
@@ -5884,12 +5968,14 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       parent->exports.reset();
       return child;
     }
-    // Direct builds reuse a completed (or cyclic) provider before opening a
+    // Ordinary builds reuse a completed (or cyclic) provider before opening a
     // child scope. Attach every occurrence: target-specific inheritance and
     // automatic variables still depend on the individual parent edges.
-    if (parent && kind < 2 && !g_flags.generate_ninja && !g_flags.stats_json) {
+    if (parent && kind < 2 && !resolved_contexts_ && !g_flags.stats_json) {
       const auto found = done_.find(*input);
       if (found != done_.end()) {
+        if (g_flags.generate_ninja)
+          demanded_outputs_.insert(*input);
         AttachChild(n, input, kind, found->second);
         return found->second;
       }
@@ -8299,7 +8385,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     // observable through the difference between $^ (unique) and $+ (all).
     std::unordered_set<const Rule*> expanded_rules;
     auto expand_once = [&](const Rule* secondary_rule) {
+      // Ordinary prerequisites were already added by FillSecondaryFirstInputs.
+      // Only deferred expressions and .WAIT can add work on the second pass.
+      // In particular, avoid joining the entire header list into $^ and $+.
       if (!secondary_rule || !secondary_rule->secondary_expansion ||
+          (secondary_rule->secondary_prerequisites.find('$') ==
+               std::string::npos &&
+           !secondary_rule->has_wait) ||
           !expanded_rules.insert(secondary_rule).second)
         return;
       std::string all;
@@ -8703,12 +8795,19 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       n->output = Intern(normalized_output);
 
     if (pattern_rule) {
-      if (!pattern_rule->secondary_expansion)
-        RuleMerger::ApplyChainInputs(*pattern_rule, pattern_rule->inputs,
-                                     pattern_rule->order_only_inputs, n);
+      // ParseSecondaryInputs only returns escaped expressions. Ordinary
+      // pattern prerequisites still start implicit chains in the first pass.
+      RuleMerger::ApplyChainInputs(*pattern_rule, pattern_rule->inputs,
+                                   pattern_rule->order_only_inputs, n, true);
       implicit_nodes_.insert(n->output);
       implicit_nodes_.insert(n->lexical_output);
     }
+
+    // GNU Make checks the selected rule's target pattern, not every pattern
+    // matching this filename. These files can disappear between Ninja runs.
+    // Keep their intermediate freshness checks even when they exist now.
+    const bool precious_pattern = pattern_rule && n->output_pattern.IsValid() &&
+                                  precious_.exists(n->output_pattern);
 
     // A generated target in an implicit-rule chain is intermediate. The
     // recipe-bearing catch-all `%:` rule is GNU make's last-resort rule and
@@ -8723,11 +8822,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         ((ImplicitChain(needed_by, n->lexical_output) &&
           !explicit_prerequisites_.exists(n->lexical_output)) ||
          last_resort_rule) &&
-        !::Exists(n->output.str()) && !n->precious && !secondary_all_ &&
+        ((precious_pattern && !last_resort_rule) ||
+         !::Exists(n->output.str())) &&
+        !n->precious && !secondary_all_ &&
         !secondary_.exists(n->lexical_output))
       n->intermediate = true;
+    if (precious_pattern)
+      n->precious = true;
 
-    if (g_flags.strict_compat && g_flags.generate_ninja && n->intermediate)
+    if (g_flags.strict_compat && g_flags.generate_ninja && n->intermediate &&
+        !n->precious)
       ERROR_LOC(n->loc,
                 "--strict-compat: intermediate target '%s' requires Make's "
                 "intermediate-file lifetime semantics; Ninja retains these "
@@ -8789,7 +8893,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
     CheckOutput(*n, output);
 
-    if (cur_rule_vars_->empty()) {
+    if (cur_rule_vars_->empty() || (!vars && !NeedsRuleScope(*n))) {
       n->rule_vars = NULL;
     } else {
       n->rule_vars = new Vars;
@@ -9172,6 +9276,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   std::shared_ptr<Rule> default_rule_;
   std::unordered_map<Symbol, DepNode*> done_;
   SymbolSet demanded_outputs_;
+  std::unordered_map<Symbol, size_t> binding_indices_;
+  std::unordered_map<uint64_t, ScopeNames> scope_names_;
   SymbolSet phony_;
   SymbolSet restat_;
   Symbol depfile_var_name_;

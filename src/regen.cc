@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep small stamp probes on ordinary validation without monitor IPC.
+// Check generated include freshness with nanosecond precision.
+// Leave effectful stamp validation to the isolated generator.
 // Distinguish an empty PATH from an absent search path in regeneration.
 // Resolve the VPATH proof filename once per stamp validation.
 // Validate independent grouped probes in bounded batches.
@@ -66,6 +69,7 @@
 #include "file_cache.h"
 #include "fileutil.h"
 #include "find.h"
+#include "freshness.h"
 #include "func.h"
 #include "graph_import.h"
 #include "graph_optimization.h"
@@ -561,7 +565,10 @@ class StampChecker {
     }
   }
 
-  bool NeedsRegen(double start_time, const std::string& orig_args) {
+  bool NeedsRegen(double start_time,
+                  const std::string& orig_args,
+                  bool probe = false) {
+    probe_ = probe;
     ResetValidatedShellResults();
     if (IsMissingOutputs())
       RETURN_TRUE;
@@ -570,6 +577,11 @@ class StampChecker {
     if (CheckStep1(orig_args))
       RETURN_TRUE;
 
+    // These observations must run exactly once, in the same session that
+    // can evaluate a dirty Makefile and consume its validated shell prefix.
+    if (probe_ &&
+        (!commands_.empty() || !globs_.empty() || !import_plans_.empty()))
+      return true;
     if (CheckStep2())
       RETURN_TRUE;
 
@@ -603,6 +615,8 @@ class StampChecker {
   }
 
  private:
+  bool probe_ = false;
+
   bool IsMissingOutputs() {
     if (!Exists(GetNinjaFilename())) {
       if (!g_flags.import_root)
@@ -690,7 +704,27 @@ class StampChecker {
       const auto proof_metadata = StatFiles(proof_paths);
       for (size_t i = 0; i < proof_paths.size(); ++i) {
         const std::string& path = proof_paths[i];
-        const std::string& identity = proof_identities[i];
+        std::string& identity = proof_identities[i];
+        constexpr std::string_view edge = "include-edge-v1:";
+        if (HasPrefix(identity, edge)) {
+          std::string_view record(identity);
+          record.remove_prefix(edge.size());
+          std::string content;
+          if (!ConsumeGraphString(&record, &content) ||
+              !HasPrefix(content, "content:") || proof_metadata[i].error ||
+              !S_ISREG(proof_metadata[i].metadata.st_mode) || record.empty())
+            RETURN_TRUE;
+          const auto output = FileStamp::FromStat(proof_metadata[i].metadata);
+          while (!record.empty()) {
+            std::string input;
+            struct stat metadata;
+            if (!ConsumeGraphString(&record, &input) ||
+                stat(input.c_str(), &metadata) || !S_ISREG(metadata.st_mode) ||
+                FileStamp::FromStat(metadata) > output)
+              RETURN_TRUE;
+          }
+          identity = std::move(content);
+        }
         const bool content_identity = identity.compare(0, 8, "content:") == 0;
         const bool matches =
             content_identity
@@ -736,8 +770,10 @@ class StampChecker {
     }
     std::vector<std::string> identities;
     std::vector<double> timestamps;
+    // A daemon that appears after the supervisor's socket check can be
+    // used on the next invocation. Keep IPC in the isolated generator.
     bool monitored =
-        !ImportObservationActive() &&
+        !probe_ && !ImportObservationActive() &&
         MonitorSnapshot(paths, &identities, &timestamps, &monitor_checkpoint_);
     if (!monitored)
       monitor_checkpoint_.clear();
@@ -826,7 +862,7 @@ class StampChecker {
         }
         if (g_flags.dump_kati_stamp)
           printf("file %s: dirty (%f)\n", s.c_str(), ts);
-        else if (!g_flags.import_root)
+        else if (!g_flags.import_root && !probe_)
           fprintf(stderr, "%s was modified, regenerating...\n", s.c_str());
         RETURN_TRUE;
       } else if (g_flags.dump_kati_stamp) {
@@ -840,7 +876,7 @@ class StampChecker {
       if (getenv(s.c_str())) {
         if (g_flags.dump_kati_stamp) {
           printf("env %s: dirty (unset => %s)\n", s.c_str(), getenv(s.c_str()));
-        } else {
+        } else if (!probe_) {
           fprintf(stderr, "Environment variable %s was set, regenerating...\n",
                   s.c_str());
         }
@@ -877,7 +913,7 @@ class StampChecker {
         if (g_flags.dump_kati_stamp) {
           printf("env %s: dirty (%s => %.*s)\n", s.c_str(), s2.c_str(),
                  SPF(val));
-        } else {
+        } else if (!probe_) {
           fprintf(stderr,
                   "Environment variable %s was modified (%s => %.*s), "
                   "regenerating...\n",
@@ -947,7 +983,8 @@ class StampChecker {
 
     LoadString(fp, &s);
     if (orig_args != s) {
-      fprintf(stderr, "arguments changed, regenerating...\n");
+      if (!probe_)
+        fprintf(stderr, "arguments changed, regenerating...\n");
       RETURN_TRUE;
     }
     const int plan_count = LOAD_INT(fp);
@@ -1363,4 +1400,10 @@ bool NeedsRegen(double start_time, const std::string& orig_args) {
     return true;
   }
   return StampChecker().NeedsRegen(start_time, orig_args);
+}
+
+bool ReuseSimpleStamp(double start_time, const std::string& orig_args) {
+  GenerationReader generation;
+  return generation.valid() &&
+         !StampChecker().NeedsRegen(start_time, orig_args, true);
 }

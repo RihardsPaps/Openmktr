@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+from graph_features import ALL_FEATURES
+
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
 
 
@@ -35,7 +37,7 @@ class RecipePreparation(unittest.TestCase):
         target = f"__witness_{self.witness}"
         with (self.root / "Makefile").open("a") as stream:
             stream.write(f"\n.PHONY: {target}\nall: {target}\n{target}:\n")
-        return self.run_tool("build", "--graph_optimizations=aggressive",
+        return self.run_tool("build", *ALL_FEATURES,
                              f"--recipe_preparation={mode}", "--kati_stats",
                              "--stats_json=statistics.jsonl", "-j4", *extra)
 
@@ -268,20 +270,22 @@ class RecipePreparation(unittest.TestCase):
         (self.root / "Makefile").write_text("all:\n\t@$(MAKE) --kati_stats -C child all\n")
         (self.root / "child/Makefile").write_text(
             "all:\n\t@printf '%s' \"$$KATI_GRAPH_SETTINGS\" > transport\n")
+        replay = "--enable_graph_optimization=statement_replay"
+        transport = "v1:default:+statement_replay"
         for mode in (None, "off", "shadow", "reuse"):
             args = [] if mode is None else [f"--recipe_preparation={mode}"]
-            output = self.run_tool("--graph_optimizations=aggressive", "--kati_stats", *args)
+            output = self.run_tool(replay, "--kati_stats", *args)
             expected = mode if mode in ("shadow", "reuse") else "off"
             observations = [line for line in output.splitlines() if "graph optimization settings:" in line]
             self.assertEqual(len(observations), 2, output)
             self.assertTrue(all(line.endswith("recipe_preparation=" + expected) for line in observations), output)
             self.assertEqual((self.root / "child/transport").read_text(),
-                             "v1:aggressive" + (":preparation=" + expected if expected != "off" else ""))
-        output = self.run_tool("--graph_optimizations=aggressive", "--recipe_preparation=reuse",
+                             transport + (":preparation=" + expected if expected != "off" else ""))
+        output = self.run_tool(replay, "--recipe_preparation=reuse",
                                "--disable_graph_optimization=recipe_preparation", "--kati_stats")
         self.assertIn("recipe_preparation=off", output)
-        env = dict(os.environ, KATI_GRAPH_SETTINGS="v1:aggressive:preparation=reuse:invalid")
-        output = self.run_tool("--graph_optimizations=aggressive", "--kati_stats", env=env)
+        env = dict(os.environ, KATI_GRAPH_SETTINGS=transport + ":preparation=reuse:invalid")
+        output = self.run_tool(replay, "--kati_stats", env=env)
         self.assertIn("recipe_preparation=off", output)
 
 

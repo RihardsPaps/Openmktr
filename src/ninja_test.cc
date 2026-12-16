@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track individual graph switches independently of default behavior.
 // Verify duplicate child and edge names in the resolved graph wire format.
 // Check exact emission sizing and graph-cache wire bytes.
 // Require obsolete private preparation bytes to miss the current reader.
@@ -1794,7 +1795,7 @@ void TestGenerationAdviceStagingCharge() {
   char directory[] = "/tmp/omktr-advice-charge-XXXXXX";
   assert(mkdtemp(directory));
   g_flags.generate_ninja = true;
-  g_flags.graph_optimizations = Flags::GraphOptimizations::kAggressive;
+  g_flags.enabled_graph_optimizations.emplace_back("statement_replay");
   g_flags.resolved_subgraphs = Flags::IncrementalEmission::kReuse;
   g_flags.ninja_dir = directory;
   assert(GenerationAdviceEnabled());

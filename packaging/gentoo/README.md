@@ -252,14 +252,25 @@ Build jobs govern recipes, independently of interface discovery and rendering.
 An inherited limit is resolved by Portage during a build, not inferred from the
 manager's process environment. A zero load limit serializes recipes.
 
-Advanced settings include `disabled_graph_optimizations` (comma-separated
-`evaluation,includes,recursive,compact,monitor` exclusions), `build_stats`, and
-`regen_debug`. Exclusions override the selected graph profile; statistics add
-build log output, and regeneration explanations apply to Ninja regeneration.
-At the TUI exclusions prompt, `none` clears all exclusions; Enter keeps them.
-Boolean values use `true` or `false` with CLI `--set`. Defaults are no exclusions
-and both diagnostics disabled. Existing generated files remain readable and are
-upgraded only through a reviewed save.
+The `graph` setting accepts `default` or `off`. Default selects recursive
+imports automatically. Off disables graph optimizations, including opt-ins.
+Use comma-separated names to control individual features per package.
+
+- `enabled_graph_optimizations` accepts `recursive`, `monitor`, `depfiles`,
+  `statement_replay` and `pinned_recipes`. Leave it empty for the defaults.
+- `disabled_graph_optimizations` accepts those names plus `evaluation`,
+  `includes`, `compact`, `pattern_index` and `resolution`. An exclusion takes
+  priority when both lists contain the same name.
+
+```sh
+omktr-manager configure category/package --set enabled_graph_optimizations=depfiles --set disabled_graph_optimizations=recursive
+```
+
+In the TUI, enter `none` to clear a list or press Enter to keep it.
+The optional `build_stats` and `regen_debug` settings add timing statistics
+and Ninja regeneration explanations. Both default to `false`. Existing
+manager files that used a retired profile now use Default without extra
+opt-ins. Their contents change only on a reviewed save.
 
 For graphical checks, first build `openmktr-test`, then run
 `docker build -f Dockerfile.frontend -t openmktr-frontend .` and

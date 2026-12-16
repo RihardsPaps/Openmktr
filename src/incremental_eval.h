@@ -23,6 +23,7 @@ class IncrementalEvaluator {
   explicit IncrementalEvaluator(Evaluator* evaluator);
   ~IncrementalEvaluator();
   bool enabled() const { return enabled_; }
+  bool CanRecord() const { return enabled_ && !admission_disabled_; }
   bool ShouldTrace(const Value* expression);
   bool Begin(const Value* expression, std::string* output);
   void End(std::string* output);
@@ -42,7 +43,7 @@ class IncrementalEvaluator {
   }
   void Interned(std::string_view name);
   bool Observing() const {
-    return enabled_ && !admission_disabled_ &&
+    return CanRecord() &&
            (!regions_.empty() || (!states_.empty() && states_.back().reusable &&
                                   states_.back().depth));
   }

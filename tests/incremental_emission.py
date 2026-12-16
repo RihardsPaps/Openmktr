@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Checked emission reuse after real graph changes; no timing assertions."""
 import os
+from graph_features import ALL_FEATURES
 from pathlib import Path
 import re
 import subprocess
@@ -33,7 +34,7 @@ class IncrementalEmission(unittest.TestCase):
         self.witness += 1
         with (self.root / "Makefile").open("a") as stream:
             stream.write(f"\nEMISSION_WITNESS := {self.witness}\n")
-        return self.run_tool("build", "--graph_optimizations=aggressive",
+        return self.run_tool("build", *ALL_FEATURES,
                              f"--incremental_emission={mode}", "--kati_stats",
                              "-j4", *extra)
 
@@ -54,6 +55,10 @@ class IncrementalEmission(unittest.TestCase):
 
     def test_implicit_nodes_reuse_after_recipe_and_topology_changes(self):
         names = self.fixture(1000)
+        # A backwards clock step during the first parallel build must not
+        # make unchanged inputs newer than their outputs in this reuse test.
+        for name in names:
+            os.utime(self.root / (name + ".in"), (1, 1))
         self.build()
         self.build()  # Establish the current output kind and recipe owner.
         before = {name: (self.root / (name + ".out")).stat().st_mtime_ns for name in names}
@@ -132,19 +137,19 @@ class IncrementalEmission(unittest.TestCase):
             "all:\n\t@printf '%s' \"$$KATI_GRAPH_SETTINGS\" > transport\n")
         for mode in (None, "off", "shadow", "reuse"):
             args = [] if mode is None else [f"--incremental_emission={mode}"]
-            output = self.run_tool("--graph_optimizations=aggressive", "--kati_stats", *args)
+            output = self.run_tool(*ALL_FEATURES, "--kati_stats", *args)
             expected = mode if mode in ("shadow", "reuse") else "off"
             settings = [line for line in output.splitlines() if "graph optimization settings:" in line]
             self.assertEqual(len(settings), 2, output)
             self.assertTrue(all(line.endswith("emission=" + expected + " recipe_preparation=off") for line in settings), output)
             transport = (self.root / "child/transport").read_text()
-            self.assertEqual(transport, "v1:aggressive" +
+            self.assertEqual(transport, "v1:default:+recursive:+monitor:+depfiles:+statement_replay:+pinned_recipes" +
                              (":emission=" + expected if expected != "off" else ""))
-        output = self.run_tool("--graph_optimizations=aggressive", "--incremental_emission=reuse",
+        output = self.run_tool(*ALL_FEATURES, "--incremental_emission=reuse",
                                "--disable_graph_optimization=incremental_emission", "--kati_stats")
         self.assertIn("emission=off", output)
-        env = dict(os.environ, KATI_GRAPH_SETTINGS="v1:aggressive:emission=reuse:invalid")
-        output = self.run_tool("--graph_optimizations=aggressive", "--kati_stats", env=env)
+        env = dict(os.environ, KATI_GRAPH_SETTINGS="v1:default:+recursive:+monitor:+depfiles:+statement_replay:+pinned_recipes:emission=reuse:invalid")
+        output = self.run_tool(*ALL_FEATURES, "--kati_stats", env=env)
         self.assertIn("emission=off", output)
         self.run_tool("--incremental_emission=invalid", check=False)
 
@@ -165,7 +170,7 @@ class IncrementalEmission(unittest.TestCase):
             self.witness += 1
             with (self.root / "Makefile").open("a") as stream:
                 stream.write(f"\nWITNESS := {self.witness}\n")
-            self.run_tool("--ninja", "--regen", "--graph_optimizations=aggressive",
+            self.run_tool("--ninja", "--regen", *ALL_FEATURES,
                           "--incremental_emission=reuse", *extra)
             return (self.root / "build.ninja").read_text()
         generate()

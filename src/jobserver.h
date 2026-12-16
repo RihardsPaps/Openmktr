@@ -16,11 +16,14 @@ class JobserverOwner {
   JobserverOwner& operator=(const JobserverOwner&) = delete;
   ~JobserverOwner();
   bool Start();
+  // Direct builds can finish without launching a single process.
+  void Defer();
   bool owned() const { return !fifo_.empty(); }
 
  private:
   int fifo_fd_ = -1;
   std::string fifo_;
+  bool deferred_ = false;
 };
 
 // Check that the inherited jobserver can be opened as a read/write FIFO.

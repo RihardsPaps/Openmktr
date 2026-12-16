@@ -5,9 +5,10 @@ The supported reference build uses the stable packages in
 system and transitive toolchain dependencies. The verified base image digest,
 distribution repository, tested versions, compatibility image digests and CI
 action commits are recorded in [`tools/dependencies.json`](../tools/dependencies.json).
-The package lock was refreshed from the stable repository on 2026-12-15.
+The package lock was refreshed from the stable repository on 2026-12-16.
 The pinned base image is unchanged. The lock upgrades its system packages
-and includes both the LLVM 23 toolchain and the default compiler selectors.
+and includes the LLVM 23 toolchain, its static C++ runtime archives and the
+default compiler selectors.
 
 The reference uses LLVM/Clang/LLD/libc++ 23.1.7, Ninja 1.13.2, Python 3.14.11 and
 musl 1.2.6-r6. These are distribution-supported versions. Newer upstream LLVM or
@@ -65,7 +66,7 @@ option records locally observed hashes when establishing a new input. Hash
 provenance distinguishes publisher metadata from local observations; neither is a
 claim that an upstream signature was verified.
 
-External profile comparisons use explicit Safe/Aggressive selections, matched
+Historical profile comparisons used explicit Safe/Aggressive selections, matched
 toolchains, disabled compiler caches and cloned configurations. The completed
 protocol uses one discarded warmup pair and seven alternating measured pairs.
 Campaign runners persist command reservations in a locked ledger; failed and
@@ -114,5 +115,5 @@ The [performance summary](ninja-performance.md) reconciles the initial
 [dependency qualification](../validation/dependency-upgrade-results.json) and
 [Linux/Alpine follow-up](../validation/dependency-followup-results.json).
 The initial Alpine failures are resolved in the follow-up; their original
-evidence remains available. Safe and XZ remain defaults. Historical
+evidence remains available. New installations use the Default graph settings and XZ compression. Historical
 qualification does not establish support for untested release inputs.

@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track individual graph switches independently of default behavior.
+// Default to the available CPUs while preserving inherited job limits.
 // Delay target interning until a Makefile needs evaluation.
 // Share inherited and explicit options without changing recursive transport.
 // Resolve command-line precedence once and retain ordered export names.
@@ -17,8 +19,7 @@
 // state and publish coherent generations with typed freshness. Keep build-only
 // pinned recipe dispatch outside recursive option transport. Validate and
 // propagate depfile inference ablations through recursive builds. Exclude
-// structured timing diagnostics from propagated build options. Default to
-// Make's serial execution unless jobs are explicitly configured. Control
+// structured timing diagnostics from propagated build options. Control
 // pattern-variable indexing independently of evaluation memoization. Preserve
 // inherited FIFO authentication without treating it as an explicit -j. Add
 // configurable Ninja graph optimizations and content-preserving output
@@ -55,6 +56,7 @@
 #include "session.h"
 
 #include <limits.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <algorithm>
@@ -80,6 +82,8 @@ static constexpr std::string_view kGraphFeatures[] = {"resolution",
                                                       "compact",
                                                       "monitor",
                                                       "depfiles",
+                                                      "statement_replay",
+                                                      "pinned_recipes",
                                                       "incremental_emission",
                                                       "recipe_preparation",
                                                       "selection_queries",
@@ -114,10 +118,8 @@ static constexpr ReuseOption kReuseOptions[] = {
 static bool SetGraphProfile(std::string_view value, Flags* flags) {
   if (value == "off")
     flags->graph_optimizations = Flags::GraphOptimizations::kOff;
-  else if (value == "safe")
-    flags->graph_optimizations = Flags::GraphOptimizations::kSafe;
-  else if (value == "aggressive")
-    flags->graph_optimizations = Flags::GraphOptimizations::kAggressive;
+  else if (value == "default")
+    flags->graph_optimizations = Flags::GraphOptimizations::kDefault;
   else
     return false;
   return true;
@@ -144,6 +146,39 @@ static bool ParseReuseOption(std::string_view arg,
     return true;
   }
   return false;
+}
+
+static bool HasFeature(const std::vector<std::string>& names,
+                       std::string_view feature) {
+  return std::find(names.begin(), names.end(), feature) != names.end();
+}
+
+static bool OptInFeature(std::string_view feature) {
+  return feature == "recursive" || feature == "monitor" ||
+         feature == "depfiles" || feature == "statement_replay" ||
+         feature == "pinned_recipes";
+}
+
+// A command-line switch can override an inherited choice. Keep at most one
+// entry per feature so the transport and cache identity stay deterministic.
+static bool SetGraphFeature(Flags* flags, std::string_view feature, bool on) {
+  if (!IsGraphOptimizationFeature(feature))
+    return false;
+  if (on) {
+    if (feature == "incremental_emission" || feature == "recipe_preparation" ||
+        feature == "selection_queries" || feature == "resolved_subgraphs" ||
+        feature == "graph_capsules")
+      return false;
+  }
+  auto& remove = on ? flags->disabled_graph_optimizations
+                    : flags->enabled_graph_optimizations;
+  remove.erase(std::remove(remove.begin(), remove.end(), feature),
+               remove.end());
+  auto& add = on ? flags->enabled_graph_optimizations
+                 : flags->disabled_graph_optimizations;
+  if ((!on || OptInFeature(feature)) && !HasFeature(add, feature))
+    add.emplace_back(feature);
+  return true;
 }
 
 static bool ReadInheritedGraphOptimizations(const char* value, Flags* flags) {
@@ -189,9 +224,11 @@ static bool ReadInheritedGraphOptimizations(const char* value, Flags* flags) {
       flags->capsule_admission = Flags::CapsuleAdmission::kAuto;
       continue;
     }
-    if (IsGraphOptimizationFeature(feature))
-      flags->disabled_graph_optimizations.emplace_back(feature);
-    else if (!ParseReuseOption(feature, flags, true))
+    if (HasPrefix(feature, "+")) {
+      if (!SetGraphFeature(flags, feature.substr(1), true))
+        return false;
+    } else if (!SetGraphFeature(flags, feature, false) &&
+               !ParseReuseOption(feature, flags, true))
       return false;
   }
   return true;
@@ -200,16 +237,16 @@ static bool ReadInheritedGraphOptimizations(const char* value, Flags* flags) {
 std::string Flags::GraphOptimizationTransport(
     bool include_capsule_admission_mode) const {
   std::string result =
-      graph_optimizations == GraphOptimizations::kOff    ? "v1:off"
-      : graph_optimizations == GraphOptimizations::kSafe ? "v1:safe"
-                                                         : "v1:aggressive";
-  for (auto feature : kGraphFeatures)
-    if (std::find(disabled_graph_optimizations.begin(),
-                  disabled_graph_optimizations.end(),
-                  feature) != disabled_graph_optimizations.end()) {
+      graph_optimizations == GraphOptimizations::kOff ? "v1:off" : "v1:default";
+  for (auto feature : kGraphFeatures) {
+    if (HasFeature(disabled_graph_optimizations, feature)) {
       result += ':';
       result += feature;
+    } else if (HasFeature(enabled_graph_optimizations, feature)) {
+      result += ":+";
+      result += feature;
     }
+  }
   if (capsule_full_context)
     result += ":capsule_recipe=full";
   if (capsule_offset_snapshot)
@@ -240,9 +277,7 @@ std::string Flags::GraphOptimizationTransport(
 
 bool Flags::GraphOptimizationEnabled(std::string_view feature) const {
   if (graph_optimizations == GraphOptimizations::kOff ||
-      std::find(disabled_graph_optimizations.begin(),
-                disabled_graph_optimizations.end(),
-                feature) != disabled_graph_optimizations.end())
+      HasFeature(disabled_graph_optimizations, feature))
     return false;
   if (feature == "graph_capsules")
     return graph_capsules != IncrementalEmission::kOff;
@@ -256,9 +291,14 @@ bool Flags::GraphOptimizationEnabled(std::string_view feature) const {
     return selection_queries != SelectionQueries::kOff;
   if (!IsGraphOptimizationFeature(feature))
     return false;
-  return graph_optimizations == GraphOptimizations::kAggressive ||
-         (feature != "recursive" && feature != "monitor" &&
-          feature != "depfiles");
+  return !OptInFeature(feature) ||
+         HasFeature(enabled_graph_optimizations, feature);
+}
+
+bool Flags::AdaptiveRecursiveImport() const {
+  return graph_optimizations == GraphOptimizations::kDefault &&
+         !HasFeature(disabled_graph_optimizations, "recursive") &&
+         !HasFeature(enabled_graph_optimizations, "recursive");
 }
 
 std::string Flags::GraphOptimizationIdentity(
@@ -300,8 +340,12 @@ std::string Flags::GraphOptimizationIdentity(
     result += feature;
     result += GraphOptimizationEnabled(feature) ? "=1" : "=0";
   }
-  result += graph_optimizations == GraphOptimizations::kAggressive ? " full=1"
-                                                                   : " full=0";
+  result +=
+      GraphOptimizationEnabled("statement_replay") ? " full=1" : " full=0";
+  result += GraphOptimizationEnabled("pinned_recipes") ? " pinned_recipes=1"
+                                                       : " pinned_recipes=0";
+  result += AdaptiveRecursiveImport() ? " adaptive_recursive=1"
+                                      : " adaptive_recursive=0";
   result += GraphOptimizationEnabled("pattern_index") ? " pattern_index=1"
                                                       : " pattern_index=0";
   result += GraphOptimizationEnabled("resolution") ? " resolution=1"
@@ -420,6 +464,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     valid_graph_transport = ReadInheritedGraphOptimizations(inherited, this);
     if (!valid_graph_transport) {
       graph_optimizations = GraphOptimizations::kOff;
+      enabled_graph_optimizations.clear();
       disabled_graph_optimizations.clear();
       for (const auto& option : kReuseOptions)
         this->*option.field = Mode::kOff;
@@ -438,8 +483,13 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     }
   }
   executable_path = GetExecutablePath();
-  num_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-  num_jobs = 1;
+  // Online CPUs may include cores outside this process's allowed set.
+  // Keep the default implicit so Ninja can still join an inherited FIFO.
+  cpu_set_t allowed;
+  num_cpus = sched_getaffinity(0, sizeof(allowed), &allowed) == 0
+                 ? CPU_COUNT(&allowed)
+                 : sysconf(_SC_NPROCESSORS_ONLN);
+  num_jobs = std::max(1, num_cpus);
   num_jobs_specified = false;
   ninja_jobserver_fifo.clear();
   if (const char* inherited_level = getenv("MAKELEVEL")) {
@@ -772,11 +822,11 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       std::string_view value(arg + strlen("--graph_optimizations="));
       if (!SetGraphProfile(value, this))
         ERROR("Invalid graph optimization profile: %s", arg);
-    } else if (HasPrefix(arg, "--disable_graph_optimization=")) {
-      std::string value(arg + strlen("--disable_graph_optimization="));
-      if (!IsGraphOptimizationFeature(value))
-        ERROR("Invalid graph optimization feature: %s", value.c_str());
-      disabled_graph_optimizations.push_back(std::move(value));
+    } else if (HasPrefix(arg, "--disable_graph_optimization=") ||
+               HasPrefix(arg, "--enable_graph_optimization=")) {
+      const std::string_view value(strchr(arg, '=') + 1);
+      if (!SetGraphFeature(this, value, HasPrefix(arg, "--enable_")))
+        ERROR("Invalid graph optimization feature: %.*s", SPF(value));
     } else if (!strcmp(arg, "--emission_shards=force")) {
       emission_shards = true;
     } else if (ParseReuseOption(arg, this, false)) {

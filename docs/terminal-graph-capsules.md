@@ -23,8 +23,7 @@ sh ./ninja.sh -j4
 ```
 
 Use `--graph_capsules=shadow` to collect records while resolving the graph
-normally. The default `off` mode skips the experiment. Neither the safe nor
-the aggressive profile enables capsules automatically. An enabled capsule
+normally. The default `off` mode skips the experiment. An enabled capsule
 mode conflicts with enabled `resolved_subgraphs`, `recipe_preparation` or
 `incremental_emission` modes. The global off profile and
 `--disable_graph_optimization=graph_capsules` override the selection.

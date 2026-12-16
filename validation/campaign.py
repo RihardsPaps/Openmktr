@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Openmktr contributors
 # SPDX-License-Identifier: MPL-2.0
-"""Local, resumable Aggressive performance campaign. Evidence fails closed."""
+"""Local, resumable default performance campaign. Evidence fails closed."""
 import argparse
 import hashlib
 import json
@@ -39,8 +39,8 @@ def load_config(path):
     for name in ('root', 'archives', 'candidate', 'make', 'lock_path'):
         if not Path(config[name]).is_absolute():
             raise ValueError(name + ' must be absolute')
-    if config.get('candidate_options', ['--graph_optimizations=aggressive']) != ['--graph_optimizations=aggressive']:
-        raise ValueError('official command permits only the Aggressive profile')
+    if config.get('candidate_options', []) != []:
+        raise ValueError('official command uses the default settings without candidate options')
     return config
 
 

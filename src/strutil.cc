@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Scan long words, rule prefixes and makefile lines in bounded batches.
+// Share single-pattern filtering with filter-out.
+// Skip nonmatching words by searching for a filter's literal prefix.
 // Borrow already normalized rule targets and prerequisite names.
 // Read the last word without scanning the entire prefix.
 // Scan bounded words and lines without reading beyond a borrowed view.
@@ -35,13 +38,36 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <utility>
 
 #include "log.h"
 
-static bool isSpace(char c) {
+template <typename Char>
+static auto isSpace(Char c) {
   return (9 <= c && c <= 13) || c == 32;
+}
+
+// Clang can test a complete batch with the same predicate as the scalar
+// scan. Finish the first matching batch and the tail within the view.
+template <typename Predicate>
+static size_t ScanUntil(std::string_view text, size_t pos, Predicate stop) {
+#ifdef __clang__
+#if __has_builtin(__builtin_reduce_or)
+  using Batch = char __attribute__((ext_vector_type(16)));
+  while (text.size() - pos >= sizeof(Batch)) {
+    Batch bytes;
+    std::memcpy(&bytes, text.data() + pos, sizeof(bytes));
+    if (__builtin_reduce_or(stop(bytes)))
+      break;
+    pos += sizeof(bytes);
+  }
+#endif
+#endif
+  while (pos < text.size() && !stop(text[pos]))
+    ++pos;
+  return pos;
 }
 
 WordScanner::Iterator& WordScanner::Iterator::operator++() {
@@ -52,9 +78,7 @@ WordScanner::Iterator& WordScanner::Iterator::operator++() {
   if (s >= text.size())
     return *this = {};
   // A NUL separates words just as in the original C-string scan.
-  i = s;
-  while (i < text.size() && text[i] && !isSpace(text[i]))
-    ++i;
+  i = ScanUntil(text, s, [](auto c) { return !c || isSpace(c); });
   return *this;
 }
 
@@ -159,6 +183,52 @@ bool Pattern::Match(std::string_view str, size_t minimum_stem_length) const {
          str.size() - (pat_.size() - 1) >= minimum_stem_length &&
          HasPrefix(str, pat_.substr(0, percent_index_)) &&
          HasSuffix(str, pat_.substr(percent_index_ + 1));
+}
+
+// Check pairs of literal bytes in fixed-size batches so the compiler can
+// vectorize the search. The last byte also starts the next batch.
+static size_t FindPair(std::string_view text, std::string_view pair) {
+  constexpr size_t batch = 16;
+  size_t pos = 0;
+  while (text.size() - pos > batch) {
+    bool found = false;
+    for (size_t i = 0; i < batch; ++i) {
+      const bool first = text[pos + i] == pair[0];
+      const bool second = text[pos + i + 1] == pair[1];
+      found |= first && second;
+    }
+    if (found)
+      break;
+    pos += batch;
+  }
+  return text.find(pair, pos);
+}
+
+void Pattern::FilterWords(std::string_view text,
+                          std::string* out,
+                          bool exclude) const {
+  WordWriter words(out);
+  if (exclude || pat_.size() < 2 || percent_index_ < 2 || !pat_.front() ||
+      isSpace(pat_.front())) {
+    for (auto word : WordScanner(text)) {
+      if (Match(word) != exclude)
+        words.Write(word);
+    }
+    return;
+  }
+
+  // Long lookup lists often have only one matching entry. Only scan words
+  // containing the first two literal bytes of the pattern.
+  const auto prefix = pat_.substr(0, 2);
+  while (!text.empty()) {
+    const size_t pos = FindPair(text, prefix);
+    if (pos == std::string_view::npos)
+      break;
+    const auto word = *WordScanner(text.substr(pos)).begin();
+    if ((!pos || !text[pos - 1] || isSpace(text[pos - 1])) && Match(word))
+      words.Write(word);
+    text.remove_prefix(pos + word.size());
+  }
 }
 
 std::string_view Pattern::Stem(std::string_view str) const {
@@ -421,9 +491,17 @@ void AbsPath(std::string_view s, std::string* o) {
 
 template <typename Cond>
 size_t FindOutsideParenImpl(std::string_view s, Cond cond) {
+  // Before any opener or escape the first delimiter is unambiguous.
+  const size_t start = ScanUntil(s, 0, [&](auto c) {
+    return cond(c) || c == '(' || c == '{' || c == '\\';
+  });
+  if (start == s.size())
+    return std::string_view::npos;
+  if (cond(s[start]))
+    return start;
   bool prev_backslash = false;
   std::string paren_stack;
-  for (size_t i = 0; i < s.size(); i++) {
+  for (size_t i = start; i < s.size(); i++) {
     char c = s[i];
     if (cond(c) && paren_stack.empty() && !prev_backslash) {
       return i;
@@ -449,23 +527,22 @@ size_t FindOutsideParenImpl(std::string_view s, Cond cond) {
 }
 
 size_t FindOutsideParen(std::string_view s, char c) {
-  return FindOutsideParenImpl(s, [&c](char d) { return c == d; });
+  return FindOutsideParenImpl(s, [&c](auto d) { return c == d; });
 }
 
 size_t FindTwoOutsideParen(std::string_view s, char c1, char c2) {
   return FindOutsideParenImpl(
-      s, [&c1, &c2](char d) { return d == c1 || d == c2; });
+      s, [&c1, &c2](auto d) { return d == c1 || d == c2; });
 }
 
 size_t FindThreeOutsideParen(std::string_view s, char c1, char c2, char c3) {
   return FindOutsideParenImpl(
-      s, [&c1, &c2, &c3](char d) { return d == c1 || d == c2 || d == c3; });
+      s, [&c1, &c2, &c3](auto d) { return d == c1 || d == c2 || d == c3; });
 }
 
 size_t FindEndOfLine(std::string_view s, size_t e, size_t* lf_cnt) {
   while (e < s.size()) {
-    while (e < s.size() && s[e] && s[e] != '\n' && s[e] != '\\')
-      ++e;
+    e = ScanUntil(s, e, [](auto c) { return !c || c == '\n' || c == '\\'; });
     if (e == s.size() || !s[e])
       break;
     char c = s[e];

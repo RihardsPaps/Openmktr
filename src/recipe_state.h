@@ -35,6 +35,8 @@ class RecipeStateBatch {
   RecipeStateBatch(const RecipeStateBatch&) = delete;
   RecipeStateBatch& operator=(const RecipeStateBatch&) = delete;
   void Flush();
+  static std::string PublishInputs(const std::string& directory,
+                                   std::string_view inputs);
   bool FinalizeRequiredDescriptors();
   bool RetainedPacksCurrent() const;
   RecipeDescriptorAuthority TakeRequiredDescriptors();
@@ -42,6 +44,7 @@ class RecipeStateBatch {
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Impl> inputs_;
   RecipeStateBatch* previous_;
   friend std::string PublishNinjaRecipeState(const std::string&,
                                              std::string_view);
@@ -49,6 +52,7 @@ class RecipeStateBatch {
                                                   std::string_view);
 };
 bool IsPackedRecipeState(const std::string& path);
+bool ReadNinjaInputs(const std::string& path, std::string* inputs);
 bool ReadPackedRecipeState(const std::string& path,
                            std::string* state,
                            std::string* pack_path = nullptr,

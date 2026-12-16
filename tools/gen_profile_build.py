@@ -39,7 +39,7 @@ RULES = {
             "  depfile = $out.d\n  deps = gcc\n  description = CXX $out"),
     "version": ("  command = python3 tools/gen_version.py $out\n"
                 "  description = VERSION $out\n  restat = 1"),
-    "link": ("  command = $cxx $ldflags $test_ldflags $in -o $out\n"
+    "link": ("  command = $cxx $ldflags $runtime_flags $test_ldflags $in -o $out\n"
              "  description = LINK $out"),
 }
 
@@ -73,10 +73,15 @@ def validate_template(source):
                "build out: mkdir", "default omktr",
                "build out/version_generated.cc: version tools/gen_version.py || out",
                "build out/version_generated.o: cxx out/version_generated.cc || out",
+               '  runtime_flags = $$(if [ "$runtime" = static ] || { [ "$runtime" != dynamic ] && '
+               "printf '%s\\n' 'int main() { throw 1; }' | $cxx -stdlib=libc++ -fuse-ld=lld "
+               "-static-libstdc++ -x c++ - -o /dev/null 2>/dev/null; }; then printf '%s' -static-libstdc++; fi)",
                "  test_ldflags = -Wl,--wrap=clock_gettime"]
     lines = source.splitlines()
     for anchor in anchors:
         require(lines.count(anchor) == 1, "expected exactly one template anchor: " + anchor)
+    require(lines[lines.index(anchors[-2]) - 1].startswith("build omktr: link "),
+            "runtime selection moved to another edge")
     require(lines[lines.index(anchors[-1]) - 1].startswith("build out/timeutil_test: link "),
             "test-only linker flags moved to another edge")
     remainder = source

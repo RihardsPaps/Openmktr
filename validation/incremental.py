@@ -197,11 +197,14 @@ class Campaign:
             if case.get("prime"):
                 mutate(tree, case["prime"])
                 self.build(tree, project, mode, "prime-dependencies")
-            before[mode] = snapshot(tree, artifacts)
-            if not before[mode]:
+            baseline = snapshot(tree, artifacts)
+            if not baseline:
                 raise RuntimeError("Artifact patterns matched no baseline outputs")
             self.build(tree, project, mode, "baseline-noop")
-            baseline_noop[mode] = sorted(rebuilt(before[mode], snapshot(tree, artifacts)))
+            # Start the incremental measurement after the baseline check.
+            # Report unexpected baseline work once, even on a quiet mutation.
+            before[mode] = snapshot(tree, artifacts)
+            baseline_noop[mode] = sorted(rebuilt(baseline, before[mode]))
 
         # All cases start at an independent warm baseline; no cross-case state.
         for mode, tree in trees.items():

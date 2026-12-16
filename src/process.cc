@@ -1,4 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid redundant shells for archive creation, queries and env interpreters.
+// Dispatch literal utility paths and system queries directly.
+// Preserve cd and OLDPWD for literal same-directory utility invocations.
+// Handle literal quoted words, trailing stderr suppression and inherited PWD.
+// Dispatch literal utilities without a shell when PATH and PWD agree.
 // Spawn literal recursive invocations directly under the same job lease.
 // Grow the ready queue worker pool only on admission to real shell work.
 // Use the same shell no-op predicate as the direct executor.
@@ -43,6 +48,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <system_error>
 #include <unordered_set>
 
@@ -58,34 +64,113 @@ extern char** environ;
 
 namespace {
 
-// Avoid a shell process for a plain recursive recipe. Accept only literal
-// words and continuations between them. A quoted path, substitution, glob,
-// redirection, compound command or custom interpreter needs the shell.
-bool RecursiveArguments(const std::string& cmd,
-                        const std::vector<char*>& env,
-                        std::string* storage,
-                        std::vector<char*>* args) {
+struct LiteralCommand {
+  std::string storage;
+  std::string corrected_pwd;
+  std::string oldpwd;
+  const char* directory = nullptr;
+  std::vector<char*> directory_env;
+  std::vector<char*> args;
+  bool discard_stderr = false;
+};
+
+bool LiteralCharacter(char c) {
+  return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+         ('0' <= c && c <= '9') || (c && strchr("_./-+=,:@%", c));
+}
+
+// Keep the selected interpreter and its PATH lookup. Only remove the
+// outer sh that quotes the complete command for a literal env invocation.
+bool EnvInterpreter(std::string_view shell, std::string_view cmd) {
+  constexpr std::string_view prefix = "/usr/bin/env ";
+  if (!HasPrefix(shell, prefix))
+    return false;
+  shell.remove_prefix(prefix.size());
+  return !shell.empty() && shell.front() != '-' &&
+         shell.find('=') == shell.npos &&
+         std::all_of(shell.begin(), shell.end(), LiteralCharacter) &&
+         cmd.find("$$") == cmd.npos && cmd.find('\0') == cmd.npos;
+}
+
+// Split a literal default from a captured shell query.
+// Leave echo options, escapes, substitutions and compound defaults to sh.
+std::optional<std::string_view> ExtractLiteralDefault(std::string_view* cmd) {
+  constexpr std::string_view marker = " || echo \"";
+  if (cmd->empty() || cmd->back() != '"')
+    return {};
+  const size_t pos = cmd->rfind(marker);
+  if (pos == cmd->npos || pos + marker.size() == cmd->size())
+    return {};
+  auto text = cmd->substr(pos + marker.size());
+  text.remove_suffix(1);
+  if ((HasPrefix(text, "-") && text.find_first_not_of("nEe", 1) == text.npos) ||
+      !std::all_of(text.begin(), text.end(),
+                   [](char c) { return c == ' ' || LiteralCharacter(c); }))
+    return {};
+  *cmd = cmd->substr(0, pos);
+  return text;
+}
+
+bool AddChildDirectory(posix_spawn_file_actions_t* actions, const char* path) {
+  // Available on musl and glibc since 2.29. Keep the shell fallback on
+  // targets lacking this extension.
+#if defined(__linux__) && defined(_GNU_SOURCE) && \
+    (!defined(__GLIBC__) || __GLIBC__ * 100 + __GLIBC_MINOR__ >= 229)
+  return posix_spawn_file_actions_addchdir_np(actions, path) == 0;
+#else
+  (void)actions;
+  (void)path;
+  return false;
+#endif
+}
+
+// Accept literal words, optionally following cd to the working directory.
+// Leave substitutions, globs and other compound commands to the shell.
+bool LiteralArguments(std::string_view cmd,
+                      std::vector<char*>* child_env,
+                      int make_level,
+                      LiteralCommand* result) {
+  std::string_view directory;
+  if (HasPrefix(cmd, "cd /")) {
+    const size_t end = cmd.find(" && ", 3);
+    if (end == cmd.npos || child_env->empty())
+      return false;
+    directory = cmd.substr(3, end - 3);
+    if (!std::all_of(directory.begin(), directory.end(), LiteralCharacter))
+      return false;
+    cmd.remove_prefix(end + 4);
+  }
+  const auto program = cmd.substr(0, cmd.find_first_of(" \t"));
   const auto& exe = g_flags.executable_path;
-  if (exe.empty() || exe.front() != '/' || !HasPrefix(cmd, exe))
+  const bool recursive =
+      make_level >= 0 && !exe.empty() && exe.front() == '/' && program == exe;
+  if (program == exe && (!recursive || !directory.empty()))
     return false;
-  // sh repairs a missing or stale PWD after -C. Leave it in charge in
-  // that case, including when an explicit export changes this binding.
-  char cwd[PATH_MAX];
-  if (!getcwd(cwd, sizeof(cwd)))
+  // A slash before any '=' identifies an external program, not a shell
+  // assignment like VAR=/path. Keep bare names on an explicit allowlist
+  // to avoid dispatching builtins or reserved words.
+  const bool explicit_path = program.find('/') < program.find('=');
+  if (!explicit_path && program != "cmake" && program != "mkdir" &&
+      program != "rmdir" && program != "touch" && program != "cp" &&
+      program != "mv" && program != "ln" && program != "rm" &&
+      program != "cat" && program != "find" && program != "getconf" &&
+      program != "ls" && program != "uname" && program != "ar" &&
+      program != "pkg-config")
     return false;
-  bool current = false;
-  for (const char* entry : env) {
-    if (entry && !strncmp(entry, "PWD=", 4)) {
-      current = !strcmp(entry + 4, cwd);
-      break;
+  if (!recursive) {
+    for (std::string_view suffix : {" 2> /dev/null", " 2>/dev/null"}) {
+      if (HasSuffix(cmd, suffix)) {
+        cmd.remove_suffix(suffix.size());
+        result->discard_stderr = true;
+        break;
+      }
     }
   }
-  if (!current)
-    return false;
-  *storage = cmd;
+  std::string& storage = result->storage;
+  storage = cmd;
   bool between = true;
-  for (size_t i = 0; i < storage->size(); ++i) {
-    char& c = (*storage)[i];
+  for (size_t i = 0; i < storage.size(); ++i) {
+    char& c = storage[i];
     if (c == ' ' || c == '\t') {
       c = '\0';
       between = true;
@@ -95,16 +180,81 @@ bool RecursiveArguments(const std::string& cmd,
       ++i;
       continue;
     }
-    if (!c || !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
-                ('0' <= c && c <= '9') || strchr("_./-+=,:@%", c)))
+    // A complete double-quoted word, including "", needs no unescaping
+    // when it contains no substitutions or backslashes.
+    if (between && c == '"') {
+      constexpr char special[] = "\"$\\`\n";
+      // Include the terminating NUL in the set of rejected characters.
+      const auto end = cmd.find_first_of(special, i + 1, sizeof(special));
+      if (end == cmd.npos || cmd[end] != '"' ||
+          (end + 1 < cmd.size() && cmd[end + 1] != ' ' && cmd[end + 1] != '\t'))
+        return false;
+      result->args.push_back(&storage[i + 1]);
+      storage[end] = '\0';
+      i = end;
+      continue;
+    }
+    if (!LiteralCharacter(c))
       return false;
     if (between)
-      args->push_back(&c);
+      result->args.push_back(&c);
     between = false;
   }
-  if (args->empty() || args->front() != exe)
+  if (result->args.empty() || result->args.front() != program)
     return false;
-  args->push_back(nullptr);
+  result->args.push_back(nullptr);
+
+  char** pwd = nullptr;
+  const char* path = nullptr;
+  for (char** env = child_env->empty() ? environ : child_env->data(); *env;
+       ++env) {
+    if (!strncmp(*env, "PWD=", 4))
+      pwd = env;
+    if (!strncmp(*env, "PATH=", 5))
+      path = *env + 5;
+    if (!recursive && !strncmp(*env, "BASH_FUNC_", 10))
+      return false;
+  }
+  if (!recursive) {
+    // posix_spawnp searches the parent's PATH, not the supplied envp.
+    // Leave a replaced/unset PATH or shell-specific search syntax to sh.
+    const char* search = getenv("PATH");
+    if (!path || !*path ||
+        (!explicit_path &&
+         (!search || strcmp(path, search) || strchr(path, '%'))))
+      return false;
+  }
+  char cwd[PATH_MAX];
+  if (!pwd || !getcwd(cwd, sizeof(cwd)) ||
+      (!directory.empty() && directory != cwd))
+    return false;
+  if (strcmp(*pwd + 4, cwd)) {
+    // After -C or a caller's chdir, sh corrects a stale inherited PWD.
+    // Preserve logical symlink paths, explicit overrides and environ itself.
+    const char* inherited = getenv("PWD");
+    struct stat previous, current;
+    if (child_env->empty() || !inherited || inherited[0] != '/' ||
+        strcmp(*pwd + 4, inherited) || stat(inherited, &previous) ||
+        stat(".", &current) ||
+        (previous.st_dev == current.st_dev &&
+         previous.st_ino == current.st_ino))
+      return false;
+    result->corrected_pwd = std::string("PWD=") + cwd;
+    *pwd = result->corrected_pwd.data();
+  }
+  if (!directory.empty()) {
+    // Preserve the original environment for shell fallback. Even a cd to
+    // the same absolute path exports OLDPWD and must check permissions.
+    result->directory = *pwd + 4;
+    result->oldpwd = std::string("OLDPWD=") + cwd;
+    result->directory_env.reserve(child_env->size() + 1);
+    for (char* entry : *child_env) {
+      if (entry && strncmp(entry, "OLDPWD=", 7))
+        result->directory_env.push_back(entry);
+    }
+    result->directory_env.push_back(result->oldpwd.data());
+    result->directory_env.push_back(nullptr);
+  }
   return true;
 }
 
@@ -217,10 +367,12 @@ int RunCommandImpl(const std::string& shell,
                    const std::function<void()>& admitted) {
   if (GetBuildSignal() != 0)
     return GetBuildSignal();
-  // Kbuild uses thousands of dummy recipes. The default shell's ':' has no
-  // expansion, output, or side effects, so it needs neither a process nor a
-  // jobserver token. Custom interpreters/flags can have observable behavior.
-  if (IsShellNoop(shell, shellflag, cmd))
+  // Kbuild uses thousands of dummy recipes. A bare ':' or a single-line
+  // comment needs no process or jobserver token for the default interpreter.
+  // Custom interpreters and flags can have observable behavior.
+  if (IsShellNoop(shell, shellflag, cmd) ||
+      (shell == "/bin/sh" && shellflag == "-c" && HasPrefix(cmd, "#") &&
+       cmd.find('\n') == cmd.npos))
     return 0;
 
   // A recipe owns one jobserver slot while its shell runs. Pass that slot to
@@ -356,25 +508,45 @@ int RunCommandImpl(const std::string& shell,
     fd = relocated;
   }
 
-  auto& action = resources.actions;
-  CheckProcessCall(posix_spawn_file_actions_init(&action),
-                   "posix_spawn_file_actions_init");
-  resources.actions_ready = true;
-  CheckProcessCall(posix_spawn_file_actions_addclose(&action, pipefd[0]),
-                   "posix_spawn_file_actions_addclose");
-
-  if (redirect_stderr == RedirectStderr::STDOUT) {
-    CheckProcessCall(posix_spawn_file_actions_adddup2(&action, pipefd[1], 2),
-                     "posix_spawn_file_actions_adddup2");
-  } else if (redirect_stderr == RedirectStderr::DEV_NULL) {
-    CheckProcessCall(
-        posix_spawn_file_actions_addopen(&action, 2, "/dev/null", O_WRONLY, 0),
-        "posix_spawn_file_actions_addopen");
+  LiteralCommand literal;
+  bool direct = false;
+  std::optional<std::string_view> fallback;
+  if (shellflag == "-c" && recipe_path.empty()) {
+    if (shell == "/bin/sh") {
+      std::string_view query(cmd);
+      if (make_level < 0 && s && !on_output && cleanup_output.empty())
+        fallback = ExtractLiteralDefault(&query);
+      direct = LiteralArguments(query, &child_env, make_level, &literal);
+    } else if (EnvInterpreter(shell, cmd) &&
+               LiteralArguments(shell, &child_env, make_level, &literal)) {
+      literal.args.back() = const_cast<char*>(shellflag.c_str());
+      literal.args.push_back(const_cast<char*>(cmd.c_str()));
+      literal.args.push_back(nullptr);
+      direct = true;
+    }
   }
-  CheckProcessCall(posix_spawn_file_actions_adddup2(&action, pipefd[1], 1),
-                   "posix_spawn_file_actions_adddup2");
-  CheckProcessCall(posix_spawn_file_actions_addclose(&action, pipefd[1]),
-                   "posix_spawn_file_actions_addclose");
+  const bool discard_stderr = direct && literal.discard_stderr;
+  auto& action = resources.actions;
+  auto prepare_actions = [&](RedirectStderr redirect) {
+    CheckProcessCall(posix_spawn_file_actions_init(&action),
+                     "posix_spawn_file_actions_init");
+    resources.actions_ready = true;
+    CheckProcessCall(posix_spawn_file_actions_addclose(&action, pipefd[0]),
+                     "posix_spawn_file_actions_addclose");
+    if (redirect == RedirectStderr::STDOUT) {
+      CheckProcessCall(posix_spawn_file_actions_adddup2(&action, pipefd[1], 2),
+                       "posix_spawn_file_actions_adddup2");
+    } else if (redirect == RedirectStderr::DEV_NULL) {
+      CheckProcessCall(posix_spawn_file_actions_addopen(&action, 2, "/dev/null",
+                                                        O_WRONLY, 0),
+                       "posix_spawn_file_actions_addopen");
+    }
+    CheckProcessCall(posix_spawn_file_actions_adddup2(&action, pipefd[1], 1),
+                     "posix_spawn_file_actions_adddup2");
+    CheckProcessCall(posix_spawn_file_actions_addclose(&action, pipefd[1]),
+                     "posix_spawn_file_actions_addclose");
+  };
+  prepare_actions(discard_stderr ? RedirectStderr::DEV_NULL : redirect_stderr);
 
   auto& attr = resources.attributes;
   CheckProcessCall(posix_spawnattr_init(&attr), "posix_spawnattr_init");
@@ -400,14 +572,30 @@ int RunCommandImpl(const std::string& shell,
   resources.output_stamp =
       cleanup_output.empty() ? "" : GetOutputStamp(cleanup_output);
   RecordStatCounter("process_launch_attempts");
-  std::string words;
-  std::vector<char*> args;
-  const bool direct = make_level >= 0 && shell == "/bin/sh" &&
-                      shellflag == "-c" && recipe_path.empty() &&
-                      RecursiveArguments(cmd, child_env, &words, &args);
-  char** launch = direct ? args.data() : const_cast<char**>(argv);
-  int err = posix_spawn(&pid, launch[0], &action, &attr, launch,
-                        custom_env ? child_env.data() : environ);
+  char* const* environment = custom_env ? child_env.data() : environ;
+  char** launch = direct ? literal.args.data() : const_cast<char**>(argv);
+  const bool utility = direct && launch[0] != g_flags.executable_path;
+  int err = 0;
+  char* const* utility_env =
+      literal.directory ? literal.directory_env.data() : environment;
+  if (utility &&
+      (!literal.directory || AddChildDirectory(&action, literal.directory)) &&
+      posix_spawnp(&pid, launch[0], &action, &attr, launch, utility_env) == 0) {
+    RecordStatCounter("process_direct_utilities");
+  } else {
+    // If the utility couldn't be launched, preserve shell diagnostics,
+    // 126/127 status and interpreter fallback for scripts without a shebang.
+    if (utility)
+      launch = const_cast<char**>(argv);
+    fallback.reset();
+    if (discard_stderr || literal.directory) {
+      CheckProcessCall(posix_spawn_file_actions_destroy(&action),
+                       "posix_spawn_file_actions_destroy");
+      resources.actions_ready = false;
+      prepare_actions(redirect_stderr);
+    }
+    err = posix_spawn(&pid, launch[0], &action, &attr, launch, environment);
+  }
   if (err != 0) {
     if (err == E2BIG) {
       size_t argument_bytes = 0;
@@ -415,7 +603,6 @@ int RunCommandImpl(const std::string& shell,
         argument_bytes += strlen(*argument) + 1;
       size_t environment_bytes = 0;
       size_t largest_environment_entry = 0;
-      char* const* environment = custom_env ? child_env.data() : environ;
       for (char* const* entry = environment; *entry != nullptr; ++entry) {
         const size_t length = strlen(*entry) + 1;
         environment_bytes += length;
@@ -511,6 +698,14 @@ int RunCommandImpl(const std::string& shell,
     if (unlink(recipe_path.c_str()) != 0)
       CheckProcessCall(errno, "unlink recipe failed");
     recipe_path.clear();
+  }
+
+  if (fallback && status != 0 && !GetBuildSignal()) {
+    // Preserve output already written by the failed command. A literal
+    // echo writes its one argument and newline, and returns success.
+    s->append(*fallback);
+    s->push_back('\n');
+    return 0;
   }
 
   // Shell traps used by older generated graphs cleaned up these four signal

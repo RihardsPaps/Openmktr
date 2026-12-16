@@ -9,15 +9,17 @@ import subprocess
 import tempfile
 import unittest
 
+from graph_features import ALL_FEATURES
+
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
 MODES = (
     ("direct", ()),
-    ("direct-aggressive", ("--graph_optimizations=aggressive",)),
-    ("build-safe", ("build",)),
-    ("build-aggressive", ("build", "--graph_optimizations=aggressive")),
-    ("ninja-safe", ("--ninja", "--regen")),
-    ("ninja-aggressive", ("--ninja", "--regen", "--graph_optimizations=aggressive")),
-    ("raw-aggressive", ("--ninja", "--regen", "--graph_optimizations=aggressive")),
+    ("direct-features", ALL_FEATURES),
+    ("build-default", ("build",)),
+    ("build-features", ("build", *ALL_FEATURES)),
+    ("ninja-default", ("--ninja", "--regen")),
+    ("ninja-features", ("--ninja", "--regen", *ALL_FEATURES)),
+    ("raw-features", ("--ninja", "--regen", *ALL_FEATURES)),
 )
 
 

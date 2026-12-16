@@ -54,7 +54,7 @@ def main():
                     compiler=subprocess.check_output(["clang-19", "--version"], env=env, text=True),
                     ninja=subprocess.check_output(["ninja", "--version"], env=env, text=True),
                     binaries={name: dict(path=str(path), sha256=digest(path)) for name, path in tools.items()},
-                    candidate_settings="safe defaults; no implicitly started monitor",
+                    candidate_settings="default settings with monitor integration disabled",
                     protocol="One descriptive pair per selected scenario, no warmups or confidence claim; user capped the campaign at 20 commands.",
                     configuration="One shared configuration per project, copied before release compilation; configuration commands count toward the cap.",
                     harness_sha256=digest(Path(__file__)), archives={})

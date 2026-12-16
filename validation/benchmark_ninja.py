@@ -39,18 +39,21 @@ def objects(root):
 
 
 def effective_settings(options):
-    profile = "safe"
-    disabled = set()
+    profile = "default"
+    overrides = {}
     for option in options:
-        if option.startswith("--graph_optimizations="):
-            profile = option.split("=", 1)[1]
-        elif option.startswith("--disable_graph_optimization="):
-            disabled.add(option.split("=", 1)[1])
-    features = {feature: profile != "off" and feature not in disabled and
-                (profile == "aggressive" or feature not in ("recursive", "monitor"))
-                for feature in ("evaluation", "pattern_index", "resolution", "includes", "recursive", "compact", "monitor")}
+        flag, _, value = option.partition("=")
+        if flag == "--graph_optimizations":
+            profile = value
+        elif flag in ("--enable_graph_optimization", "--disable_graph_optimization"):
+            overrides[value] = flag == "--enable_graph_optimization"
+    defaults = ("evaluation", "pattern_index", "resolution", "includes", "compact")
+    opt_in = ("recursive", "monitor", "depfiles", "statement_replay", "pinned_recipes")
+    features = {feature: profile != "off" and overrides.get(feature, feature in defaults)
+                for feature in defaults + opt_in}
     return dict(profile=profile, enabled=features,
-                general_state_replay=profile == "aggressive" and features["evaluation"],
+                adaptive_recursive=profile != "off" and "recursive" not in overrides,
+                general_state_replay=features["statement_replay"] and features["evaluation"],
                 monitor_policy="already-running-only")
 
 
@@ -193,7 +196,7 @@ def main():
     if args.monitor and "direct" in args.entrypoints:
         parser.error("--monitor cannot be used with direct execution")
     if args.monitor and not effective_settings(args.candidate_option)["enabled"]["monitor"]:
-        parser.error("--monitor requires candidate aggressive mode with monitoring enabled")
+        parser.error("--monitor requires --candidate-option=--enable_graph_optimization=monitor")
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     if (root / "metadata.json").exists():

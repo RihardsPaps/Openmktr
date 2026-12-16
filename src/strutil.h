@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Support single-pattern exclusion without constructing a pattern list.
+// Expose single-pattern filtering with a literal prefix search.
 // Borrow already normalized rule targets and prerequisite names.
 // Expose reverse access to the last word of an expanded list.
 // Scan bounded words and lines without reading beyond a borrowed view.
@@ -104,6 +106,8 @@ class Pattern {
   // Text functions allow empty stems; implicit rules and pattern-specific
   // variables require at least one character to match '%'.
   bool Match(std::string_view str, size_t minimum_stem_length = 0) const;
+
+  void FilterWords(std::string_view text, std::string* out, bool exclude) const;
 
   std::string_view Stem(std::string_view str) const;
 

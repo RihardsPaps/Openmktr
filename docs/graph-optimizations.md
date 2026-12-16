@@ -1,24 +1,51 @@
 # Ninja graph optimization controls
 
-`omktr build --graph_optimizations=safe` is the default. The `off` profile
-disables the new optimization features. The `aggressive` profile additionally
-considers recursive graph import, general statement replay, and an
-already-running filesystem monitor. All profiles retain dependency validation.
+Direct and Ninja use Default when no profile is specified. You can also
+pass `--graph_optimizations=default` explicitly. For comparison,
+`--graph_optimizations=off` turns off graph optimizations and takes
+precedence over individual switches. Dependency validation remains active.
 
-Use repeatable `--disable_graph_optimization=FEATURE` options for comparisons.
-Features are `evaluation`, `pattern_index`, `resolution`, `includes`, `recursive`, `compact`,
-and `monitor`.
+## Updating existing commands
+
+The old Safe and Aggressive profile names are no longer accepted by the CLI.
+Remove the profile argument from scripts that used Safe. For scripts that
+used Aggressive, select only the features the build needs. For example,
+to try immediate child discovery and compiler depfile inference together, run
+
+```sh
+omktr build --enable_graph_optimization=recursive --enable_graph_optimization=depfiles
+```
+
+Repeat `--enable_graph_optimization=FEATURE` or
+`--disable_graph_optimization=FEATURE` for each choice. The last switch
+for a feature wins, including when overriding an inherited choice.
+The Gentoo manager reads older managed configurations with Default and
+no extra opt-ins. Review the [manager settings](../packaging/gentoo/README.md)
+before saving a migrated configuration.
+
+## Feature settings
+
+| Feature | Default | Purpose |
+| --- | --- | --- |
+| `recursive` | Adaptive | Request immediate eligibility checks when enabled, or always use ordinary recursion when disabled |
+| `monitor` | Off | Consult an already-running Linux monitor |
+| `depfiles` | Off | Infer compiler depfiles for recognized recipes |
+| `statement_replay` | Off | Allow general statement replay when evaluation is enabled |
+| `pinned_recipes` | Off | Allow pinned dispatch under the native build launcher |
+| `evaluation`, `pattern_index`, `resolution`, `includes`, `compact` | On | Enable validated reuse, indexing and compact graph generation |
+
+Experiments with their own `shadow` and `reuse` modes keep their dedicated
+options. Disabling a feature prevents its use even if its experiment is set.
 Pattern-variable indexing remains enabled when evaluation memoization is disabled.
 Evaluation recording checks admission at expression and statement boundaries.
 It stops when a 65,536-lookup window has fewer than approximately five percent
 hits relative to misses, or recorded identity/fingerprint work reaches 128 MiB.
 Ordinary evaluation continues. Enclosing certificates are invalidated and already
 active observation scopes finish normally, including inside one large expansion.
-Disabling a feature takes precedence over the selected profile. Generation
-arguments and the executable identity invalidate graph reuse when settings change.
-Profiles and explicit feature exclusions also reach opaque recursive Openmktr
-children. Child command-line profiles override the inherited profile; inherited
-feature exclusions still apply. The private `KATI_GRAPH_SETTINGS` channel keeps
+
+Changes to generation arguments or executable identity invalidate graph reuse.
+Recursive Openmktr processes inherit settings until explicitly overridden.
+The private `KATI_GRAPH_SETTINGS` channel keeps
 `MAKE` as one executable pathname and avoids adding tool-specific options to
 `MAKEFLAGS`. It is excluded from Make's environment-variable bootstrap and
 reserved against Make export materialization. An unknown transport version
@@ -46,8 +73,8 @@ scoped identities; simple automatic bindings include their current values. Diagn
 visibility restrictions and external effects prevent reuse of enclosing regions.
 Tracing modes retain ordinary evaluation.
 
-Safe mode concentrates reuse on string/list transformations. Aggressive mode
-also replays normalized statement programs for assignments, rules, recipes,
+Default concentrates reuse on string/list transformations.
+Enabling `statement_replay` also allows replay of normalized statement programs for assignments, rules, recipes,
 conditionals, includes, exports, undefine and VPATH. Each program combines an
 owned structural source identity, input binding observations, ordered operand
 expansions and a certificate of the mutations it produces. Replay validates each
@@ -115,15 +142,23 @@ Keep using `omktr build` for its existing build-directory lock.
 
 ## Recursive import
 
-Aggressive mode can import silent standalone `$(MAKE)` invocations with static
+Default initially keeps ordinary recursion. Native `omktr build` tracks
+successful launches of the same eligible generation. After three successes
+it can try import on the next build. The adaptive check looks for at least
+eight independent phony leaves calling distinct directories with
+`$(MAKE) -C child` or `$(MAKE) -C child all`. The launch counter is a hint.
+It cannot authorize an import or bypass normal input validation. Enabling
+`recursive` explicitly requests discovery without waiting for repeated use.
+
+The importer accepts silent standalone `$(MAKE)` invocations with static
 arguments and explicit child graphs. A child process preflights source definitions
 before evaluation. Effectful discovery, generated source includes, implicit rules,
 custom execution constraints and uncertain invocations retain ordinary recursion.
 Child recipes keep their working directories, exported environment and Make level.
 Parent prerequisites gate imported recipes before they can execute.
 
-Ownership is checked before committing imports. Safe ownership checks reject
-ambiguous aliases. Aggressive imports compare canonical paths and existing
+Before committing imports, Openmktr rejects ambiguous ownership by
+comparing canonical paths and existing
 file identities, including hard links. Missing output directories are checked
 through their existing ancestors. A parent forwarding target with one recursive
 prerequisite and a silent no-op recipe can transfer its producer to the child.
@@ -179,7 +214,7 @@ retain the complete script. Observer fast paths keep caller-input checks before
 descriptor duplication. Remote path reads are bounded by page boundaries and
 retain an aligned ptrace fallback.
 
-In Aggressive mode, deferred recipe expansion takes a native admission lock only
+With graph optimizations enabled, deferred recipe expansion takes a native admission lock only
 after prerequisites complete. After expansion, a literal nonrecursive compiler
 command releases the lock and runs under the shared job budget. Dollar or backtick
 shell expansion retains admission because it can select a recursive executable
@@ -189,8 +224,8 @@ recursive recipes. Thus a computed compiler-variable name no longer puts every
 compilation in a serial Ninja pool. Native nested Ninja launchers use separate
 admission files, and standalone Ninja scopes its fallback by graph and launcher
 PID. Held parent leases remain in their recipe helper or runtime evaluator;
-independent child Ninja invocations select their own scope. Safe and Off
-profiles retain conservative scheduling for computed recursive references.
+independent child Ninja invocations select their own scope. The `off` setting
+retains conservative scheduling for computed recursive references.
 Explicit `.NOTPARALLEL` and other execution constraints remain in force.
 Supervisors acquire expansion admission before taking a shared job token and
 transfer the live lease to their evaluator. Waiting expansion helpers therefore
@@ -253,7 +288,7 @@ Run these commands from the build working directory:
 ```sh
 omktr monitor start
 omktr monitor status
-omktr build --graph_optimizations=aggressive
+omktr build --enable_graph_optimization=monitor
 omktr monitor stop
 ```
 
@@ -276,18 +311,18 @@ Run `python tests/graph_optimizations.py` alongside the
 [portable and sanitizer gates](../CONTRIBUTING.md#run-the-portable-checks).
 Coverage includes effects, dynamic evaluation, retained timestamps, corrupt
 caches, include certificates, ownership conflicts, exports, monitor lifecycle
-and output publication. CI runs correctness and snapshot suites in both Safe
-and Aggressive profiles.
+and output publication. CI runs correctness and snapshot suites with Default
+and with the five opt-in switches explicitly enabled.
 
 See [performance results](ninja-performance.md) for completed Linux measurements,
 the separate FFmpeg profile comparison and their qualification limits.
 The [PR 73 follow-up](pr73-followup-performance.md) records ownership-frontier
 and computed-compiler measurements separately, including remaining costs.
-Safe remains the default. Builds never start a monitor implicitly.
+Builds never start a monitor implicitly.
 
 For external comparisons, follow the [campaign guide](../validation/README.md).
-Pass `--candidate-option=--graph_optimizations=aggressive` to
-`validation/benchmark_ninja.py` when selecting that candidate profile.
+Pass, for example, `--candidate-option=--enable_graph_optimization=recursive`
+to `validation/benchmark_ninja.py` when testing immediate import.
 Record the baseline profile and both binary identities as well as the toolchain;
 a comparison between revisions does not isolate the effect of a profile.
 

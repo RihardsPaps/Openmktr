@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
+# Use the toolchain's shared LLVM C++ runtime even when archives are available.
+runtime = dynamic
+include build.ninja

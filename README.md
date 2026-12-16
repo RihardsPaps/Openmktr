@@ -1,4 +1,6 @@
 > FORK MODIFICATION NOTICE (2026)
+> Documented individual feature switches and adaptive recursive import.
+> Documented automatic CPU parallelism and default linking of available LLVM C++ archives.
 > Documented an optional profile-guided build and its training workload.
 > Documented shared job limits for direct recursive builds.
 > Documented checked VPATH provider regeneration and stamp migration.
@@ -83,8 +85,8 @@ The release workflow publishes versioned source ZIPs, Linux x86_64 musl binary
 archives, and SHA-256 checksums to
 [GitHub Releases](https://github.com/RihardsPaps/Openmktr/releases).
 Binary archives include licenses, notices, and a link to their corresponding
-source. They require compatible musl and LLVM libc++ runtime libraries;
-consult `README.txt` and `runtime-dependencies.txt` inside the archive.
+source. They require compatible musl and the listed shared libraries.
+Consult `README.txt` and `runtime-dependencies.txt` inside the archive.
 Other platforms remain best effort.
 
 Release packaging and qualification are defined in the [release workflow](.github/workflows/release.yml).
@@ -99,8 +101,8 @@ On Chimera Linux, install the toolchain packages and build from the repository
 root:
 
 ```sh
-apk add clang ninja python
-ninja -f build.ninja -j4 omktr
+apk add clang ninja python llvm23-runtimes-devel-static
+ninja omktr
 ./omktr --version
 ```
 
@@ -115,6 +117,19 @@ dependency.
 The checked-in [build graph](build.ninja) uses C++17, Clang++, libc++, LLVM's
 lld linker, and ThinLTO. Ninja's `deps = gcc` setting names a compiler depfile
 format; it does not invoke GCC.
+
+### LLVM runtime linking
+
+The standard build embeds libc++ and libc++abi when Clang can link the matching
+archives. This reduces startup work on short and recursive invocations at the
+cost of a larger executable. On Chimera with LLVM 23 the archives come from
+`llvm23-runtimes-devel-static`. Without them the build uses shared libraries.
+Clang's `-static-libstdc++` option applies to the selected `-stdlib=libc++`
+runtime. The system C library remains dynamic.
+
+Use `ninja -f dynamic.ninja omktr` to require the shared C++ runtime or
+`ninja -f local.ninja omktr` to require the archives. To recheck after installing
+or updating the libraries, run `ninja -t clean omktr` followed by `ninja omktr`.
 
 ### Optional profile-guided build
 
@@ -219,7 +234,7 @@ Ninja should report that there is no work to do. The demo remains in
 | Makefile evaluation | Reads and evaluates Makefiles on each invocation. | Evaluates Makefiles when generating the graph. |
 | Recipe scheduling | Openmktr schedules work under its job limit. | Ninja schedules the generated edges. |
 | Exported variables | Captured at recipe boundaries. | Recorded during generation and restored by generated recipes. |
-| Recursive builds | Child Openmktr processes read their own Makefiles. | Recursive commands normally remain recipes; Aggressive can import eligible static child graphs. |
+| Recursive builds | Child Openmktr processes read their own Makefiles. | Default can import eligible static child graphs on repeated builds. |
 | Input changes | Handled on the next Openmktr invocation. | Checked automatically by `omktr build`; legacy launchers need an explicit regeneration check. |
 
 Use direct execution to start evaluating an existing project, especially when
@@ -287,8 +302,12 @@ working directory used for generation.
 
 ## Everyday usage
 
-Direct execution uses one job unless `-jN`, inherited Make flags, or `KATI_JOBS`
-selects another limit. Ordinary recipes print their expanded commands; Makefile
+Direct execution and `omktr build` default to one job per CPU available to
+the process. Openmktr checks CPU affinity first and falls back to the online
+CPU count. An explicit `-jN` overrides an inherited `MAKEFLAGS` job count,
+which takes precedence over `KATI_JOBS`. Use `-j1` for serial execution.
+
+Ordinary recipes print their expanded commands. Makefile
 `@` prefixes and `-s` suppress them. Set `KATI_VERBOSE=0` to opt into compact
 `BUILD` progress messages, or use `V=1` to print commands in that display mode.
 Ninja retains its own progress display and launcher job controls.
@@ -358,21 +377,33 @@ This manager configures Gentoo Portage integration. Installing it activates no
 packages automatically. See the [Gentoo guide](packaging/gentoo/README.md#interactive-and-scripted-manager)
 for installation, settings, authentication and recovery.
 
-### Graph optimization profiles
+### Default graph optimizations
 
-Safe is the default profile. Aggressive additionally enables eligible statement
-replay, recursive graph import and use of an already-running filesystem monitor.
-Try it explicitly with:
+Both `omktr` (Direct) and `omktr build` (Ninja) use **Default** without
+extra flags. Start with Direct for a one-off build. For frequent incremental
+builds, compare both on your own targets. See the
+[six-project GNU Make comparison](docs/ninja-performance.md#default-on-six-projects).
+
+In Ninja mode, Openmktr can import independent recursive Makefiles after
+three successful builds of the same eligible graph. This requires at least
+eight child directories. Each child must pass discovery, ownership and
+dependency checks. To request discovery on the first build, run
 
 ```sh
-omktr build --graph_optimizations=aggressive -j8 all
+omktr build --enable_graph_optimization=recursive
 ```
 
-Performance depends on the workload. The measured Aggressive candidate improved
-Linux no-op and single-source builds against a historical binary, while the
-separate same-binary FFmpeg profile comparison regressed. See the
-[performance results](docs/ninja-performance.md) and
-[optimization controls](docs/graph-optimizations.md) before choosing a profile.
+To keep recursive commands as ordinary recipes, run
+
+```sh
+omktr build --disable_graph_optimization=recursive
+```
+
+The filesystem monitor, compiler depfile inference, general statement replay
+and pinned recipe dispatch are separate opt-ins. When updating an older
+script, remove the profile argument and select any features you need.
+See the [migration guide](docs/graph-optimizations.md#updating-existing-commands)
+and [LLVM and U-Boot configuration examples](docs/incremental-generators.md).
 
 ### Common options
 
@@ -380,7 +411,7 @@ separate same-binary FFmpeg profile comparison regressed. See the
 | --- | --- |
 | `-f FILE` | Read a Makefile; `-f -` reads standard input. |
 | `-C DIR` | Change the working directory before processing the build. |
-| `-jN` | Set direct or `omktr build` concurrency; for legacy Ninja builds, pass it to the launcher. |
+| `-jN` | Override the automatic job count. For legacy Ninja builds, pass it to the launcher. |
 | `-lN` | Delay additional recipes while load average is at least N; one recipe can always progress. Zero serializes; bare `-l` clears the limit. |
 | `-k` | Continue independent work after recipe failures. |
 | `-n` | Print ordinary recipes without executing them. Recursive Make commands and recipes marked `+` can still run. |
@@ -391,7 +422,8 @@ separate same-binary FFmpeg profile comparison regressed. See the
 | `--regen` | Check recorded inputs before reusing a generated graph. |
 | `--recursive_cache` | Cache validated no-op decisions for eligible recursive children. |
 | `--regen_debug` | Enable diagnostics for regeneration checks. |
-| `--graph_optimizations=PROFILE` | Select `off`, default `safe`, or opt-in `aggressive` graph optimizations. |
+| `--graph_optimizations=PROFILE` | Select `default` or turn off graph optimizations with `off`. |
+| `--enable_graph_optimization=FEATURE` | Enable one feature. Repeat for additional features. |
 | `--disable_graph_optimization=FEATURE` | Disable one optimization for controlled comparisons; repeatable. |
 | `--explain TARGET` | Explain resolved rules and Make freshness without running recipes. |
 | `--strict-compat` | Reject known constructs whose behavior cannot be preserved in the selected mode. |
@@ -417,7 +449,7 @@ generated-include certificates, selective recursive import, compact rules,
 current behavior and links to measured performance results.
 
 Experimental [graph reuse controls](docs/idea01-orchestration/CURRENT.md)
-are disabled by default, including under the aggressive profile.
+require explicit activation.
 [Resolved subgraphs](docs/resolved-subgraphs.md) can reuse dependency
 decisions alongside prepared recipes and Ninja output fragments.
 [Graph capsules](docs/terminal-graph-capsules.md) combine these steps for
@@ -441,11 +473,11 @@ flowchart LR
 See the [source layout](CONTRIBUTING.md#find-the-implementation) for implementation entry points.
 
 Recursive recipes using `$(MAKE)` invoke Openmktr through its executable path.
-Direct builds with `-jN` and more than one job share a FIFO jobserver across
+Direct builds with more than one job share a FIFO jobserver across
 subdirectories. Each recursive shell lends its slot to its child. If Openmktr
 cannot create a FIFO in the temporary directory or use an inherited one,
 it serializes sibling recursive commands to keep concurrency bounded.
-Opaque child builds evaluate their own Makefiles at execution time. Aggressive mode can import eligible static child graphs (see the optimization guide). In Ninja mode,
+Opaque child builds evaluate their own Makefiles at execution time. Default can import eligible static child graphs after repeated builds (see the optimization guide). In Ninja mode,
 the generated launcher supplies the shared Openmktr jobserver for those children.
 
 For repeated recursive builds, opt into conservative child no-op caching:

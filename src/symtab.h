@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Enumerate already materialized global bindings for recipe snapshots.
 // Allow the active traversal set to release individual symbols.
 // Read already-known symbols during private dependency selection probes.
 // Inspect already materialized global bindings without restoring lazy programs.
@@ -66,6 +67,7 @@ class Symbol {
 
   Var* PeekGlobalVar() const;
   Var* PeekMaterializedGlobalVar() const;
+  static bool MaterializedGlobals(std::vector<Symbol>* names);
   Var* GetGlobalVar() const;
   void SetGlobalVar(Var* v,
                     bool is_override = false,

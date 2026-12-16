@@ -34,6 +34,8 @@ struct KbuildDependencyIndex {
 bool StaticImportSources(std::vector<std::string>* files);
 bool ResolveImportedCommandEnvironment(Command* command);
 bool ParseImportCommand(const Command& command, std::vector<std::string>* argv);
+bool WarmRecursiveFanout(std::string_view generation, std::string_view key);
+void RecordRecursiveBuild(std::string_view generation);
 int GenerateImportedGraph(const Command& command,
                           const std::vector<std::string>& argv,
                           const std::string& directory,

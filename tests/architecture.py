@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+from graph_features import graph_flags
+
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
 
 
@@ -57,7 +59,7 @@ class Architecture(unittest.TestCase):
 
     def test_recursive_stamp_updates_reach_archive_before_sibling_builds(self):
         root = self.root
-        for profile in ("off", "aggressive"):
+        for profile in ("off", "features"):
             for mode in ("direct", "build", "launcher", "raw"):
                 for jobs in (1, 8):
                     with self.subTest(profile=profile, mode=mode, jobs=jobs):
@@ -90,7 +92,7 @@ class Architecture(unittest.TestCase):
                             " Path('shared.a').write_text(Path('second.stamp.os').read_text())\n"
                             " with open('writes', 'a') as f: f.write(sys.argv[1] + '\\n')\n"
                             "finally:\n lock.rmdir()\n")
-                        options = ["--graph_optimizations=" + profile, f"-j{jobs}", "all"]
+                        options = [*graph_flags(profile), f"-j{jobs}", "all"]
                         if mode in ("launcher", "raw"):
                             self.run_tool("--ninja", *options)
                             command = (["sh", "ninja.sh"] if mode == "launcher"

@@ -1,4 +1,5 @@
 // Fork change (2026): always check persisted cache data on read.
+// Sync independent object payloads concurrently before sealing a large batch.
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "fileutil.h"
+#include "flags.h"
 #include "jobserver.h"
 #include "log.h"
 #include "process.h"
@@ -34,17 +36,23 @@ constexpr size_t kMaxGraphCacheFileSize = kMaxGraphPayloadSize + 128;
 struct ObjectPublication {
   GraphObjectBatch* batch = nullptr;
 };
-void SyncObjectPath(const std::string& path, bool directory) {
+enum class SyncResult { Done, NoDescriptor, Error };
+SyncResult TrySyncObjectPath(const std::string& path, bool directory) {
   int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
                                   (directory ? O_DIRECTORY : 0));
+  if (fd < 0)
+    return errno == EMFILE || errno == ENFILE ? SyncResult::NoDescriptor
+                                              : SyncResult::Error;
   struct stat metadata;
   const bool synced =
-      fd >= 0 && fstat(fd, &metadata) == 0 &&
+      fstat(fd, &metadata) == 0 &&
       (directory ? S_ISDIR(metadata.st_mode) : S_ISREG(metadata.st_mode)) &&
       fsync(fd) == 0;
-  if (fd >= 0)
-    close(fd);
-  if (!synced)
+  close(fd);
+  return synced ? SyncResult::Done : SyncResult::Error;
+}
+void SyncObjectPath(const std::string& path, bool directory) {
+  if (TrySyncObjectPath(path, directory) != SyncResult::Done)
     ERROR("cannot sync immutable graph object: %s", path.c_str());
 }
 std::string ObjectParent(const std::string& path) {
@@ -346,12 +354,14 @@ namespace {
 size_t WriteFrame(int fd,
                   const std::string_view* pieces,
                   size_t count,
-                  GraphCacheIo* io) {
-  uint64_t hash = kGraphHashSeed;
+                  GraphCacheIo* io,
+                  const uint64_t* checksum = nullptr) {
+  uint64_t hash = checksum ? *checksum : kGraphHashSeed;
   size_t length = 0;
   for (size_t i = 0; i < count; ++i) {
     length += pieces[i].size();
-    hash = ExtendGraphHash(pieces[i], hash);
+    if (!checksum)
+      hash = ExtendGraphHash(pieces[i], hash);
   }
   if (io)
     io->checksum_bytes += length;
@@ -467,8 +477,31 @@ void GraphObjectBatch::Flush() {
   // All writes precede all barriers, letting the filesystem coalesce them.
   // Unsealed existing objects are included: another writer may just have
   // linked one, or abandoned a batch before making its objects durable.
+  const bool parallel =
+      sync_payloads_ && paths_.size() >= 64 && g_flags.num_jobs > 1;
+  if (parallel) {
+    // Join every file barrier before syncing any parent directory. Workers
+    // only use private descriptors. Report failures on the session thread.
+    std::vector<const std::string*> files;
+    files.reserve(paths_.size());
+    for (const auto& path : paths_)
+      files.push_back(&path);
+    RecordStatCounter("generation.parallel_object_syncs", files.size());
+    std::vector<SyncResult> synced(files.size(), SyncResult::Error);
+    VisitFileBatches(files.size(), 1, std::min(8, g_flags.num_jobs),
+                     [&](size_t begin, size_t end) {
+                       for (size_t i = begin; i < end; ++i)
+                         synced[i] = TrySyncObjectPath(*files[i], false);
+                     });
+    for (size_t i = 0; i < files.size(); ++i) {
+      if (synced[i] == SyncResult::Error)
+        ERROR("cannot sync immutable graph object: %s", files[i]->c_str());
+      if (synced[i] == SyncResult::NoDescriptor)
+        SyncObjectPath(*files[i], false);
+    }
+  }
   for (const auto& path : paths_) {
-    if (sync_payloads_)
+    if (sync_payloads_ && !parallel)
       SyncObjectPath(path, false);
     directories_.insert(ObjectParent(path));
   }
@@ -501,7 +534,7 @@ void SyncGraphObjectDirectory(const std::string& path) {
 std::string PublishRepeatedGraphObject(const std::string& prefix,
                                        std::string_view payload) {
   if (payload.size() > 64 * 1024)
-    return PublishGraphObject(prefix + GraphDigest(payload), payload);
+    return PublishHashedGraphObject(prefix, payload);
 
   struct Encoding {
     std::string digest, frame;
@@ -525,9 +558,10 @@ std::string PublishRepeatedGraphObject(const std::string& prefix,
   return PublishGraphObject(prefix + last.digest, last.frame, true);
 }
 
-std::string PublishGraphObject(const std::string& base,
-                               std::string_view payload,
-                               bool raw) {
+static std::string PublishObject(const std::string& base,
+                                 std::string_view payload,
+                                 bool raw,
+                                 const uint64_t* checksum) {
   std::string temporary;
   auto finish = [&](const std::string& path, bool sealed = false) {
     SyncPublishedGraphObject(path, sealed);
@@ -565,7 +599,7 @@ std::string PublishGraphObject(const std::string& base,
       if (fd < 0)
         break;
       bool written = raw ? WriteGraphBytes(fd, payload)
-                         : WriteGraphCacheFrame(fd, payload) != 0;
+                         : WriteFrame(fd, &payload, 1, nullptr, checksum) != 0;
       if (close(fd) != 0)
         written = false;
       if (!written)
@@ -587,6 +621,21 @@ std::string PublishGraphObject(const std::string& base,
     unlink(temporary.c_str());
   ERROR("cannot publish immutable graph object: %s", base.c_str());
   return {};
+}
+
+std::string PublishGraphObject(const std::string& base,
+                               std::string_view payload,
+                               bool raw) {
+  return PublishObject(base, payload, raw, nullptr);
+}
+
+std::string PublishHashedGraphObject(const std::string& prefix,
+                                     std::string_view payload) {
+  // Name and frame use precisely the same bytes. Never trust a caller's
+  // filename as a checksum or skip checking an existing object's contents.
+  const uint64_t checksum = GraphHash(payload);
+  return PublishObject(prefix + std::to_string(checksum), payload, false,
+                       &checksum);
 }
 
 int WriteIfChanged(int argc, char** argv) {

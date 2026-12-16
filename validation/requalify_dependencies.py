@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--campaign", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, required=True)
-    parser.add_argument("--baseline-profile", choices=("safe", "legacy"), default="safe")
+    parser.add_argument("--baseline-profile", choices=("off", "default", "legacy"), default="off")
     parser.add_argument("--baseline-revision")
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--ledger", type=Path, required=True)
@@ -60,7 +60,7 @@ def main():
     sources = {p: old / "sources" / releases[p]["directory"] for p in projects}
     snapshots = {p: source_manifest(s) for p, s in sources.items()}
     metadata = dict(protocol="one discarded warmup pair; seven alternating measured pairs",
-                    cases=cases, baseline_profile=args.baseline_profile, candidate_profile="aggressive",
+                    cases=cases, baseline_profile=args.baseline_profile, candidate_profile="default",
                     baseline_revision=args.baseline_revision,
                     binaries={v: digest(t) for v, t in tools.items()}, environment=env,
                     harness_sha256=digest(Path(__file__)), prior_campaign=str(old),
@@ -111,7 +111,7 @@ def main():
                       full_promotion_performance_gate_passed=(status == "completed" and selected and
                                                             len(summary) == 12 and
                                                             not any((source_changes or {}).values())),
-                      default_profile="safe; complete promotion and correctness gates required")
+                      default_profile="default")
         temporary = root / "report.tmp"
         temporary.write_text(json.dumps(result, indent=2) + "\n")
         temporary.replace(root / "report.json")
@@ -135,8 +135,8 @@ def main():
                         try:
                             if scenario == "source":
                                 os.utime(changed_source, None)
-                            profile = (["--graph_optimizations=aggressive"] if variant == "candidate" else
-                                       ["--graph_optimizations=safe"] if args.baseline_profile == "safe" else [])
+                            profile = (["--graph_optimizations=" + args.baseline_profile]
+                                       if variant == "baseline" and args.baseline_profile != "legacy" else [])
                             phase = execute([str(tools[variant]), "build", f"-j{jobs}", *profile,
                                              *common(project), "all"], build,
                                             f"followup {project} j{jobs} s{sample} {variant} {scenario}")

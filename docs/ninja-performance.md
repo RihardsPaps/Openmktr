@@ -1,8 +1,55 @@
 # Build performance and qualification
 
-Openmktr has measured improvements in incremental build overhead. Safe remains
-the default graph profile: the completed comparisons do not establish a general
-Aggressive-mode speedup or satisfy the full profile-promotion gate.
+## Default on six projects
+
+On 16 December 2026, Direct had a lower median unchanged build time than
+GNU Make on all six targets. Ninja led on five. SQLite was the exception.
+The Direct difference on SQLite was small, with 29 wins in 51 pairs.
+
+| Target | GNU Make | Direct | Ninja |
+| --- | ---: | ---: | ---: |
+| SQLite 3.53.4, CLI and static library | 1.035 ms | 1.007 ms | 1.573 ms |
+| LLVM 19.1.7, `llvm-config` | 173.4 ms | 167.1 ms | 166.7 ms |
+| U-Boot 2025.01, `qemu_arm64` | 638.5 ms | 622.2 ms | 626.9 ms |
+| GNU binutils 2.44, configured `all` | 319.6 ms | 254.0 ms | 244.0 ms |
+| OpenWrt 25.12.5, `tools/zlib/compile` | 1.779 s | 1.600 s | 1.620 s |
+| LibreOffice 25.2.7.2, SAL module | 5.598 s | 2.013 s | 0.183 s |
+
+The [complete table](../validation/benchmark-results/default-2026-12-16.csv)
+covers first builds from configured trees, unchanged builds, missing-output
+repairs, source and header timestamp changes, and an unchanged follow-up
+after each change. Direct was faster in 34 of 42 comparisons and Ninja in
+30 of 42, counting small differences. With a 3% margin, Direct was faster
+in 24 and slower in two. Ninja was faster in 21 and slower in eight.
+
+First-use and incremental costs differ. For example, building SAL for the
+first time took 9.25 s in Direct, 16.28 s in GNU Make and 18.10 s in Ninja
+including graph conversion. A separate update of a prebuilt full LibreOffice
+tree took 8.29 s, 10.19 s and 34.58 s respectively. On that tree, unchanged
+medians were 3.86 s, 4.49 s and 1.64 s. The full-tree measurements exclude
+the original compilation and are outside the table.
+
+All three executors produced matching hashes for the selected outputs and
+passed the 18 project smoke tests. Direct recopied an unchanged OpenWrt
+archive on one follow-up. Three additional cycles per tool did not reproduce
+that copy. The primary results retain the original observation. The separate
+[LLVM and U-Boot configurations](incremental-generators.md) are excluded.
+
+### Measurement conditions
+
+The runs used 32 jobs on a Core i9-14900KF with local WSL2 storage, Ubuntu
+24.04, GNU Make 4.4.1 and Ninja 1.13.2. Both Openmktr executors used the same
+Chimera Clang 23.1.7 executable and [Default settings](graph-optimizations.md).
+Tools ran one at a time in rotating order on isolated copies of the same
+configured trees, with compiler caching disabled. Timings include process
+startup and execution. Unchanged times are medians of seven runs after two
+warmups, or 51 runs for SQLite. Repair times are medians of three runs.
+Other entries are single observations and can vary between runs.
+
+## Earlier releases
+
+The Safe and Aggressive labels in the historical reports below refer to
+the binaries tested at the time.
 
 The repeated Linux and FFmpeg comparisons below were recorded on 27–28 October
 2026, not new tests of every subsequent commit. Configuration, artifact and

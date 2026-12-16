@@ -9,10 +9,12 @@ import subprocess
 import tempfile
 import unittest
 
+from graph_features import graph_flags
+
 
 BINARY = Path(os.environ.get(
     "OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
-MODES = ("direct", "build-off", "build-safe", "build-aggressive",
+MODES = ("direct", "build-off", "build-default", "build-features",
          "launcher", "raw")
 
 
@@ -25,8 +27,8 @@ class ShellExportRegeneration(unittest.TestCase):
     def invoke(self, root, mode, extra_environment=None):
         common = [str(BINARY), "-f", "Makefile", "all"]
         if mode.startswith("build-"):
-            commands = [[str(BINARY), "build", "--graph_optimizations=" +
-                         mode.removeprefix("build-"), "-f", "Makefile", "all"]]
+            commands = [[str(BINARY), "build", *graph_flags(mode.removeprefix("build-")),
+                         "-f", "Makefile", "all"]]
         elif mode == "direct":
             commands = [common]
         else:

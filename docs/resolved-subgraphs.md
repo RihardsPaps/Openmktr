@@ -14,7 +14,7 @@ same commands after changing a recipe or prerequisite. The example omits
 `--regen` so each invocation enters conversion.
 
 ```sh
-omktr --ninja --graph_optimizations=safe --resolved_subgraphs=reuse \
+omktr --ninja --graph_optimizations=default --resolved_subgraphs=reuse \
   --stats_json=stats.jsonl -f Makefile all
 sh ./ninja.sh -j4
 ```

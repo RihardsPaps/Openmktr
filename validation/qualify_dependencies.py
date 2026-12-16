@@ -86,7 +86,7 @@ def main():
     metadata = dict(protocol="one discarded warmup pair; seven alternating measured pairs",
                     limit=200, previously_used=budget.used, tool_sha256=digest(tool),
                     harness_sha256=digest(Path(__file__)), manifest_sha256=digest(args.manifest),
-                    baseline_profile="safe", candidate_profile="aggressive",
+                    baseline_profile="off", candidate_profile="default",
                     image=os.environ.get("OMKTR_BENCHMARK_IMAGE_ID"), environment=env,
                     affinity=sorted(os.sched_getaffinity(0)), platform=list(os.uname()),
                     versions={name: subprocess.check_output([name, "--version"], text=True)
@@ -122,7 +122,7 @@ def main():
                              "--ld=clang", "--disable-autodetect", "--disable-doc", "--disable-debug"]
                 config_names[project] = ("config.h", "config_components.h")
             else:
-                configure = [str(tool), "--graph_optimizations=safe", *common(project), "defconfig"]
+                configure = [str(tool), *common(project), "defconfig"]
                 config_names[project] = (".config",)
             execute(configure, template, project + " shared configuration")
         for project in ("ffmpeg", "linux"):
@@ -137,7 +137,7 @@ def main():
                     expected = {}
                     order = ("baseline", "candidate") if sample % 2 == 0 else ("candidate", "baseline")
                     for variant in order:
-                        profile = "safe" if variant == "baseline" else "aggressive"
+                        profile = ["--graph_optimizations=off"] if variant == "baseline" else []
                         build = root / f"{project}-j{jobs}-s{sample}-{variant}"
                         shutil.copytree(template, build, symlinks=True)
                         for scenario in ("clean", "noop", "source"):
@@ -147,7 +147,7 @@ def main():
                                 if scenario == "source":
                                     os.utime(changed_source, None)
                                 phase = execute([str(tool), "build", "-j" + str(jobs),
-                                                 "--graph_optimizations=" + profile,
+                                                 *profile,
                                                  *common(project), "all"], build,
                                                 f"{project} j{jobs} s{sample} {variant} {scenario}")
                             finally:
@@ -200,7 +200,7 @@ def main():
         report = dict(metadata=metadata, consumed_commands=budget.used, failures=failures,
                       source_changes=changes, summary=summary, direct=direct,
                       performance_gate_passed=passed,
-                      default_promotion="eligible only after core correctness gates" if passed else "retain safe")
+                      default_profile="default")
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         budget.close()
         if any(changes.values()):

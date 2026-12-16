@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Allow the build supervisor to validate stamps without replaying effects.
 // Expose checked VPATH regeneration proof collection and publication.
 // Fork modifications are covered by MPL-2.0; upstream terms remain below.
 // Copyright 2016 Google Inc. All rights reserved
@@ -24,6 +25,7 @@
 
 struct ObservationBlock;
 bool NeedsRegen(double start_time, const std::string& orig_args);
+bool ReuseSimpleStamp(double start_time, const std::string& orig_args);
 
 // Record the exact probes used by ordinary VPATH selection. Unknown errors or
 // exhausted bounds mark the proof incomplete and force future evaluation.

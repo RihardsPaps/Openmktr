@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from graph_features import ALL_FEATURES
+
 BINARY = Path(os.environ.get('OMKTR_BINARY', Path(__file__).resolve().parents[1] / 'omktr')).resolve()
 
 def cache_fields(data):
@@ -54,7 +56,7 @@ class ResolvedSubgraphs(unittest.TestCase):
     def generate(self, mode='reuse', extra=()):
         self.sequence += 1
         stats = self.root / f'stats-{self.sequence}.jsonl'
-        self.command([BINARY, '--ninja', '--graph_optimizations=aggressive',
+        self.command([BINARY, '--ninja', *ALL_FEATURES,
                       f'--resolved_subgraphs={mode}', f'--stats_json={stats}', *extra])
         records = [json.loads(x) for x in stats.read_text().splitlines()]
         self.counters = {k: v for r in records for k, v in r['counters'].items()}
@@ -319,7 +321,7 @@ class ResolvedSubgraphs(unittest.TestCase):
                 env = dict(os.environ, LD_PRELOAD=str(library),
                            OMKTR_TEST_GENERATION_FAULT=phase,
                            OMKTR_TEST_FAULT_MARKER=str(marker))
-                failed = subprocess.run([str(BINARY), '--ninja', '--graph_optimizations=aggressive',
+                failed = subprocess.run([str(BINARY), '--ninja', *ALL_FEATURES,
                                          '--resolved_subgraphs=reuse'], cwd=self.root, env=env,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout)
@@ -496,7 +498,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         (self.root / 'Child').write_text('all:\n\t@printf "%s" "$(EXPORTED)" > child\n')
         self.write('export EXPORTED = yes\n.PHONY: all\nall:\n\t@$(MAKE) -f Child\n')
         for mode in ['off', 'reuse']:
-            self.command([BINARY, '--graph_optimizations=aggressive',
+            self.command([BINARY, *ALL_FEATURES,
                           f'--resolved_subgraphs={mode}', '-j4'])
             self.assertEqual((self.root / 'child').read_text(), 'yes')
         self.generate()
@@ -555,7 +557,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         previous = pointer.resolve()
         previous_bytes = previous.read_bytes()
         self.write(self.text.replace('INNER = old', 'INNER = new'))
-        limited = subprocess.run([str(BINARY), '--ninja', '--graph_optimizations=aggressive',
+        limited = subprocess.run([str(BINARY), '--ninja', *ALL_FEATURES,
                                   '--resolved_subgraphs=reuse', *extra], cwd=self.root,
                                  preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024)),
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)

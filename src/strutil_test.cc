@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Exercise every position in a scan batch and bounded tails.
+// Check single-pattern filters and exclusions against bounded word iteration.
 // Cover borrowed, normalized and deferred Make rule names.
 // Compare reverse word lookup with bounded forward iteration.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -59,6 +61,51 @@ void TestWordScanner() {
     for (auto word : words)
       last = word;
     ASSERT_EQ(words.Last(), last);
+  }
+}
+
+void TestBatchedScans() {
+  const std::string tail(40, 'x');
+  for (size_t n = 1; n <= 48; ++n) {
+    const std::string prefix(n, 'a');
+    for (char separator : {' ', '\t', '\n', '\v', '\f', '\r', '\0'}) {
+      const std::string input = prefix + separator + tail;
+      std::vector<std::string_view> words;
+      WordScanner(input).Split(&words);
+      assert(words.size() == 2);
+      ASSERT_EQ(words[0], prefix);
+      ASSERT_EQ(words[1], tail);
+    }
+    const std::string rule = prefix + "(=){:}\\=|" + tail;
+    ASSERT_EQ(FindOutsideParen(rule, '='), std::string_view::npos);
+    ASSERT_EQ(FindTwoOutsideParen(rule, '=', '|'), n + 8);
+    ASSERT_EQ(FindThreeOutsideParen(rule, '=', ':', '|'), n + 8);
+    size_t lines = 0;
+    ASSERT_EQ(FindEndOfLine(prefix + "\\\r\nfoo\n" + tail, 0, &lines), n + 6);
+    ASSERT_EQ(lines, 2);
+  }
+}
+
+void TestFilterWords() {
+  // Test every cutoff, including inside a match and at a NUL boundary.
+  constexpr char input[] =
+      "01234567890123 sal:one 01234567890123 sal:first "
+      "xsal:two\tssal:three\nsal:\vsal:one\0sal:two\0\0 sal:final";
+  for (auto pat : {"sal:%", "sal:one", "sa%e", "sa%%", "s%", "%one", "%", ""}) {
+    Pattern pattern(pat);
+    for (size_t n = 0; n <= sizeof(input); ++n) {
+      std::string_view text(input, n);
+      for (bool exclude : {false, true}) {
+        std::string expected, actual;
+        WordWriter writer(&expected);
+        for (auto word : WordScanner(text)) {
+          if (pattern.Match(word) != exclude)
+            writer.Write(word);
+        }
+        pattern.FilterWords(text, &actual, exclude);
+        ASSERT_EQ(actual, expected);
+      }
+    }
   }
 }
 
@@ -266,6 +313,10 @@ void TestWordScannerInvalidAccess() {
 void TestFindEndOfLineInvalidAccess() {
   size_t lf_cnt = 0;
   ASSERT_EQ(FindEndOfLine(CreateProtectedString("a\\"), 0, &lf_cnt), 2);
+  const auto tail = CreateProtectedString("0123456789012345678901234567890");
+  ASSERT_EQ(FindEndOfLine(tail, 0, &lf_cnt), 31);
+  ASSERT_EQ(FindOutsideParen(tail, '='), std::string_view::npos);
+  ASSERT_EQ((*WordScanner(tail).begin()).size(), 31);
 }
 
 void TestConcatDir() {
@@ -310,6 +361,8 @@ void TestCommandSubstitution() {
 int main() {
   BuildSession session;
   TestWordScanner();
+  TestBatchedScans();
+  TestFilterWords();
   TestHasPrefix();
   TestHasSuffix();
   TestTrimPrefix();

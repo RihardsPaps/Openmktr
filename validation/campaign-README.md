@@ -1,7 +1,12 @@
-# Aggressive performance campaign
+# Default performance campaign
 
-This external campaign compares the ordinary `omktr build
---graph_optimizations=aggressive` command with GNU Make 4.4.1 on the user's PC.
+This external campaign compares `omktr build` at its default settings
+against GNU Make 4.4.1 on the user's PC. Leave `candidate_options` empty.
+For separate feature comparisons, use `benchmark_ninja.py` and repeat
+`--candidate-option=--enable_graph_optimization=FEATURE` or
+`--candidate-option=--disable_graph_optimization=FEATURE`. The `--monitor`
+test also needs `--candidate-option=--enable_graph_optimization=monitor`.
+
 GNU prerequisites remain outside the portable project build/test gate. No NAS
 access is permitted. The six release identities come from
 `dependency-campaign.json`; their archive hashes are checked before extraction.
