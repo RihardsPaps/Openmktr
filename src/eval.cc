@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse small filter results only after evaluating both arguments normally.
+// Keep diagnostics and usage tracking when borrowing a simple variable.
+// Query the evaluating thread's stack bounds only for stack diagnostics.
 // Reuse prerequisite symbols for matching dependency declarations.
 // Preserve empty append semantics in command-line and target-specific scopes.
 // Intern ordinary rule targets directly from their expanded text.
@@ -246,18 +249,22 @@ Evaluator::Evaluator()
       export_all_sym_(Intern(".EXPORT_ALL_VARIABLES")),
       is_posix_(false),
       export_error_(false) {
+  // Stack sampling is diagnostic only. On musl, finding the main thread's
+  // stack bounds can probe the mapping one page at a time on every submake.
+  if (g_flags.enable_stat_logs) {
 #if defined(__APPLE__)
-  stack_size_ = pthread_get_stacksize_np(pthread_self());
-  stack_addr_ = (char*)pthread_get_stackaddr_np(pthread_self()) - stack_size_;
+    stack_size_ = pthread_get_stacksize_np(pthread_self());
+    stack_addr_ = (char*)pthread_get_stackaddr_np(pthread_self()) - stack_size_;
 #else
-  pthread_attr_t attr;
-  CHECK(pthread_getattr_np(pthread_self(), &attr) == 0);
-  CHECK(pthread_attr_getstack(&attr, &stack_addr_, &stack_size_) == 0);
-  CHECK(pthread_attr_destroy(&attr) == 0);
+    pthread_attr_t attr;
+    CHECK(pthread_getattr_np(pthread_self(), &attr) == 0);
+    CHECK(pthread_attr_getstack(&attr, &stack_addr_, &stack_size_) == 0);
+    CHECK(pthread_attr_destroy(&attr) == 0);
 #endif
 
-  lowest_stack_ = (char*)stack_addr_ + stack_size_;
-  LOG_STAT("Stack size: %zd bytes", stack_size_);
+    lowest_stack_ = (char*)stack_addr_ + stack_size_;
+    LOG_STAT("Stack size: %zd bytes", stack_size_);
+  }
 
   stack_.push_back(new Frame(FrameType::ROOT, nullptr, Loc(), "*root*"));
 
@@ -1404,7 +1411,9 @@ void Evaluator::TraceVariableAssign(Symbol& name, Var* var) {
           "    }");
 }
 
-void Evaluator::EvalReference(Symbol name, std::string* out) {
+std::string_view Evaluator::EvalReference(Symbol name,
+                                          std::string* out,
+                                          uint64_t* borrowed_revision) {
   Var* var = LookupVar(name);
   const size_t index = name.val();
   if (index >= symbols_for_eval_.size())
@@ -1413,9 +1422,48 @@ void Evaluator::EvalReference(Symbol name, std::string* out) {
     var->SetSelfReferential();
   symbols_for_eval_[index] = true;
   var->Used(this, name);
-  var->Eval(this, out);
+  std::string_view value;
+  if (borrowed_revision && dynamic_cast<SimpleVar*>(var)) {
+    CheckStack();
+    value = var->String();
+    *borrowed_revision = var->FingerprintRevision();
+  } else {
+    if (borrowed_revision)
+      *borrowed_revision = 0;
+    var->Eval(this, out);
+    value = *out;
+  }
   var->CheckCurrentReferencingFile(loc(), name.c_str());
   symbols_for_eval_[index] = false;
+  return value;
+}
+
+void Evaluator::FilterSimpleVariable(std::string_view pattern,
+                                     std::string_view text,
+                                     uint64_t revision,
+                                     std::string* out) {
+  // Repeated lookups in large lists often select only one short word. The
+  // revision identifies one immutable spelling, even across scope changes or
+  // address reuse. The hash only selects a slot; compare the entire pattern.
+  if (!revision || text.size() < 1024 || pattern.size() > 64) {
+    Pattern(pattern).FilterWords(text, out, false);
+    return;
+  }
+  if (filter_results_.empty())
+    filter_results_.resize(512);
+  const size_t hash = std::hash<std::string_view>{}(pattern) ^ revision;
+  auto& entry = filter_results_[hash % filter_results_.size()];
+  if (entry.revision == revision && entry.pattern == pattern) {
+    out->append(entry.result);
+    return;
+  }
+  const size_t start = out->size();
+  Pattern(pattern).FilterWords(text, out, false);
+  if (out->size() - start <= 256) {
+    entry.pattern = pattern;
+    entry.result.assign(*out, start);
+    entry.revision = revision;
+  }
 }
 
 void Evaluator::ApplyRecipeTargetUpdates(Symbol target) {
@@ -1545,6 +1593,8 @@ void Evaluator::Error(const std::string& msg) {
 }
 
 void Evaluator::DumpStackStats() const {
+  if (!lowest_stack_)
+    return;
   LOG_STAT("Max stack use: %zd bytes at %s:%d",
            ((char*)stack_addr_ - (char*)lowest_stack_) + stack_size_,
            LOCF(lowest_loc_));

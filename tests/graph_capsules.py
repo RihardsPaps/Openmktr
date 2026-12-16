@@ -12,6 +12,8 @@ import time
 import tempfile
 import unittest
 
+from graph_features import graph_flags
+
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
 
 class CapsuleFixture:
@@ -2273,8 +2275,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_defaults_disable_and_inherited_transport(self):
         self.fixture(3); self.seed()
-        for profile in ["safe", "aggressive", "off"]:
-            self.generate(mode=None, extra=(f"--graph_optimizations={profile}",))
+        for profile in ["default", "features", "off"]:
+            self.generate(mode=None, extra=graph_flags(profile))
             self.assertEqual(self.count("accepted_packets"), 0)
         self.generate(extra=("--disable_graph_optimization=graph_capsules",))
         self.assertEqual(self.count("accepted_packets"), 0)
@@ -2282,7 +2284,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual(self.count("accepted_packets"), 0)
         self.assertGreater(self.count("captured_packets"), 0)
         env = os.environ.copy()
-        env["KATI_GRAPH_SETTINGS"] = "v1:safe:capsule=reuse"
+        env["KATI_GRAPH_SETTINGS"] = "v1:default:capsule=reuse"
         self.generate(mode=None, env=env)
         self.generate(mode=None, env=env)
         self.generate(mode=None, env=env)

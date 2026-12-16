@@ -10,6 +10,8 @@ import shutil
 import tempfile
 import unittest
 
+from graph_features import ALL_FEATURES
+
 
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
 
@@ -36,7 +38,7 @@ class SelectionQueries(unittest.TestCase):
         for name in ("MAKEFLAGS", "MFLAGS", "KATI_GRAPH_SETTINGS"):
             env.pop(name, None)
         command = [str(BINARY)] + (["build"] if mode == "build" else [])
-        command += ["--graph_optimizations=aggressive", "--selection_queries=" + experiment,
+        command += [*ALL_FEATURES, "--selection_queries=" + experiment,
                     "--stats_json=stats.jsonl", "-j4", *extra, "all"]
         result = subprocess.run(command, cwd=root, env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)

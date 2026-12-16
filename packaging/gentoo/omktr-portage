@@ -12,7 +12,9 @@ esac
 # Manager defaults precede explicit ebuild arguments.
 case ${OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS:-} in
   '') ;;
-  off|safe|aggressive) set -- "--graph_optimizations=${OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS}" "$@" ;;
+  off|default) set -- "--graph_optimizations=${OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS}" "$@" ;;
+  # Previously generated manager files remain usable until their next save.
+  safe|aggressive) set -- --graph_optimizations=default "$@" ;;
   *) exit 2 ;;
 esac
 case ${OMKTR_PORTAGE_RECURSIVE_CACHE:-0} in
@@ -28,14 +30,23 @@ esac
 case ${OMKTR_PORTAGE_REGEN_DEBUG:-0} in
   0) ;; 1) set -- --regen_debug "$@" ;; *) exit 2 ;;
 esac
-exclusions=${OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS:-}
-while [ -n "$exclusions" ]; do
-  feature=${exclusions%%,*}
-  case $feature in
-    evaluation|includes|recursive|compact|monitor) set -- "--disable_graph_optimization=$feature" "$@" ;;
-    *) exit 2 ;;
+# Prepend exclusions first so they take precedence over manager opt-ins.
+for action in disable enable; do
+  case $action in
+    disable) features=${OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS:-} ;;
+    enable) features=${OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS:-} ;;
   esac
-  case $exclusions in *,*) exclusions=${exclusions#*,} ;; *) exclusions= ;; esac
+  case $features in *,) exit 2 ;; esac
+  while [ -n "$features" ]; do
+    feature=${features%%,*}
+    case $feature in
+      recursive|monitor|depfiles|statement_replay|pinned_recipes) ;;
+      evaluation|includes|compact|pattern_index|resolution) [ "$action" = disable ] || exit 2 ;;
+      *) exit 2 ;;
+    esac
+    set -- "--${action}_graph_optimization=$feature" "$@"
+    case $features in *,*) features=${features#*,} ;; *) features= ;; esac
+  done
 done
 
 # Portage configuration uses an absolute pathname. Also permit PATH invocation

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
+# Require the LLVM C++ archives, even if the automatic probe would fail.
+runtime = static
+include build.ninja

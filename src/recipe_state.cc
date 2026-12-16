@@ -104,8 +104,11 @@ bool ParseDescriptor(const std::string& path,
   return true;
 }
 
+enum class RecordKind { Recipe, Inputs };
+
 bool Read(const std::string& path,
           std::string* state,
+          RecordKind kind,
           std::string* pack_path = nullptr,
           bool* sealed = nullptr,
           bool fresh = false,
@@ -148,8 +151,15 @@ bool Read(const std::string& path,
   }
   const size_t marker = path.rfind(".packed-") + 8;
   const auto end = path.find('.', marker);
-  if (!HasPrefix(*state, "OMKTR_RECIPE1\n") ||
-      GraphDigest(*state) != path.substr(marker, end - marker))
+  if (kind == RecordKind::Inputs) {
+    std::string_view cursor(*state), format;
+    if (!ConsumeGraphStringView(&cursor, &format) ||
+        format != "ninja-inputs-v1")
+      return false;
+  } else if (!HasPrefix(*state, "OMKTR_RECIPE1\n")) {
+    return false;
+  }
+  if (GraphDigest(*state) != path.substr(marker, end - marker))
     return false;
   if (fresh) {
     const std::string identity = GetFileIdentityFromStat(pack->metadata);
@@ -181,8 +191,8 @@ bool ReadCurrentDescriptor(const RecipeDescriptorProof& proof,
   RawProof observed;
   bool sealed = false;
   size_t remaining = proof.state.size();
-  return Read(proof.path, actual, nullptr, &sealed, true, &remaining,
-              &observed) &&
+  return Read(proof.path, actual, RecordKind::Recipe, nullptr, &sealed, true,
+              &remaining, &observed) &&
          sealed && *actual == proof.state && observed.link == proof.link &&
          observed.pack_path == pack.path;
 }
@@ -220,18 +230,24 @@ bool IsPackedRecipeState(const std::string& path) {
   return marker != std::string::npos && marker + 8 < path.size() &&
          path.find_first_not_of("0123456789.", marker + 8) == std::string::npos;
 }
+bool ReadNinjaInputs(const std::string& path, std::string* inputs) {
+  if (!IsPackedRecipeState(path))
+    return ReadGraphCache(path, inputs);
+  return Read(path, inputs, RecordKind::Inputs);
+}
 bool ReadPackedRecipeState(const std::string& path,
                            std::string* state,
                            std::string* pack_path,
                            bool* sealed) {
-  return Read(path, state, pack_path, sealed);
+  return Read(path, state, RecordKind::Recipe, pack_path, sealed);
 }
 
 bool ReadPackedRecipeStateFresh(const std::string& path,
                                 std::string* state,
                                 size_t* remaining_bytes,
                                 bool* sealed) {
-  return Read(path, state, nullptr, sealed, true, remaining_bytes);
+  return Read(path, state, RecordKind::Recipe, nullptr, sealed, true,
+              remaining_bytes);
 }
 
 bool ReadPackedRecipeStateAuthorized(const std::string& path,
@@ -359,6 +375,7 @@ struct RecipeStateBatch::Impl {
   std::string directory, bytes;
   std::unordered_map<std::string, Range> pending;
   bool fresh_pending = false;
+  RecordKind kind = RecordKind::Recipe;
   bool check_retained_packs = false;
   size_t proof_bytes = 0;
   size_t pending_proof_bytes = 0;
@@ -425,7 +442,7 @@ struct RecipeStateBatch::Impl {
         RawProof proof;
         bool sealed = false;
         if (errno != EEXIST ||
-            !Read(path, &existing, &existing_pack, &sealed,
+            !Read(path, &existing, kind, &existing_pack, &sealed,
                   fresh_pending || check_retained_packs,
                   fresh_pending ? &remaining_bytes : nullptr,
                   check_retained_packs ? &proof : nullptr) ||
@@ -488,7 +505,8 @@ struct RecipeStateBatch::Impl {
       std::string previous, pack;
       RawProof proof;
       bool sealed = false;
-      if (Read(path, &previous, &pack, &sealed, fresh || check_retained_packs,
+      if (Read(path, &previous, kind, &pack, &sealed,
+               fresh || check_retained_packs,
                fresh ? &remaining_bytes : nullptr,
                check_retained_packs ? &proof : nullptr) &&
           previous == state) {
@@ -533,13 +551,30 @@ RecipeStateBatch::~RecipeStateBatch() {
 }
 void RecipeStateBatch::Flush() {
   impl_->Flush();
+  if (inputs_)
+    inputs_->Flush();
+}
+
+std::string RecipeStateBatch::PublishInputs(const std::string& directory,
+                                            std::string_view inputs) {
+  auto* batch = SessionService<Publication>().batch;
+  if (!batch || inputs.size() > kPackLimit)
+    return PublishGraphObject(directory + "/" + GraphDigest(inputs), inputs);
+  // Use separate bounded packs so alternating between recipe identities and
+  // prerequisite lists never forces either directory to flush early.
+  if (!batch->inputs_) {
+    batch->inputs_ = std::make_unique<Impl>();
+    batch->inputs_->kind = RecordKind::Inputs;
+  }
+  return batch->inputs_->Publish(directory + "/inputs", inputs);
 }
 bool RecipeStateBatch::FinalizeRequiredDescriptors() {
   for (auto& pending : impl_->pending_proofs) {
     std::string actual;
     RawProof proof;
     bool sealed = false;
-    if (!Read(pending.path, &actual, nullptr, &sealed, true, nullptr, &proof) ||
+    if (!Read(pending.path, &actual, RecordKind::Recipe, nullptr, &sealed, true,
+              nullptr, &proof) ||
         !sealed || actual != pending.state)
       return false;
     impl_->pending_proof_bytes -=

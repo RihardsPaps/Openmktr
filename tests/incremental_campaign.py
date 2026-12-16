@@ -33,13 +33,13 @@ class CampaignTests(unittest.TestCase):
             args = argparse.Namespace(output=Path(temporary) / "evidence", env=[],
                                       make=sys.executable, cc=sys.executable,
                                       omktr=Path(sys.executable), jobs=2, timeout=5,
-                                      omktr_option=["--graph_optimizations=aggressive"])
+                                      omktr_option=["--enable_graph_optimization=recursive"])
             campaign = incremental.Campaign(args)
             commands = []
             campaign.run = lambda tree, command, *rest: commands.append(command)
             for mode in ("make", "direct", "ninja"):
                 campaign.build(Path(temporary), {}, mode, "test")
-            option = "--graph_optimizations=aggressive"
+            option = "--enable_graph_optimization=recursive"
             self.assertNotIn(option, commands[0])
             self.assertIn(option, commands[1])
             self.assertIn(option, commands[2])
@@ -87,6 +87,32 @@ class CampaignTests(unittest.TestCase):
                 self.assertEqual(result["missed_rebuilds"], [])
                 self.assertEqual(result["stale_or_missing_outputs"], ["output"])
                 self.assertTrue(result["correctness_failure"])
+
+    def test_baseline_work_does_not_count_as_incremental(self):
+        class BaselineRewrite(incremental.Campaign):
+            def build(self, tree, project, mode, label, interrupt=None):
+                if label in ("baseline", "clean"):
+                    (tree / "output").write_text("ok")
+                elif mode == "ninja" and label == "baseline-noop":
+                    # Keep the bytes, guarantee an observable inode change.
+                    (tree / "new").write_text("ok")
+                    (tree / "new").replace(tree / "output")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            args = argparse.Namespace(output=root / "evidence", env=[],
+                                      make=sys.executable, cc=sys.executable,
+                                      omktr=Path(sys.executable), jobs=2, timeout=5)
+            campaign = BaselineRewrite(args)
+            report = campaign.case(dict(name="toy", source=source, artifacts=["output"]),
+                                   dict(name="quiet"), campaign.root / "quiet")
+            result = report["results"]["ninja"]
+            self.assertEqual(result["baseline_noop_rebuilt"], ["output"])
+            self.assertTrue(result["performance_defect"])
+            self.assertEqual(result["rebuilt"], [])
+            self.assertEqual(result["unnecessary_rebuilds"], [])
 
     def test_mutations_cannot_escape_tree(self):
         with tempfile.TemporaryDirectory() as temporary:

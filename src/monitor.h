@@ -133,6 +133,8 @@ class MonitorAdoptionFence {
 };
 
 int MonitorCommand(const std::string& action);
+// A socket is only a hint to try monitored validation, never freshness proof.
+bool MonitorSocketPresent();
 bool MonitorSnapshot(const std::vector<std::string>& paths,
                      std::vector<std::string>* identities,
                      std::vector<double>* timestamps,

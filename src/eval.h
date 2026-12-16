@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Bound reusable filter results to one evaluator and exact variable revisions.
+// Allow immediate reads to borrow a simple reference after normal lookup.
+// Skip per-expression stack sampling when statistics are disabled.
 // Unwind iterative graph visits in scope order on errors.
 // Borrow frame names until tracing needs an owned copy.
 // Track active references by symbol number, including export recursion.
@@ -211,7 +214,13 @@ class Evaluator {
   }
   void EvalExport(const ExportStmt* stmt);
 
-  void EvalReference(Symbol name, std::string* out);
+  std::string_view EvalReference(Symbol name,
+                                 std::string* out,
+                                 uint64_t* borrowed_revision = nullptr);
+  void FilterSimpleVariable(std::string_view pattern,
+                            std::string_view text,
+                            uint64_t revision,
+                            std::string* out);
   Var* LookupVar(Symbol name);
   // For target specific variables.
   Var* LookupVarInCurrentScope(Symbol name);
@@ -306,6 +315,8 @@ class Evaluator {
   RulesAllowed GetAllowRules();
 
   void CheckStack() {
+    if (!lowest_stack_)
+      return;
     void* addr = __builtin_frame_address(0);
     if (__builtin_expect(addr < lowest_stack_ && addr >= stack_addr_, 0)) {
       lowest_stack_ = addr;
@@ -365,6 +376,12 @@ class Evaluator {
   std::unordered_set<Symbol> cancelled_inherited_exports_;
   bool export_all_variables_ = false;
   std::vector<bool> symbols_for_eval_;
+  struct FilterResult {
+    uint64_t revision = 0;
+    std::string pattern;
+    std::string result;
+  };
+  std::vector<FilterResult> filter_results_;
 
   std::shared_ptr<const void> replay_lifetime_ = std::make_shared<const int>(0);
   std::unique_ptr<IncrementalEvaluator> incremental_;
@@ -421,7 +438,7 @@ class Evaluator {
 
   void* stack_addr_;
   size_t stack_size_;
-  void* lowest_stack_;
+  void* lowest_stack_ = nullptr;
   Loc lowest_loc_;
 
   std::unique_ptr<std::string> export_message_;

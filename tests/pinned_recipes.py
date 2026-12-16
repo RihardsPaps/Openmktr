@@ -55,7 +55,7 @@ class PinnedRecipes(unittest.TestCase):
         graph = (self.root / ".openmktr/build.ninja").resolve()
         outer = self.fields((graph.parent / ".kati_dispatch-build.pinned.ninja").read_bytes())
         records = self.fields(outer[2])
-        self.assertEqual(records[0], b"pinned-recipes-v1")
+        self.assertEqual(records[0], b"pinned-recipes-v2")
         words = shlex.split(self.command().splitlines()[-1])
         position = next(i for i, word in enumerate(words)
                         if word.startswith("--internal-run-") and "recipe" in word)
@@ -107,7 +107,7 @@ class PinnedRecipes(unittest.TestCase):
         return result.stdout
 
     def build(self, **kwargs):
-        return self.run_tool("build", "--graph_optimizations=aggressive", "-j4", "all", **kwargs)
+        return self.run_tool("build", "--enable_graph_optimization=pinned_recipes", "-j4", "all", **kwargs)
 
     def command(self, graph=None):
         graph = graph or str((self.root / ".openmktr/build.ninja").resolve().parent /
@@ -118,8 +118,18 @@ class PinnedRecipes(unittest.TestCase):
     def test_discovered_dependencies_keep_command_and_validate_later_edits(self):
         self.build()
         before = self.command()
+        record, _ = self.snapshot_recipe()
+        fields = self.fields(record[2])
+        self.assertNotIn(b"--internal-low-resolution-", fields[3])
+        self.assertEqual(self.fields(fields[6]),
+                         [b"--internal-low-resolution-up-to-date", b"output", b"1", b"0", b"input"])
         stamp = (self.root / "output").stat().st_mtime_ns
         output = self.build()
+        record, _ = self.snapshot_recipe()
+        fields = self.fields(record[2])
+        self.assertNotIn(b"--internal-low-resolution-", fields[3])
+        self.assertEqual(self.fields(fields[6])[:3],
+                         [b"--internal-low-resolution-manifest-current", b"output", b"0"])
         self.assertIn("@omktr-pinned-recipe", before)
         self.assertEqual(self.command(), before)
         self.assertIn("no work to do", output)
@@ -131,6 +141,24 @@ class PinnedRecipes(unittest.TestCase):
         (self.root / "input").write_text("second")
         self.build()
         self.assertEqual((self.root / "output").read_text(), "second")
+
+    def test_adopt_prebuilt_without_normal_inputs_and_recheck_recipe(self):
+        output = self.root / "output"
+        output.write_text("existing")
+        for flags in ([], ["--enable_graph_optimization=pinned_recipes"]):
+            with self.subTest(flags=flags):
+                (self.root / "Makefile").write_text(
+                    "all: output\noutput: | input\n\t@printf new > output\n")
+                self.run_tool("build", *flags, "all")
+                self.assertEqual(output.read_text(), "existing")
+                raw = self.command(".openmktr/build.ninja")
+                self.assertIn("--internal-low-resolution-up-to-date", raw)
+                (self.root / "Makefile").write_text(
+                    "all: output\noutput: | input\n\t@printf changed > output\n")
+                self.run_tool("build", *flags, "all")
+                self.assertEqual(output.read_text(), "changed")
+                shutil.rmtree(self.root / ".openmktr")
+                output.write_text("existing")
 
     def test_recipe_changes_and_missing_outputs_still_rebuild(self):
         self.build()
@@ -170,7 +198,7 @@ class PinnedRecipes(unittest.TestCase):
         self.assertEqual((self.root / "output").read_text(), "two")
 
     def test_legacy_graph_keeps_raw_execution(self):
-        self.run_tool("--ninja", "--graph_optimizations=aggressive", "all")
+        self.run_tool("--ninja", "--enable_graph_optimization=pinned_recipes", "all")
         self.assertNotIn("@omktr-pinned-recipe", self.command("build.ninja"))
         for _ in range(2):
             result = subprocess.run(["ninja", "all"], cwd=self.root, env=self.env,
@@ -197,7 +225,7 @@ class PinnedRecipes(unittest.TestCase):
         self.assertFalse((self.root / ".openmktr/.kati_dispatch-build.pinned.ninja").exists())
         dispatch.write_bytes(b"broken")
         (self.root / "output").unlink()
-        result = subprocess.run([str(BINARY), "build", "--graph_optimizations=aggressive", "all"],
+        result = subprocess.run([str(BINARY), "build", "--enable_graph_optimization=pinned_recipes", "all"],
                                 cwd=self.root, env=self.env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         if result.returncode == 0:
@@ -210,7 +238,7 @@ class PinnedRecipes(unittest.TestCase):
                 "\t@printf started > started; while [ ! -f ready ]; do sleep .01; done\n")
         self.write_makefile("printf old > output")
         (self.root / "Makefile").write_text(self.source + gate)
-        process = subprocess.Popen([str(BINARY), "build", "--graph_optimizations=aggressive", "all"],
+        process = subprocess.Popen([str(BINARY), "build", "--enable_graph_optimization=pinned_recipes", "all"],
                                    cwd=self.root, env=self.env, text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.addCleanup(lambda: process.kill() if process.poll() is None else None)
@@ -223,7 +251,7 @@ class PinnedRecipes(unittest.TestCase):
             self.write_makefile(f"printf {value} > output")
             (self.root / "Makefile").write_text(self.source + gate)
             self.run_tool("--ninja", "--regen", "--internal-pinned-recipes",
-                          "--ninja_dir=.openmktr", "--graph_optimizations=aggressive", "all")
+                          "--ninja_dir=.openmktr", "--enable_graph_optimization=pinned_recipes", "all")
         (self.root / "ready").touch()
         output = process.communicate(timeout=10)[0]
         self.assertEqual(process.returncode, 0, output)
@@ -311,6 +339,14 @@ class PinnedRecipes(unittest.TestCase):
         corruptions["wrong identity"] = self.snapshot([records[0],
                                                        (record[0], b"other", record[2]),
                                                        records[2]])
+        args = self.fields(record[2])
+        guard = self.fields(args[-1])
+        for label, operands in [("unknown guard", [b"other", *guard[1:]]),
+                                ("truncated guard", guard[:-1]),
+                                ("invalid count", [*guard[:2], b"2", *guard[3:]])]:
+            damaged = b"".join(self.field(x) for x in args[:-1])
+            damaged += self.field(b"".join(self.field(x) for x in operands))
+            corruptions[label] = self.snapshot([(record[0], record[1], damaged)])
         (self.root / "output").unlink()
         for label, payload in corruptions.items():
             with self.subTest(corruption=label):

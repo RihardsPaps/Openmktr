@@ -119,6 +119,8 @@ int fsync(int fd) {
   ssize_t size = readlink(proc, path, sizeof(path) - 1);
   if (size >= 0) {
     path[size] = 0;
+    if (strstr(path, "/.kati_script-") && Fail("script-sync"))
+      return -1;
     const char* descriptor = getenv("OMKTR_TEST_DESCRIPTOR_SOURCE");
     const char* replacement = getenv("OMKTR_TEST_DESCRIPTOR_REPLACEMENT");
     const char* slash = descriptor ? strrchr(descriptor, '/') : NULL;

@@ -16,6 +16,8 @@ import tempfile
 import time
 import unittest
 
+from graph_features import ALL_FEATURES
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("OMKTR_BINARY", ROOT / "omktr")).resolve()
@@ -1871,7 +1873,7 @@ class RuntimeQueries(unittest.TestCase):
                     nonlocal sequence
                     sequence += 1
                     stats = root / f"stats-{sequence}.jsonl"
-                    run([str(BINARY), *mode, "--graph_optimizations=aggressive",
+                    run([str(BINARY), *mode, *ALL_FEATURES,
                          "--graph_capsules=reuse", "--capsule_engine=arena",
                          "--selection_queries=reuse", "-j1",
                          f"--stats_json={stats}", "all"], cwd=root)
@@ -1921,7 +1923,7 @@ class RuntimeQueries(unittest.TestCase):
                         (root / "Makefile").write_text(source)
                         (root / "item.c").write_text("input")
                         command = [
-                            str(BINARY), *mode, "--graph_optimizations=aggressive",
+                            str(BINARY), *mode, *ALL_FEATURES,
                             "--graph_capsules=reuse", "--capsule_engine=arena",
                             f"--selection_queries={selection}", "-j1", "all",
                         ]
@@ -1954,7 +1956,7 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 stats = root / f"stats-{sequence}.jsonl"
-                run([str(BINARY), "--ninja", "--graph_optimizations=aggressive",
+                run([str(BINARY), "--ninja", *ALL_FEATURES,
                      "--graph_capsules=reuse", "--capsule_engine=arena",
                      "--selection_queries=reuse", "-j1",
                      f"--stats_json={stats}", "all"], cwd=root)
@@ -2015,7 +2017,7 @@ class RuntimeQueries(unittest.TestCase):
                     nonlocal sequence
                     sequence += 1
                     stats = root / f"stats-{sequence}.jsonl"
-                    run([str(BINARY), "--ninja", "--graph_optimizations=aggressive",
+                    run([str(BINARY), "--ninja", *ALL_FEATURES,
                          *engine, "--selection_queries=reuse", "-j1", *extra,
                          f"--stats_json={stats}", "all"], cwd=root)
                     run(["ninja", "-j1"], cwd=root)

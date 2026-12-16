@@ -1,4 +1,8 @@
-# Aggressive graph benchmark results
+# Historical Gentoo graph benchmark results
+
+These measurements used a retired preset. For current builds, see
+[the feature switches](../../docs/graph-optimizations.md) and
+[Default results](../../docs/ninja-performance.md#default-on-six-projects).
 
 Paired single-sample `-j8` measurements against GNU Make on Gentoo Linux x86_64.
 The candidate used `--graph_optimizations=aggressive --use_ninja_phony_output`

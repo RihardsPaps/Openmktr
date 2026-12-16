@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve order-only work when skipping missing implicit intermediates.
+// Retire obsolete bootstrap receipts after unobserved makefile updates.
+// Retain source links across dummy VPATH recipes and precious intermediates.
 // Complete existing source leaves during the parallel graph walk.
 // Batch completed prerequisite state reads on parallel ready nodes.
 // Grow the ready queue worker pool only on admission to real shell work.
@@ -234,7 +237,9 @@ class Executor {
     fflush(stdout);
   }
 
-  bool DependenciesAreCurrent(const DepNode& root, FileStamp target) {
+  bool DependenciesAreCurrent(const DepNode& root,
+                              FileStamp target,
+                              const DepNode& skipped) {
     struct FreshnessVisit {
       const DepNode* node;
       FileStamp target;
@@ -251,7 +256,13 @@ class Executor {
            std::find(groups.begin(), groups.end(), false) != groups.end()))
         return false;
       const size_t edge = visit.edge++;
-      if (edge == node.deps.size() + node.order_onlys.size()) {
+      // The parent schedules its own order-only inputs. The caller also
+      // schedules those of the skipped node, even if a directory stamp is
+      // missing or phony. Neither can make the parent stale. Keep checking
+      // deeper inputs conservatively since the skipped subtree won't run.
+      const size_t orders =
+          &node == &root || &node == &skipped ? 0 : node.order_onlys.size();
+      if (edge == node.deps.size() + orders) {
         visiting.erase(node.output);
         stack.pop_back();
         continue;
@@ -285,6 +296,7 @@ class Executor {
     std::optional<ScopedFrame> frame;
     FileStamp output = kNotExist;
     FileStamp latest = kIgnoredEdge;
+    FileStamp skipped_for = kNotExist;
     const NamedDepNode& Input() const {
       return edge < node.order_onlys.size()
                  ? node.order_onlys[edge]
@@ -299,7 +311,8 @@ class Executor {
                      FileStamp timestamp) {
     std::lock_guard<std::mutex> lock(state_mu_);
     visit.node.execution_updated = timestamp == FileStamp::Updated();
-    if (outcome == NodeOutcome::Built && visit.node.intermediate)
+    if (outcome == NodeOutcome::Built && visit.node.intermediate &&
+        !visit.node.precious)
       built_intermediate_ = true;
     return *visit.state = {outcome, timestamp};
   }
@@ -354,14 +367,11 @@ class Executor {
       const FileStamp parent_ts = FileStamp::Read(needed_by);
       if (parent_ts != kNotExist &&
           DependenciesAreCurrent(*parent_node,
-                                 Resolution(*parent_node, parent_ts))) {
+                                 Resolution(*parent_node, parent_ts), n)) {
         ExplainNode(n, output_ts,
                     "missing intermediate is not needed by current parent");
-        {
-          std::lock_guard<std::mutex> lock(state_mu_);
-          done_.erase(n.output);
-        }
-        return NodeState{NodeOutcome::Succeeded, parent_ts};
+        visit.skipped_for = parent_ts;
+        return std::nullopt;
       }
     }
 
@@ -433,12 +443,21 @@ class Executor {
       if (!result) {
         Visit& visit = stack.top();
         const DepNode& n = visit.node;
-        if (visit.edge < n.order_onlys.size() + n.deps.size()) {
+        const bool skipped = visit.skipped_for != kNotExist;
+        if (visit.edge < n.order_onlys.size() + (skipped ? 0 : n.deps.size())) {
           stack.emplace(*visit.Input().second);
           result = StartNode(stack.top(), n.output.c_str(), &n, nullptr);
           continue;
         }
-        result = FinishNode(visit, {});
+        if (skipped) {
+          // Another parent can still need the actual intermediate.
+          done_.erase(n.output);
+          result = NodeState{
+              visit.failed ? NodeOutcome::Failed : NodeOutcome::Succeeded,
+              visit.skipped_for};
+        } else {
+          result = FinishNode(visit, {});
+        }
       }
       stack.pop();
       if (stack.empty())
@@ -481,6 +500,12 @@ class Executor {
         visit_child(d, true);
       for (const auto& d : n.deps)
         visit_child(d, false);
+      if (ignored_parent != ignored_inputs_.end()) {
+        auto orders = inherited_orders_.find(n.output);
+        if (orders != inherited_orders_.end())
+          for (const auto& d : orders->second)
+            visit_child(d, true);
+      }
     }
     FinishNode(visit, admitted);
   }
@@ -613,14 +638,12 @@ class Executor {
           ERROR("cannot create bootstrap recipe directory: %s",
                 directory.c_str());
         std::vector<Command> metadata;
-        RuntimeRecipeProfile recipe_profile;
-        if (MakeRuntimeRecipe(n, ce_.evaluator(), directory, &recipe_profile,
-                              &metadata)) {
+        AbsPath(directory + "/.kati_bootstrap-" + GraphDigest(n.output.str()),
+                &bootstrap_owner);
+        if (PrepareBootstrapReads(n, ce_.evaluator(), directory, &metadata)) {
           bootstrap_identity = "OMKTR_RECIPE1\n" + n.output.str();
           bootstrap_identity += '\0';
           bootstrap_identity += metadata.front().runtime_identity;
-          AbsPath(directory + "/.kati_bootstrap-" + GraphDigest(n.output.str()),
-                  &bootstrap_owner);
           WriteNinjaRecipeState(bootstrap_owner, bootstrap_identity);
           unlink((bootstrap_owner + ".reads-pending").c_str());
           capture.reset(
@@ -685,6 +708,7 @@ class Executor {
       n.vpath_discarded.store(true, std::memory_order_release);
       struct stat st;
       if (!g_flags.is_dry_run && !g_flags.is_question &&
+          !PreservesVpathLink(commands, shell_, shellflag_) &&
           lstat(n.output.c_str(), &st) == 0 && S_ISLNK(st.st_mode) &&
           unlink(n.output.c_str()) != 0)
         PERROR("unlink %s", n.output.c_str());
@@ -795,8 +819,14 @@ class Executor {
     }
 
     if (ran_recipe && !node_failed && !bootstrap_owner.empty()) {
-      CommitRuntimeRecipeReads(bootstrap_owner, bootstrap_identity);
-      WriteNinjaRecipeState(bootstrap_owner + ".success", bootstrap_identity);
+      if (bootstrap_identity.empty()) {
+        // A previous dynamic recipe can no longer certify this output.
+        if (unlink((bootstrap_owner + ".success").c_str()) && errno != ENOENT)
+          ERROR("cannot retire bootstrap receipt: %s", bootstrap_owner.c_str());
+      } else {
+        CommitRuntimeRecipeReads(bootstrap_owner, bootstrap_identity);
+        WriteNinjaRecipeState(bootstrap_owner + ".success", bootstrap_identity);
+      }
     }
     FileStamp completed_ts =
         ran_recipe ? FileStamp::Read(n.output.c_str()) : logical_ts;
@@ -1018,24 +1048,37 @@ class Executor {
           const size_t id = stack.back().first;
           const DepNode& node = *nodes[id];
           const size_t edge = stack.back().second++;
-          if (edge == node.order_onlys.size() + node.deps.size()) {
-            colors[id] = 2;
-            stack.pop_back();
-            continue;
+          const size_t inputs = node.order_onlys.size() + node.deps.size();
+          const DepNode* child;
+          if (edge < inputs) {
+            child = edge < node.order_onlys.size()
+                        ? node.order_onlys[edge].second
+                        : node.deps[edge - node.order_onlys.size()].second;
+          } else {
+            auto orders = inherited_orders_.find(node.output);
+            if (orders == inherited_orders_.end() ||
+                edge - inputs == orders->second.size()) {
+              colors[id] = 2;
+              stack.pop_back();
+              continue;
+            }
+            child = orders->second[edge - inputs].second;
           }
-          const DepNode* child =
-              edge < node.order_onlys.size()
-                  ? node.order_onlys[edge].second
-                  : node.deps[edge - node.order_onlys.size()].second;
           // A missing implicit intermediate can be unnecessary for one parent
           // but required by another. Store that decision on the edge, never as
           // a globally completed node.
           const FileStamp parent_time = timestamps[id];
-          if (child->intermediate && !node.is_phony &&
+          if (edge < inputs && child->intermediate && !node.is_phony &&
               parent_time != kNotExist &&
               FileStamp::Read(child->output.c_str()) == kNotExist) {
-            if (DependenciesAreCurrent(node, Resolution(node, parent_time))) {
+            if (DependenciesAreCurrent(node, Resolution(node, parent_time),
+                                       *child)) {
               ignored_inputs_[node.output][child->output] = parent_time;
+              if (!child->order_onlys.empty()) {
+                auto& orders = inherited_orders_[node.output];
+                orders.insert(orders.end(), child->order_onlys.begin(),
+                              child->order_onlys.end());
+              }
               continue;
             }
           }
@@ -1117,6 +1160,7 @@ class Executor {
   std::unordered_map<Symbol, NodeState> done_;
   std::unordered_map<Symbol, std::unordered_map<Symbol, FileStamp>>
       ignored_inputs_;
+  std::unordered_map<Symbol, std::vector<NamedDepNode>> inherited_orders_;
   bool built_intermediate_ = false;
   std::mutex state_mu_;
   std::mutex eval_mu_;
@@ -1164,7 +1208,8 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
     pending.pop_back();
     if (!visited.insert(node->output).second)
       continue;
-    if (node->intermediate && executor.WasBuilt(node->output)) {
+    if (node->intermediate && !node->precious &&
+        executor.WasBuilt(node->output)) {
       ScopedFilesystemEffect effect;
       unlink(node->output.str().c_str());
     }

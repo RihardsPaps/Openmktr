@@ -532,7 +532,7 @@ class Adapter:
 
         tool = self._tool(state["variant"])
         prefix = [tool] if state["variant"] == "baseline" else [
-            tool, "build", "--graph_optimizations=aggressive", "--ninja_dir=" + str(attempt / "ninja")]
+            tool, "build", "--ninja_dir=" + str(attempt / "ninja")]
         before = self._gcc_layout(build)
         retain("before", dict(layout=before, seed_proof=state.get("gcc_seed_bootstrap")))
         comparison = None
@@ -1154,7 +1154,7 @@ class Adapter:
         if self.project == "libreoffice" and scenario == "end-to-end":
             return self._lo_end_to_end_commands(state)
         tool = self._tool(variant)
-        prefix = [tool] if variant == "baseline" else [tool, "build", "--graph_optimizations=aggressive"]
+        prefix = [tool] if variant == "baseline" else [tool, "build"]
         if self.project == "libreoffice" and scenario == "recursive":
             # The configured top-level build target runs bootstrap/fetch and
             # recursively invokes Makefile.gbuild. Use that upstream wrapper

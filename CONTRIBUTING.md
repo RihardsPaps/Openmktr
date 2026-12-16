@@ -65,7 +65,7 @@ python tests/selection_queries.py
 python tests/resolved_subgraphs.py
 python tests/graph_capsules.py
 python tests/graph_optimizations.py
-OMKTR_TEST_GRAPH_PROFILE=aggressive python tests/correctness.py
+OMKTR_TEST_GRAPH_FEATURES=recursive,monitor,depfiles,statement_replay,pinned_recipes python tests/correctness.py
 python tests/make_compat_regressions.py
 python tests/portage.py
 python tests/manager.py
@@ -78,7 +78,7 @@ python tests/workspace.py
 python tests/ninja_jobserver.py
 python tests/release_packaging.py
 python tests/regression.py
-OMKTR_TEST_GRAPH_PROFILE=aggressive python tests/regression.py
+OMKTR_TEST_GRAPH_FEATURES=recursive,monitor,depfiles,statement_replay,pinned_recipes python tests/regression.py
 sh testcase/dump/run.sh
 ```
 
@@ -173,7 +173,7 @@ ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/r
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/selection_queries.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/resolved_subgraphs.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/graph_optimizations.py
-ASAN_OPTIONS=detect_leaks=0 OMKTR_TEST_GRAPH_PROFILE=aggressive OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/correctness.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_TEST_GRAPH_FEATURES=recursive,monitor,depfiles,statement_replay,pinned_recipes OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/correctness.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/workspace.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/ninja_jobserver.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/make_compat_regressions.py

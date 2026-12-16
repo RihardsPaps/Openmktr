@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+from graph_features import ALL_FEATURES
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("OMKTR_BINARY", ROOT / "omktr")).resolve()
@@ -20,11 +22,11 @@ from capsule_worker import W05Worker
 
 MODES = {
     "direct": [],
-    "direct-aggressive": ["--graph_optimizations=aggressive"],
+    "direct-features": [*ALL_FEATURES],
     "build-off": ["build", "--graph_optimizations=off"],
-    "build-safe": ["build", "--graph_optimizations=safe"],
-    "build-aggressive": ["build", "--graph_optimizations=aggressive"],
-    "launcher-aggressive": ["--ninja", "--regen", "--graph_optimizations=aggressive"],
+    "build-default": ["build", "--graph_optimizations=default"],
+    "build-features": ["build", *ALL_FEATURES],
+    "launcher-features": ["--ninja", "--regen", *ALL_FEATURES],
 }
 
 
@@ -75,7 +77,7 @@ class VpathResolution(unittest.TestCase):
             expected = "source/shared.h source/other.h|first\nother\n"
             for target in targets:
                 self.assertEqual((root / target).read_text(), expected)
-            if root.name in ("direct-aggressive", "build-aggressive", "launcher-aggressive"):
+            if root.name in ("direct-features", "build-features", "launcher-features"):
                 counters = [json.loads(line)["counters"]
                             for line in (root / "stats.jsonl").read_text().splitlines()]
                 self.assertGreater(sum(row.get("vpath_input_hits", 0) for row in counters), 0)

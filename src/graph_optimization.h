@@ -78,6 +78,9 @@ bool WriteGraphCacheParts(const std::string& path,
 std::string PublishGraphObject(const std::string& base,
                                std::string_view payload,
                                bool raw = false);
+// Compute the name and the canonical frame checksum in a single pass.
+std::string PublishHashedGraphObject(const std::string& prefix,
+                                     std::string_view payload);
 // Name by prefix + digest. Only the last small encoding is memoized. Each
 // publication still selects its collision slot against live, complete bytes.
 std::string PublishRepeatedGraphObject(const std::string& prefix,

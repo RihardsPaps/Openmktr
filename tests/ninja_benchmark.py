@@ -81,6 +81,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual({item["project"] for item in plan}, {"linux", "ffmpeg", "libreoffice"})
         lo = [item for item in plan if item["project"] == "libreoffice"]
         self.assertEqual(len(lo), 2 * 9 * 2)
+        self.assertEqual({item["lane"] for item in lo}, {"gnu", "direct", "default"})
         self.assertEqual([item["variant"] for item in lo[:4]],
                          ["baseline", "candidate", "candidate", "baseline"])
         self.assertTrue(all("--incremental" in item["command"] for item in lo))
@@ -145,13 +146,27 @@ class Evidence(unittest.TestCase):
                 self.assertFalse(root.exists())
 
     def test_effective_settings_record_defaults_and_ablations(self):
-        self.assertFalse(benchmark.effective_settings([])["enabled"]["monitor"])
-        aggressive = benchmark.effective_settings([
-            "--graph_optimizations=aggressive", "--disable_graph_optimization=evaluation"])
-        self.assertTrue(aggressive["enabled"]["recursive"])
-        self.assertFalse(aggressive["general_state_replay"])
-        self.assertFalse(any(benchmark.effective_settings(
-            ["--graph_optimizations=off"])["enabled"].values()))
+        default = benchmark.effective_settings([])
+        self.assertEqual(default["profile"], "default")
+        self.assertTrue(default["adaptive_recursive"])
+        for name in ("monitor", "recursive", "statement_replay", "depfiles", "pinned_recipes"):
+            self.assertFalse(default["enabled"][name])
+            enabled = "--enable_graph_optimization=" + name
+            disabled = "--disable_graph_optimization=" + name
+            self.assertTrue(benchmark.effective_settings([disabled, enabled])["enabled"][name])
+            self.assertFalse(benchmark.effective_settings([enabled, disabled])["enabled"][name])
+        explicit = benchmark.effective_settings([
+            "--enable_graph_optimization=recursive", "--enable_graph_optimization=statement_replay",
+            "--disable_graph_optimization=evaluation"])
+        self.assertTrue(explicit["enabled"]["recursive"])
+        self.assertFalse(explicit["adaptive_recursive"])
+        self.assertFalse(explicit["general_state_replay"])
+        self.assertFalse(benchmark.effective_settings(
+            ["--disable_graph_optimization=recursive"])["adaptive_recursive"])
+        off = benchmark.effective_settings(
+            ["--graph_optimizations=off", "--enable_graph_optimization=monitor"])
+        self.assertFalse(any(off["enabled"].values()))
+        self.assertFalse(off["adaptive_recursive"])
 
     def test_pairs_match_samples_and_discard_warmups_and_incomplete_pairs(self):
         def row(sample, variant, seconds, warmup=False):
@@ -206,7 +221,7 @@ class Evidence(unittest.TestCase):
                 "--baseline", str(binary), "--candidate", str(binary),
                 "--baseline-revision", "test", "--candidate-revision", "test",
                 "--baseline-option=--graph_optimizations=off",
-                "--candidate-option=--graph_optimizations=aggressive",
+                "--candidate-option=--enable_graph_optimization=monitor",
                 "--entrypoints", "build", "--jobs", "2", "--samples", "1",
                 "--warmups", "1", "--retained", "--monitor",
             ], capture_output=True, text=True)

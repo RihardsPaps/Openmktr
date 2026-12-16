@@ -1519,6 +1519,11 @@ bool EndMonitorObservation(const CoverageLease& lease,
   return true;
 }
 
+bool MonitorSocketPresent() {
+  struct stat st;
+  return stat(kSocket, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
 int MonitorCommand(const std::string& action) {
   std::string response;
   if (Request(action == "start" ? "status" : action, &response)) {
@@ -1671,6 +1676,9 @@ bool EndMonitorObservation(const CoverageLease&,
                            bool,
                            ObservationInterval*,
                            ChangeBatch*) {
+  return false;
+}
+bool MonitorSocketPresent() {
   return false;
 }
 int MonitorCommand(const std::string&) {

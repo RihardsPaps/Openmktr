@@ -836,6 +836,49 @@ bool ParseImportCommand(const Command& command,
   return true;
 }
 
+namespace {
+std::string FanoutPath() {
+  return std::string(g_flags.ninja_dir) + "/.kati_import" +
+         (g_flags.ninja_suffix ? g_flags.ninja_suffix : "");
+}
+}  // namespace
+
+// Cold builds retain ordinary recipes. Only the readiness hint is a stamp
+// input, so counting successful launches never forces a regeneration itself.
+// The hint may authorize discovery, never acceptance of a child graph.
+bool WarmRecursiveFanout(std::string_view generation, std::string_view key) {
+  const std::string path = FanoutPath();
+  const std::string ready = path + ".ready";
+  std::string previous;
+  if (ReadGraphCache(ready, &previous, nullptr, nullptr, 64) && previous == key)
+    return true;
+  if (WriteGraphCache(path + ".count",
+                      std::string(generation) + ":0:" + std::string(key)))
+    MakefileCacheManager::Get().AddExtraFileDep(ready);
+  return false;
+}
+
+// Called under the native build lock. A failed publication or a different
+// graph in this directory cannot advance a stale generation's counter.
+void RecordRecursiveBuild(std::string_view generation) {
+  const std::string path = FanoutPath();
+  const std::string counter = path + ".count";
+  std::string record;
+  if (!ReadGraphCache(counter, &record, nullptr, nullptr, 128) ||
+      !HasPrefix(record, generation) || record.size() <= generation.size() + 3)
+    return;
+  const size_t offset = generation.size();
+  char& count = record[offset + 1];
+  if (record[offset] != ':' || record[offset + 2] != ':' || count < '0' ||
+      count > '2')
+    return;
+  if (++count == '3') {
+    WriteGraphCache(path + ".ready", record.substr(offset + 3));
+  } else {
+    WriteGraphCache(counter, record);
+  }
+}
+
 // Keep diagnostics private until the child finishes. A noisy discovery
 // falls back to ordinary recursion, which emits diagnostics exactly once.
 static pid_t ForkImport(std::string temporary, int* diagnostics, int failure) {
@@ -936,9 +979,8 @@ static int GenerateImportedGraphAttempt(const Command& command,
     std::vector<std::string> arguments = argv;
     arguments.push_back("--ninja");
     arguments.push_back("--regen");
-    arguments.push_back(g_flags.GraphOptimizationEnabled("recursive")
-                            ? "--graph_optimizations=aggressive"
-                            : "--graph_optimizations=safe");
+    for (const auto& feature : g_flags.enabled_graph_optimizations)
+      arguments.push_back("--enable_graph_optimization=" + feature);
     if (g_flags.use_ninja_phony_output)
       arguments.push_back("--use_ninja_phony_output");
     for (const auto& feature : g_flags.disabled_graph_optimizations)

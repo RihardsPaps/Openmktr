@@ -18,14 +18,20 @@ import tempfile
 BEGIN = '# BEGIN openmktr-manager\n'
 END = '# END openmktr-manager\n'
 PREFIX = 'openmktr-manager-'
+OPT_INS = {'recursive', 'monitor', 'depfiles', 'statement_replay', 'pinned_recipes'}
+FEATURE_LISTS = {
+    'disabled_graph_optimizations': OPT_INS | {'evaluation', 'includes', 'compact', 'pattern_index', 'resolution'},
+    'enabled_graph_optimizations': OPT_INS,
+}
 OPTIONS = {
-    'disabled_graph_optimizations': ('', 'comma-separated features', 'Exclude evaluation, includes, recursive, compact, monitor; exclusions override the profile. Enter none in the TUI to clear all exclusions.'),
+    'disabled_graph_optimizations': ('', 'comma-separated features', 'Use none in the TUI to clear. Disable evaluation, includes, compact, pattern_index, resolution or any optional feature. Exclusions take priority.'),
+    'enabled_graph_optimizations': ('', 'comma-separated features', 'Use none in the TUI to clear. Enable recursive, monitor, depfiles, statement_replay or pinned_recipes. Leave recursive unset for automatic selection.'),
     'build_stats': (False, 'boolean', 'Print build timing and optimization statistics; may increase log output.'),
     'regen_debug': (False, 'boolean', 'Explain Ninja regeneration decisions; useful for diagnosing repeated builds.'),
     'mode': ('direct', 'direct|ninja', 'Build mode; Ninja applies to compilation only.'),
     'jobs': ('', 'positive integer', 'Empty inherits Portage MAKEOPTS at build time (unresolved here). Jobs control build recipes, not browsing; use cpus in the TUI for available CPUs.'),
     'load': ('', 'nonnegative number', 'Empty inherits the load limit; zero serializes.'),
-    'graph': ('safe', 'off|safe|aggressive', 'Graph optimization profile.'),
+    'graph': ('default', 'default|off', 'Default selects graph optimizations automatically. Off disables all graph optimizations, including opt-ins.'),
     'recursive_cache': (False, 'boolean', 'Conservative recursive no-op certificates.'),
     'strict': (False, 'boolean', 'Reject known incompatible Make constructs.'),
     'workspace': (False, 'boolean', 'Retain prepared sources and outputs; requires Ninja and hooks.'),
@@ -38,15 +44,16 @@ def settings(values):
         raise ValueError('unknown setting')
     result = {k: v[0] for k, v in OPTIONS.items()}
     result.update(values)
-    excluded = result['disabled_graph_optimizations']
-    if not isinstance(excluded, str):
-        raise ValueError('invalid disabled_graph_optimizations')
-    features = set(excluded.split(',')) if excluded else set()
-    if features - {'evaluation', 'includes', 'recursive', 'compact', 'monitor'}:
-        raise ValueError('invalid disabled_graph_optimizations')
-    result['disabled_graph_optimizations'] = ','.join(sorted(features))
-    if result['mode'] not in ('direct', 'ninja') or result['graph'] not in ('off', 'safe', 'aggressive'):
-        raise ValueError('invalid mode or graph profile')
+    for key, allowed in FEATURE_LISTS.items():
+        value = result[key]
+        if not isinstance(value, str):
+            raise ValueError('invalid ' + key)
+        features = set(value.split(',')) if value else set()
+        if features - allowed:
+            raise ValueError('invalid ' + key)
+        result[key] = ','.join(sorted(features))
+    if result['mode'] not in ('direct', 'ninja') or result['graph'] not in ('off', 'default'):
+        raise ValueError('invalid build mode or graph setting')
     for key, (default, kind, _) in OPTIONS.items():
         if not isinstance(result[key], type(default)):
             raise ValueError(key + ' must be ' + ('boolean' if kind == 'boolean' else 'text'))
@@ -67,11 +74,17 @@ def option_value(name, value):
         if value.lower() not in ('true', 'false'):
             raise ValueError(name + ' must be true or false')
         return value.lower() == 'true'
-    return '' if (name in ('jobs', 'load') and value == 'inherit') or (name == 'disabled_graph_optimizations' and value == 'none') else value
+    return '' if (name in ('jobs', 'load') and value == 'inherit') or (name in FEATURE_LISTS and value == 'none') else value
 
 
 def environment(values, legacy=False):
     v = settings(values)
+    if legacy:
+        for key in (*FEATURE_LISTS, 'build_stats', 'regen_debug'): v.pop(key)
+    return _render_environment(v)
+
+
+def _render_environment(v):
     lines = [f'export MAKE="/usr/bin/omktr-portage"', f'export OMKTR_PORTAGE_MODE="{v["mode"]}"',
              f'export OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS="{v["graph"]}"',
              f'export OMKTR_PORTAGE_RECURSIVE_CACHE="{int(v["recursive_cache"])}"',
@@ -82,15 +95,27 @@ def environment(values, legacy=False):
     if v['workspace']:
         lines += ['export OMKTR_WORKSPACE_ROOT=' + shlex.quote(v['root']),
                   'export EXTRA_ECONF="${EXTRA_ECONF} --enable-dependency-tracking"']
-    if not legacy:
+    if 'enabled_graph_optimizations' in v:
+        lines.append(f'export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS="{v["enabled_graph_optimizations"]}"')
+    if 'disabled_graph_optimizations' in v:
         lines += [f'export OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS="{v["disabled_graph_optimizations"]}"', f'export OMKTR_PORTAGE_BUILD_STATS="{int(v["build_stats"])}"', f'export OMKTR_PORTAGE_REGEN_DEBUG="{int(v["regen_debug"])}"']
-    else:
-        for key in ('disabled_graph_optimizations', 'build_stats', 'regen_debug'): v.pop(key)
     return '# SPDX-License-Identifier: MPL-2.0\n# settings: ' + json.dumps(v, sort_keys=True) + '\n' + '\n'.join(lines) + '\n'
 
 
 def managed_settings(text):
-    values = settings(json.loads(text.split('# settings: ', 1)[1].splitlines()[0]))
+    stored = json.loads(text.split('# settings: ', 1)[1].splitlines()[0])
+    if not isinstance(stored, dict):
+        raise ValueError('invalid settings')
+    # Verify the exact previous file format before upgrading on a reviewed save.
+    graph = stored.get('graph')
+    if 'enabled_graph_optimizations' not in stored and graph in ('safe', 'aggressive', 'off'):
+        values = settings(dict(stored, graph='off' if graph == 'off' else 'default'))
+        previous = dict(values, graph=graph)
+        del previous['enabled_graph_optimizations']
+        if 'disabled_graph_optimizations' not in stored:
+            for key in ('disabled_graph_optimizations', 'build_stats', 'regen_debug'): del previous[key]
+        return values, text == _render_environment(previous)
+    values = settings(stored)
     return values, text == environment(values) or text == environment(values, legacy=True)
 
 
@@ -597,8 +622,8 @@ def gui(backend):
     variables, fields, inherits, pages = {}, {}, {}, {}
     inherit_fields = {}
     reset_buttons = []
-    groups = [('Build', ('mode', 'strict')), ('Performance', ('jobs', 'load', 'graph', 'recursive_cache', 'disabled_graph_optimizations', 'build_stats', 'regen_debug')), ('Workspaces', ('workspace', 'root'))]
-    labels = dict(disabled_graph_optimizations='Excluded graph optimizations', build_stats='Build statistics', regen_debug='Regeneration explanations', mode='Build mode', strict='Strict compatibility', jobs='Parallel jobs', load='Load limit', graph='Graph optimizations', recursive_cache='Recursive no-op cache', workspace='Persistent workspace', root='Workspace cache root')
+    groups = [('Build', ('mode', 'strict')), ('Performance', ('jobs', 'load', 'graph', 'recursive_cache', 'enabled_graph_optimizations', 'disabled_graph_optimizations', 'build_stats', 'regen_debug')), ('Workspaces', ('workspace', 'root'))]
+    labels = dict(enabled_graph_optimizations='Optional graph optimizations', disabled_graph_optimizations='Excluded graph optimizations', build_stats='Build statistics', regen_debug='Regeneration explanations', mode='Build mode', strict='Strict compatibility', jobs='Parallel jobs', load='Load limit', graph='Graph optimizations', recursive_cache='Recursive no-op cache', workspace='Persistent workspace', root='Workspace cache root')
     error = tk.StringVar(app)
     status = tk.StringVar(app, value='Loading package catalog...')
 

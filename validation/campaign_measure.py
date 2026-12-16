@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Openmktr contributors
 # SPDX-License-Identifier: MPL-2.0
-"""Evidence accounting for the local Aggressive performance campaign.
+"""Evidence accounting for the local default performance campaign.
 
 No GNU tools are required. Confidence bounds concern the population median of
 independent paired ratios, not every invocation or simultaneous per-cell bounds.

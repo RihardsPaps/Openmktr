@@ -14,11 +14,42 @@ import tempfile
 import time
 import unittest
 
+from graph_features import ALL_FEATURES
+
 
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
 
 
 class EmissionShards(unittest.TestCase):
+    @unittest.skipUnless(Path("/proc/self/fd").exists(), "Linux fault interposition")
+    def test_parallel_script_sync_failure_preserves_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "faults.so"
+            subprocess.run(["clang", "-std=c17", "-shared", "-fPIC",
+                            str(Path(__file__).with_name("generation_faults.c")),
+                            "-ldl", "-o", str(library)], check=True)
+            command = [str(BINARY), "--ninja", "-j8", "--stats_json=stats", "all"]
+            makefile = root / "Makefile"
+            makefile.write_text("all: ; @true\n")
+            subprocess.run(command, cwd=root, check=True, capture_output=True)
+            graph = root / "build.ninja"
+            old = graph.resolve()
+            targets = " ".join(f"out{i}" for i in range(96))
+            makefile.write_text(f"all: {targets}\n{targets}:\n"
+                                "\t@printf '%s' '" + "x" * 4200 + "' > $@\n")
+            failed = subprocess.run(command, cwd=root, capture_output=True,
+                                    env=dict(os.environ, LD_PRELOAD=str(library),
+                                             OMKTR_TEST_GENERATION_FAULT="script-sync"))
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b"cannot sync immutable graph object", failed.stderr)
+            self.assertEqual(graph.resolve(), old)
+            subprocess.run(command, cwd=root, check=True, capture_output=True)
+            self.assertNotEqual(graph.resolve(), old)
+            self.assertTrue(any(json.loads(line)["counters"].get(
+                "generation.parallel_object_syncs", 0) >= 96
+                for line in (root / "stats").read_text().splitlines()))
+
     def test_regular_wrapper_keeps_eager_generation_validation(self):
         with tempfile.TemporaryDirectory(prefix="omktr-wrapper-eager-") as tmp:
             root = Path(tmp)
@@ -356,7 +387,7 @@ class EmissionShards(unittest.TestCase):
                 nonlocal steps
                 steps += 1
                 stats = root / f"stats-{steps}.jsonl"
-                args = [str(BINARY), "--ninja", "-j1", "--graph_optimizations=aggressive",
+                args = [str(BINARY), "--ninja", "-j1", *ALL_FEATURES,
                         "--incremental_emission=reuse", "--resolved_subgraphs=reuse",
                         f"--stats_json={stats}", "all"]
                 if shards:
@@ -488,7 +519,7 @@ class EmissionShards(unittest.TestCase):
             names = [f"unit-{i:05}.out" for i in range(12288)]
             inserted = "unit-inserted.out"
             stats = root / "stats.jsonl"
-            args = [str(BINARY), "--ninja", "-j1", "--graph_optimizations=aggressive",
+            args = [str(BINARY), "--ninja", "-j1", *ALL_FEATURES,
                     "--incremental_emission=reuse", "--resolved_subgraphs=reuse",
                     f"--stats_json={stats}", "all"]
 
@@ -630,7 +661,7 @@ class EmissionShards(unittest.TestCase):
 
             stats = root / "stats.jsonl"
             args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                    "--graph_optimizations=aggressive", "--incremental_emission=reuse",
+                    *ALL_FEATURES, "--incremental_emission=reuse",
                     "--resolved_subgraphs=reuse", f"--stats_json={stats}", "all"]
             run(args)
             reordered = names.copy()
@@ -710,7 +741,7 @@ class EmissionShards(unittest.TestCase):
             subprocess.run(["clang", "-std=c17", "-O2", "-shared", "-fPIC",
                             str(source), "-ldl", "-o", str(library)], check=True)
             args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                    "--graph_optimizations=aggressive", "--incremental_emission=reuse",
+                    *ALL_FEATURES, "--incremental_emission=reuse",
                     "--resolved_subgraphs=reuse", "all"]
 
             def convert(env=None, regen=False):
@@ -858,7 +889,7 @@ class EmissionShards(unittest.TestCase):
                 root = Path(tmp)
                 environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
                 args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                        "--graph_optimizations=aggressive", "--incremental_emission=reuse",
+                        *ALL_FEATURES, "--incremental_emission=reuse",
                         "--resolved_subgraphs=reuse", "all"]
 
                 def run(args, env=environment):
@@ -925,7 +956,7 @@ class EmissionShards(unittest.TestCase):
                 root = Path(tmp)
                 environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
                 args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                        "--graph_optimizations=aggressive", "--incremental_emission=reuse",
+                        *ALL_FEATURES, "--incremental_emission=reuse",
                         "--resolved_subgraphs=reuse", "all"]
 
                 def run(command, env=environment):
@@ -1018,7 +1049,7 @@ class EmissionShards(unittest.TestCase):
             root = Path(tmp)
             environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
             args = [str(BINARY), "--ninja", "--regen", "-j1", "--emission_shards=force",
-                    "--graph_optimizations=aggressive", "--incremental_emission=reuse",
+                    *ALL_FEATURES, "--incremental_emission=reuse",
                     "--resolved_subgraphs=reuse", "all"]
 
             def run(*args, expected=0):

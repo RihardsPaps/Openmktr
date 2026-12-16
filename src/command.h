@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain interned keys alongside the stable recipe export map.
+// Separate included-makefile read tracking from Ninja command publication.
+// Share the VPATH link preservation check between direct and Ninja recipes.
 // Share prerequisite observations with the initial parallel graph walk.
 // Track literal export revisions for unobserved no-op recipes.
 // Retain ordered export names for one command evaluator.
@@ -354,6 +357,10 @@ struct RuntimeRecipeProfile {
   size_t deferred = 0;
 };
 
+bool PrepareBootstrapReads(const DepNode& node,
+                           Evaluator* evaluator,
+                           const std::string& directory,
+                           std::vector<Command>* commands);
 bool MakeRuntimeRecipe(const DepNode& node,
                        Evaluator* evaluator,
                        const std::string& directory,
@@ -419,6 +426,25 @@ struct Command {
   size_t double_colon_group = static_cast<size_t>(-1);
 };
 
+// A prerequisite can create a source link before a dummy recipe runs. Keep
+// the link and its source timestamp for literal shell no-ops, but detach it
+// before any recipe that might write through to the source tree.
+inline bool PreservesVpathLink(const std::vector<Command>& commands,
+                               std::string_view shell,
+                               std::string_view flags) {
+  if (commands.size() != 1)
+    return false;
+  const auto& command = commands.front();
+  if (!command.runtime_sidecar.empty() ||
+      (command.cmd != "true" && command.cmd != ":"))
+    return false;
+  if (!command.shell.empty())
+    shell = command.shell;
+  if (!command.shellflag.empty())
+    flags = command.shellflag;
+  return (shell == "/bin/sh" || shell == "/bin/bash") && flags == "-c";
+}
+
 class CommandEvaluator {
  public:
   explicit CommandEvaluator(Evaluator* ev);
@@ -453,6 +479,7 @@ class CommandEvaluator {
                          bool discard);
   std::vector<std::pair<Symbol, uint64_t>> literal_exports_;
   std::map<std::string, char> export_names_;
+  std::vector<Symbol> export_symbols_;
   std::vector<std::string> ambient_;
   uint64_t export_epoch_ = UINT64_MAX;
   FileObservationCache observations_;

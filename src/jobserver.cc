@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Start a direct build's shared FIFO only when its first process needs it.
 // Let surviving child jobs use the inherited slot as siblings finish.
 // Own the recursive jobserver across both direct and Ninja launches.
 // Coordinate sibling writers of the same output across process boundaries.
@@ -92,6 +93,18 @@ struct ProcessAdmission {
   std::condition_variable available;
   int active = 0;
   bool load_warning = false;
+  JobserverOwner* pending = nullptr;
+
+  // Called under mutex. The first process establishes the environment before
+  // its admission callback can start any ready-queue workers.
+  void StartJobserver() {
+    if (!pending)
+      return;
+    JobserverOwner* owner = pending;
+    pending = nullptr;
+    if (!owner->Start())
+      LOG("cannot create direct jobserver; serializing recursive recipes");
+  }
 };
 
 // Called with state.read_mu held. The descriptor carries wakeups,
@@ -168,12 +181,29 @@ void ReturnToken(int fd) {
 }  // namespace
 
 JobserverOwner::~JobserverOwner() {
+  if (deferred_) {
+    auto& admission = SessionService<ProcessAdmission>();
+    std::lock_guard<std::mutex> lock(admission.mutex);
+    if (admission.pending == this)
+      admission.pending = nullptr;
+  }
   if (fifo_fd_ >= 0)
     close(fifo_fd_);
   if (!fifo_.empty()) {
     unsetenv("KATI_JOBSERVER_FIFO");
     unlink(fifo_.c_str());
   }
+}
+
+void JobserverOwner::Defer() {
+  const char* inherited = getenv("KATI_JOBSERVER_FIFO");
+  if (inherited && *inherited)
+    return;
+  auto& admission = SessionService<ProcessAdmission>();
+  std::lock_guard<std::mutex> lock(admission.mutex);
+  CHECK(!admission.pending);
+  admission.pending = this;
+  deferred_ = true;
 }
 
 bool JobserverOwner::Start() {
@@ -235,6 +265,12 @@ bool JobserverOwner::Start() {
 }
 
 bool IsKatiJobserverAvailable() {
+  // A recursive command checks the shared budget before taking its lease.
+  {
+    auto& admission = SessionService<ProcessAdmission>();
+    std::lock_guard<std::mutex> lock(admission.mutex);
+    admission.StartJobserver();
+  }
   // Do not consume a token: a valid jobserver may currently have none free.
   int fd = OpenKatiJobserver();
   if (fd < 0)
@@ -503,6 +539,7 @@ JobLease::~JobLease() {
 ProcessLease::ProcessLease() {
   auto& admission = SessionService<ProcessAdmission>();
   std::unique_lock<std::mutex> lock(admission.mutex);
+  admission.StartJobserver();
   const int limit = std::max(1, g_flags.num_jobs);
   while (GetBuildSignal() == 0) {
     if (admission.active < limit) {

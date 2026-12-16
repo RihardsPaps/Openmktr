@@ -136,7 +136,7 @@ Budgets are 16 MiB stored, 64 MiB validation/recording work, 8,192 cache entries
 and 1 MiB/8,192 observations per query. Oversized identities, invalid records,
 publication failures and budget exhaustion fall back to uncached resolution.
 `--disable_graph_optimization=resolution` provides an ablation; `off` disables it.
-`safe` and `aggressive` enable it independently of evaluation memoization.
+Default enables it independently of evaluation memoization.
 
 ## Diagnostics
 
@@ -342,8 +342,8 @@ Runtime revision `fd7573bdd7e0166d3f97fa5d41e29b0e2613ae3f` is compared with the
 original `77a397f` binary using the same pinned cloud Chimera toolchain. Both
 normal and sanitizer binaries embed the recorded runtime revision.
 
-All 28 portable checks pass, including 858/858 snapshots in each of the safe
-and aggressive profiles, with zero quarantined crashes. Coverage includes
+That revision passed all 28 portable checks, including 858/858 snapshots
+under each of the two profiles available then, with zero quarantined crashes. Coverage includes
 14 architecture cases, 187 correctness cases per profile, 45 runtime-recipe
 cases, 58 graph cases, 30 workspace cases and 12 jobserver cases. Both builds
 and all 17 ASan/UBSan checks pass. The session ownership/arena unit also runs

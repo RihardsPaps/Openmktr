@@ -424,7 +424,7 @@ Var* IncrementalEvaluator::StateBinding(const std::string& observation) {
 }
 
 bool IncrementalEvaluator::AdmitRecording() {
-  if (!enabled_ || admission_disabled_)
+  if (!CanRecord())
     return false;
   const size_t hits = hits_ - window_hits_;
   const size_t misses = misses_ - window_misses_;
@@ -465,8 +465,8 @@ void IncrementalEvaluator::AccountRecording(size_t bytes) {
 bool IncrementalEvaluator::BeginStatement(const Stmt* statement) {
   // A validated prefix describes the filesystem before later applied effects.
   // Its ordered query replay must run before caches may inspect current state.
-  if (HasValidatedEvaluationPrefix() || !AdmitRecording() ||
-      g_flags.graph_optimizations != Flags::GraphOptimizations::kAggressive)
+  if (!CanRecord() || HasValidatedEvaluationPrefix() || !AdmitRecording() ||
+      !g_flags.GraphOptimizationEnabled("statement_replay"))
     return false;
   // Nested eval creates mutations inside an expansion. That expansion must
   // execute normally; its child statements can still replay independently.
@@ -1048,11 +1048,10 @@ IncrementalEvaluator::FingerprintRef IncrementalEvaluator::Fingerprint(
 }
 
 bool IncrementalEvaluator::ShouldTrace(const Value* expression) {
-  return !HasValidatedEvaluationPrefix() && AdmitRecording() &&
+  return CanRecord() && !HasValidatedEvaluationPrefix() && AdmitRecording() &&
          regions_.size() < 128 &&
          expression->IsIncrementalCandidate(
-             g_flags.graph_optimizations ==
-             Flags::GraphOptimizations::kAggressive);
+             g_flags.GraphOptimizationEnabled("statement_replay"));
 }
 
 bool IncrementalEvaluator::Begin(const Value* expression, std::string* output) {

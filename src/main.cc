@@ -1,4 +1,13 @@
 // FORK MODIFICATION NOTICE (2026)
+// Allow small stamp validation when the optional monitor is absent.
+// Advance eligible recursive import hints only after successful Ninja builds.
+// Keep a shared direct job budget without creating a FIFO on a no-op build.
+// Certify quiet include passes with absent markers and generated leaves.
+// Revalidate small effect-free stamps under the existing build lock.
+// Avoid unused include certificates and redundant single-root probes.
+// Test ordinary Ninja input timestamps in the existing recipe supervisor.
+// Run supervised generation in a fresh forked session without reloading omktr.
+// Adopt current intermediate consumers on the first Ninja invocation.
 // Share one invocation-owned jobserver across direct recursive builds.
 // Avoid constructing the symbol table for unchanged regeneration requests.
 // Spawn supervised build stages in their own process groups without an
@@ -40,6 +49,8 @@
 // Keep exported-variable effects at actual recipe and import boundaries.
 // Dispatch build-only recipe guards from immutable sealed launch snapshots.
 // Keep held recipe admission out of independently launched child Ninja graphs.
+// Provide the same per-launch recursion lock to safe deferred recipes.
+// Read packed and standalone prerequisite manifests for Ninja freshness checks.
 // Honor low-resolution outputs in native freshness and automatic-input helpers.
 // Capture caller environments and preflight effects before speculative imports.
 // Reject nonregular graph artifacts before reading their bounded header.
@@ -150,6 +161,7 @@
 #include "ninja_launcher.h"
 #include "parser.h"
 #include "process.h"
+#include "recipe_state.h"
 #include "recursive_cache.h"
 #include "regen.h"
 #include "regen_dump.h"
@@ -182,14 +194,22 @@ static void InstallBuildSignals(const char* role) {
       PERROR("install %s signal handler", role);
 }
 
+static int RunMain(int argc, char** argv, const ConverterRouteStats& route);
+
+struct BuildGeneration {
+  int argc;
+  int lock_fd;
+  const char* directory;
+};
+
 static pid_t StartBuildChild(char** args,
-                             const char* directory,
+                             const BuildGeneration* generation,
                              const sigset_t& signals,
                              const sigset_t& previous) {
   // The supervisor keeps signals blocked until it can forward them. The
   // child restores the original mask after establishing its own group.
   posix_spawnattr_t attr;
-  if (!directory && posix_spawnattr_init(&attr) == 0) {
+  if (!generation && posix_spawnattr_init(&attr) == 0) {
     pid_t child;
     const bool started =
         posix_spawnattr_setpgroup(&attr, 0) == 0 &&
@@ -204,8 +224,10 @@ static pid_t StartBuildChild(char** args,
       return child;
   }
 
-  // Keep portable chdir support for -C and execvp's error handling if
-  // spawn cannot launch the requested program.
+  // Generation starts while the supervisor is still single-threaded. Keep
+  // its separate process group, but avoid loading this executable twice.
+  if (generation)
+    fflush(nullptr);
   pid_t child = fork();
   if (child < 0)
     PERROR("fork build");
@@ -215,8 +237,19 @@ static pid_t StartBuildChild(char** args,
     for (int sig : {SIGHUP, SIGINT, SIGTERM})
       signal(sig, SIG_DFL);
     sigprocmask(SIG_SETMASK, &previous, nullptr);
-    if (directory && chdir(directory) != 0)
-      PERROR("chdir build subprocess");
+    if (generation) {
+      close(generation->lock_fd);
+      // RunMain will apply -C once, relative to the original directory.
+      if (generation->directory && chdir(generation->directory) != 0)
+        PERROR("chdir build subprocess");
+      int status;
+      {
+        BuildSession session;
+        status = RunMain(generation->argc, args, {});
+      }
+      fflush(nullptr);
+      _exit(status);
+    }
     execvp(args[0], args);
     PERROR("execute build subprocess");
   }
@@ -229,7 +262,7 @@ static pid_t StartBuildChild(char** args,
 
 // Keep the lock in the supervisor until the child (including Ninja's launcher)
 // has finished. Neither recipes nor restarted generation processes inherit it.
-static int BuildSubprocess(char** args, const char* directory) {
+static int BuildSubprocess(char** args, const BuildGeneration* generation) {
   if (build_signal)
     return 128 + build_signal;
   sigset_t signals, previous;
@@ -238,7 +271,7 @@ static int BuildSubprocess(char** args, const char* directory) {
     sigaddset(&signals, sig);
   if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0)
     PERROR("block build signals");
-  const pid_t child = StartBuildChild(args, directory, signals, previous);
+  const pid_t child = StartBuildChild(args, generation, signals, previous);
   build_child = child;
   sigprocmask(SIG_SETMASK, &previous, nullptr);
   int status;
@@ -254,6 +287,50 @@ static int RunGeneratedNinja(GenerationReader& generation,
                              const std::string& launcher,
                              int argc,
                              char** argv);
+
+static void FindFirstMakefile();
+
+static void AppendInvocationArgument(std::string_view arg, std::string* args) {
+  // Preserve boundaries: ["A=x y", "B=z"] and ["A=x", "y B=z"] differ.
+  if (!args->empty())
+    *args += ' ';
+  *args += std::to_string(arg.size());
+  *args += ':';
+  *args += arg;
+}
+
+static bool ReuseBuildGraph(const std::vector<char*>& generation) {
+  if (g_flags.import_root || g_flags.enable_stat_logs || g_flags.stats_json ||
+      g_flags.regen_debug || !g_flags.diagnostic_arg_indices.empty() ||
+      g_flags.GraphOptimizationEnabled("graph_capsules") ||
+      (g_flags.GraphOptimizationEnabled("monitor") && MonitorSocketPresent()) ||
+      getenv("OMKTR_RECURSIVE_CACHE"))
+    return false;
+  // Bound duplicated work when the isolated generator is needed after all.
+  struct stat stamp;
+  if (stat(GetNinjaStampFilename().c_str(), &stamp) ||
+      !S_ISREG(stamp.st_mode) || stamp.st_size > 64 * 1024)
+    return false;
+  FindFirstMakefile();
+  if (g_flags.makefiles.empty() ||
+      std::any_of(g_flags.makefiles.begin(), g_flags.makefiles.end(),
+                  [](const char* name) { return !name || !strcmp(name, "-"); }))
+    return false;
+  std::string args;
+  for (const char* argument : generation)
+    AppendInvocationArgument(argument, &args);
+  // Match the generator's job environment during validation only. The
+  // launcher inherits the caller's settings even if regeneration is needed.
+  const char* prior = getenv("KATI_JOBS");
+  const bool had_jobs = prior != nullptr;
+  const std::string saved = prior ? prior : "";
+  if (setenv("KATI_JOBS", std::to_string(g_flags.num_jobs).c_str(), 1))
+    return false;
+  const bool reused = ReuseSimpleStamp(GetWallTime(), args);
+  if (had_jobs ? setenv("KATI_JOBS", saved.c_str(), 1) : unsetenv("KATI_JOBS"))
+    PERROR("restore KATI_JOBS");
+  return reused;
+}
 
 static int HandleBuild(int argc, char** argv) {
   std::string executable = GetExecutablePath();
@@ -297,6 +374,7 @@ static int HandleBuild(int argc, char** argv) {
   if (HANDLE_EINTR(fcntl(lock_fd.get(), F_SETLKW, &lock)) < 0)
     PERROR("lock build");
 
+  bool existing = false;
   if (ScopedFd graph(
           open(GetNinjaFilename().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
       graph.get() >= 0) {
@@ -314,6 +392,7 @@ static int HandleBuild(int argc, char** argv) {
     if (!HasPrefix(std::string_view(header, length), "# Generated by kati "))
       ERROR("refusing to overwrite unrelated graph: %s",
             GetNinjaFilename().c_str());
+    existing = true;
   } else if (errno != ENOENT) {
     PERROR("read existing build graph");
   }
@@ -323,9 +402,16 @@ static int HandleBuild(int argc, char** argv) {
   int status;
   {
     ScopedTimeReporter tr("graph validation and generation time");
-    generation.push_back(nullptr);
-    status = BuildSubprocess(generation.data(),
-                             g_flags.working_dir ? invocation_dir : nullptr);
+    const BuildGeneration child{static_cast<int>(generation.size()),
+                                lock_fd.get(),
+                                g_flags.working_dir ? invocation_dir : nullptr};
+    if (existing && ReuseBuildGraph(generation)) {
+      fprintf(stderr, "No need to regenerate ninja file\n");
+      status = build_signal ? 128 + build_signal : 0;
+    } else {
+      generation.push_back(nullptr);
+      status = BuildSubprocess(generation.data(), &child);
+    }
   }
   if (status == 0) {
     std::string jobs = "-j" + std::to_string(g_flags.num_jobs);
@@ -353,6 +439,8 @@ static int HandleBuild(int argc, char** argv) {
     status = RunGeneratedNinja(
         reader, std::string(Basename(GetNinjaShellScriptFilename())),
         ninja.size(), ninja.data());
+    if (status == 0 && g_flags.AdaptiveRecursiveImport())
+      RecordRecursiveBuild(Basename(reader.directory()));
     const std::string dirty_marker =
         GenerationPath(g_flags.ninja_dir ? g_flags.ninja_dir : ".",
                        ".kati_recursive_source_dirty");
@@ -475,7 +563,7 @@ int HandleLowResolutionManifestCurrent(int argc, char** argv) {
   if (argc != 5 || (strcmp(argv[3], "0") != 0 && strcmp(argv[3], "1") != 0))
     return 1;
   std::string manifest;
-  if (!ReadGraphCache(argv[4], &manifest))
+  if (!ReadNinjaInputs(argv[4], &manifest))
     return 1;
   std::string_view inputs(manifest);
   std::string_view field;
@@ -607,11 +695,21 @@ int HandleIntermediateCurrent(const char* output,
     auto state = states.find(name);
     if (state != states.end()) {
       std::string expected, successful;
-      if (!ReadNinjaRecipeState(state->second, &expected) ||
-          !ReadNinjaRecipeState(
-              NinjaRecipeStateOwner(state->second) + ".success", &successful) ||
-          expected != successful)
+      if (!ReadNinjaRecipeState(state->second, &expected))
         return false;
+      // As in the ordinary recipe guard, a prebuilt tree can be current
+      // before its first successful receipt. Only an absent receipt permits
+      // timestamp-only adoption. Reject unreadable or changed records.
+      const std::string receipt =
+          NinjaRecipeStateOwner(state->second) + ".success";
+      struct stat st;
+      if (lstat(receipt.c_str(), &st) == 0) {
+        if (!ReadNinjaRecipeState(receipt, &successful) ||
+            expected != successful)
+          return false;
+      } else if (errno != ENOENT) {
+        return false;
+      }
     }
     for (const auto* list : {&node.deps, &node.order_only}) {
       std::string_view inputs = *list, input;
@@ -1179,8 +1277,8 @@ static int Run(char** argv,
     // writable temporary storage, keep the serial recursive fallback.
     std::optional<JobserverOwner> jobserver;
     if (!g_flags.generate_ninja && g_flags.num_jobs > 1 && !g_flags.explain &&
-        !g_flags.is_syntax_check_only && !jobserver.emplace().Start())
-      LOG("cannot create direct jobserver; serializing recursive recipes");
+        !g_flags.is_syntax_check_only)
+      jobserver.emplace().Defer();
 
     /*
      * GNU make compatibility:
@@ -1274,8 +1372,13 @@ static int Run(char** argv,
             g_flags.GraphOptimizationEnabled("includes"));
         MakeDep(&ev, ev.rules(), ev.rule_vars(), include_targets,
                 &include_nodes, &include_storage, false);
-        include_observations_valid = observations.valid();
-        include_observations = observations.Identities();
+        // The resolver can reuse observations in either mode. Only the
+        // Ninja stamp needs the serialized identities for a certificate.
+        if (g_flags.generate_ninja && !g_flags.explain &&
+            observations.valid()) {
+          include_observations_valid = true;
+          include_observations = observations.Identities();
+        }
       }
 
       // Optional includes without a producing rule are valid and must remain
@@ -1301,6 +1404,13 @@ static int Run(char** argv,
         // an unconditional double-colon recipe. Do not remake parser inputs
         // with such recipes, just as for a literal empty prerequisite list.
         if (unconditional) {
+          continue;
+        }
+        // Deferral only helps when another include can make progress.
+        // A lone root always goes to Exec, which checks its prerequisites
+        // and diagnoses missing inputs itself.
+        if (include_nodes.size() == 1) {
+          include_remake_nodes.push_back(include);
           continue;
         }
         // A generated include can introduce rules needed to remake another
@@ -1417,8 +1527,15 @@ static int Run(char** argv,
                 // resolution to the include and VPATH checks below.
                 auto track = [&](Symbol output) {
                   struct stat metadata;
-                  if (stat(output.c_str(), &metadata) != 0)
-                    return false;
+                  if (stat(output.c_str(), &metadata) != 0) {
+                    // An empty rule can stand in for an order-only marker.
+                    // Certify its absence, never an unreadable file.
+                    if (errno != ENOENT || !node->has_rule ||
+                        !node->implicit_outputs.empty())
+                      return false;
+                    tracked_paths.emplace_back(node, output);
+                    return true;
+                  }
                   if (S_ISREG(metadata.st_mode))
                     tracked_paths.emplace_back(node, output);
                   else if (!S_ISDIR(metadata.st_mode))
@@ -1466,6 +1583,38 @@ static int Run(char** argv,
                   cache.AddIncludeFreshnessDep(path.str());
                 else
                   cache.AddExtraFileDep(path.str());
+              }
+              // A compiler can refresh both the individual dependency files
+              // and the combined include without changing any bytes. Admit
+              // only independent generated leaves. Shared inputs, chains and
+              // ordinary source files retain the stricter metadata check.
+              std::unordered_set<const DepNode*> consumed, shared;
+              for (const auto& entry : freshness) {
+                for (const auto& dep : entry.first->deps) {
+                  if (!consumed.insert(dep.second).second)
+                    shared.insert(dep.second);
+                }
+              }
+              auto ordinary = [](const DepNode* n) {
+                return !n->cmds.empty() && !n->intermediate &&
+                       !n->vpath_provider.IsValid() &&
+                       n->implicit_outputs.empty();
+              };
+              for (const auto& root : include_remake_nodes) {
+                const DepNode* parent = root.second;
+                if (!ordinary(parent) || consumed.count(parent) ||
+                    !cache.IsParsedMakefile(parent->output.str()) ||
+                    !std::all_of(parent->deps.begin(), parent->deps.end(),
+                                 [&](const NamedDepNode& input) {
+                                   return ordinary(input.second);
+                                 }))
+                  continue;
+                for (const auto& input : parent->deps) {
+                  const DepNode* child = input.second;
+                  cache.AddIncludeEdge(
+                      child->output.str(), parent->output.str(),
+                      child->deps.empty() && !shared.count(child));
+                }
               }
               cache.CertifyIncludeEvaluation();
               LOG_STAT("include certificate: %zu paths", tracked_paths.size());
@@ -1771,8 +1920,8 @@ static int HandleRunNinja(const char* load,
 
   std::string& state = resources.load_state;
   const char* graph_settings = getenv("KATI_GRAPH_SETTINGS");
-  if (graph_settings && (!strcmp(graph_settings, "v1:aggressive") ||
-                         HasPrefix(graph_settings, "v1:aggressive:"))) {
+  if (graph_settings && (!strcmp(graph_settings, "v1:default") ||
+                         HasPrefix(graph_settings, "v1:default:"))) {
     const char* temporary_directory = getenv("TMPDIR");
     resources.recursion_state =
         std::string(temporary_directory && *temporary_directory
@@ -2073,7 +2222,10 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       return RunGeneratedNinja(*generation, argv[3], argc - 4, argv + 4);
     } else if (!strcmp(argv[1], "--internal-run-ninja") && argc >= 4) {
       return HandleRunNinja(argv[2], argv[3], argc - 4, argv + 4);
-    } else if (recipe && argc >= 5 && argc <= 7) {
+    } else if (recipe && argc >= 5) {
+      const int guard_argc = argc > 7 ? argc - 6 : 0;
+      if (guard_argc)
+        argc = 7;
       std::string script;
       if (recipe_file) {
         if (!ReadGraphCache(argv[4], &script))
@@ -2108,8 +2260,31 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
           ERROR(
               "invalid successful workspace recipe state; regenerate the "
               "workspace");
-        setenv("KATI_RECIPE_CHANGED",
-               recorded && previous != recipe_state ? "1" : "0", 1);
+        const bool changed = recorded && previous != recipe_state;
+        if (guard_argc) {
+          // Use the same checked manifest and timestamp semantics as the
+          // standalone guard. A changed recipe must always run. Adopt a
+          // current prebuilt file with a receipt on the first traversal.
+          const bool manifest =
+              !strcmp(argv[7], "--internal-low-resolution-manifest-current");
+          const bool low =
+              !strcmp(argv[7], "--internal-low-resolution-output-current");
+          if (!manifest && !low &&
+              strcmp(argv[7], "--internal-low-resolution-up-to-date"))
+            ERROR("invalid recipe timestamp check");
+          if (!changed &&
+              !(manifest
+                    ? HandleLowResolutionManifestCurrent(guard_argc, argv + 6)
+                    : HandleLowResolutionUpToDate(guard_argc, argv + 6, low))) {
+            unlink((owner + ".reads-pending").c_str());
+            if (!recorded)
+              WriteNinjaRecipeState(success_file, recipe_state);
+            if (load_slot >= 0)
+              close(load_slot);
+            return GetBuildSignal() ? 128 + GetBuildSignal() : 0;
+          }
+        }
+        setenv("KATI_RECIPE_CHANGED", changed ? "1" : "0", 1);
         setenv("KATI_RECIPE_STATE_PATH", owner.c_str(), 1);
         unlink((owner + ".reads-pending").c_str());
       }
@@ -2210,14 +2385,8 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       ++diagnostic;
       continue;
     }
-    if (!orig_args.empty())
-      orig_args += ' ';
-    // Preserve argument boundaries: ["A=x y", "B=z"] and
-    // ["A=x", "y B=z"] must invalidate each other's graph.
     const std::string_view arg(argv[i]);
-    orig_args += std::to_string(arg.size());
-    orig_args += ':';
-    orig_args += arg;
+    AppendInvocationArgument(arg, &orig_args);
     if (admission_arg != g_flags.capsule_admission_arg_indices.end() &&
         i == *admission_arg) {
       ++admission_arg;

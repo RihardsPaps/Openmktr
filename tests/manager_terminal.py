@@ -54,7 +54,7 @@ def main():
             os.kill(pid, signal.SIGWINCH)
             time.sleep(.15)
             send(' c')
-            for name in ('disabled_graph_optimizations', 'build_stats', 'regen_debug', 'mode', 'jobs', 'load', 'graph', 'recursive_cache', 'strict', 'workspace', 'root'):
+            for name in ('disabled_graph_optimizations', 'enabled_graph_optimizations', 'build_stats', 'regen_debug', 'mode', 'jobs', 'load', 'graph', 'recursive_cache', 'strict', 'workspace', 'root'):
                 expect(name + ':')
                 send('\n')
             expect('Staged.')

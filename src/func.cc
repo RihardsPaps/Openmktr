@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Pass exact input revisions to the single-pattern filter.
+// Borrow the last argument of filters and substitutions for immediate use.
+// Allocate explicit call arguments together and keep blank bindings stable.
+// Skip nonmatching words for single-pattern filters.
 // Borrow glob results during ordinary direct execution.
 // Scan lastword from the end and avoid retaining immediate eval temporaries.
 // Share replay metadata with dispatch and allocate call bindings together.
@@ -58,6 +62,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <forward_list>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -144,7 +149,8 @@ void PatsubstFunc(const std::vector<Value*>& args,
                   std::string* s) {
   const std::string&& pat_str = args[0]->Eval(ev);
   const std::string&& repl = args[1]->Eval(ev);
-  const std::string&& str = args[2]->Eval(ev);
+  std::string scratch;
+  const auto str = args[2]->EvalImmediate(ev, &scratch);
   Pattern(pat_str).SubstituteWords(str, repl, Pattern::Substitution::Patsubst,
                                    s);
 }
@@ -160,7 +166,8 @@ void StripFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 void SubstFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   const std::string&& pat = args[0]->Eval(ev);
   const std::string&& repl = args[1]->Eval(ev);
-  const std::string&& str = args[2]->Eval(ev);
+  std::string scratch;
+  const auto str = args[2]->EvalImmediate(ev, &scratch);
   if (pat.empty()) {
     *s += str;
     *s += repl;
@@ -171,11 +178,11 @@ void SubstFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     size_t found = str.find(pat, index);
     if (found == std::string::npos)
       break;
-    s->append(std::string_view(str).substr(index, found - index));
+    s->append(str.substr(index, found - index));
     s->append(repl);
     index = found + pat.size();
   }
-  s->append(std::string_view(str).substr(index));
+  s->append(str.substr(index));
 }
 
 void FindstringFunc(const std::vector<Value*>& args,
@@ -192,10 +199,20 @@ void FilterFunc(const std::vector<Value*>& args,
                 Evaluator* ev,
                 std::string* s) {
   const std::string&& pat_buf = args[0]->Eval(ev);
-  const std::string&& text = args[1]->Eval(ev);
+  std::string scratch;
+  uint64_t revision;
+  const auto text = args[1]->EvalImmediate(ev, &scratch, &revision);
   std::vector<Pattern> pats;
-  for (auto pat : WordScanner(pat_buf))
+  for (auto pat : WordScanner(pat_buf)) {
+    if (pat.size() == pat_buf.size()) {
+      if (exclude)
+        Pattern(pat).FilterWords(text, s, true);
+      else
+        ev->FilterSimpleVariable(pat, text, revision, s);
+      return;
+    }
     pats.emplace_back(pat);
+  }
   WordWriter ww(s);
   for (auto tok : WordScanner(text)) {
     const bool matched =
@@ -855,9 +872,12 @@ void VarVisibilityFunc(const std::vector<Value*>& args,
 }
 
 void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
-  const Symbol tmpvar_names[] = {
-      Intern("0"), Intern("1"), Intern("2"), Intern("3"), Intern("4"),
-      Intern("5"), Intern("6"), Intern("7"), Intern("8"), Intern("9")};
+  // The symbol table preallocates every one-byte name at its byte index.
+  // Retain the original sequence of intern events when observers need it.
+  if (!ev->CanSummarizePreparedOperations()) {
+    for (char c = '0'; c <= '9'; ++c)
+      Intern(std::string_view(&c, 1));
+  }
 
   ev->CheckStack();
   const std::string&& func_name_buf = args[0]->Eval(ev);
@@ -869,8 +889,9 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     KATI_WARN_LOC(ev->loc(), "*warning*: undefined user function: %s",
                   func_sym.c_str());
   }
-  // Expand all arguments before installing any binding. An outer call can
-  // require extra blank slots, so each address must survive vector growth.
+  // Expand all arguments before installing any binding. Keep the explicit
+  // arguments in one allocation. A nested call can need extra blank slots,
+  // which must not invalidate the addresses already installed.
   struct Argument {
     explicit Argument(std::string text)
         : value(std::move(text), VarOrigin::AUTOMATIC, nullptr, Loc()) {}
@@ -878,27 +899,27 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     std::optional<EvaluationLocalBinding> local;
     std::optional<ScopedGlobalVar> global;
   };
-  std::vector<std::unique_ptr<Argument>> arguments;
-  arguments.reserve(args.size() - 1);
+  std::vector<std::optional<Argument>> arguments(args.size() - 1);
+  std::forward_list<Argument> blanks;
   for (size_t i = 1; i < args.size(); ++i)
-    arguments.push_back(std::make_unique<Argument>(args[i]->Eval(ev)));
+    arguments[i - 1].emplace(args[i]->Eval(ev));
 
   // $(0) names the function being called. Forwarding wrappers use it to
   // select another function, and nested calls must restore the outer name.
   SimpleVar called_name(func_sym.str(), VarOrigin::AUTOMATIC, nullptr, Loc());
   EvaluationLocalBinding local_name(ev, "0", &called_name);
-  ScopedGlobalVar zero(tmpvar_names[0], &called_name);
+  ScopedGlobalVar zero(Symbol::Builtin('0'), &called_name);
   for (size_t i = 1;; i++) {
-    const Symbol name = i < std::size(tmpvar_names) ? tmpvar_names[i]
-                                                    : Intern(std::to_string(i));
+    const Symbol name =
+        i < 10 ? Symbol::Builtin('0' + i) : Intern(std::to_string(i));
     if (i >= args.size()) {
       // Blank trailing arguments of an outer call.
       Var* v = ev->LookupVar(name);
       if (!v->IsDefined() || v->Origin() != VarOrigin::AUTOMATIC)
         break;
-      arguments.push_back(std::make_unique<Argument>(""));
+      blanks.emplace_front("");
     }
-    Argument& arg = *arguments[i - 1];
+    Argument& arg = i < args.size() ? *arguments[i - 1] : blanks.front();
     arg.local.emplace(ev, name.str(), &arg.value);
     arg.global.emplace(name, &arg.value);
   }
@@ -922,13 +943,18 @@ void ForeachFunc(const std::vector<Value*>& args,
   const std::string list = args[args.size() - 2]->Eval(ev);
   ev->DecrementEvalDepth();
   WordWriter ww(s);
+  Symbol name;
   for (auto tok : WordScanner(list)) {
     SimpleVar v(std::string(tok), VarOrigin::AUTOMATIC, nullptr, Loc());
     // Only ordinary foreach participates in incremental local binding replay.
     std::optional<EvaluationLocalBinding> binding;
     if (!custom_separator)
       binding.emplace(ev, varname, &v);
-    ScopedGlobalVar sv(Intern(varname), &v);
+    // A traced expansion records each intern. Otherwise the name remains
+    // fixed for the loop, and an empty list should never intern it.
+    if (!name.IsValid() || !ev->CanSummarizePreparedOperations())
+      name = Intern(varname);
+    ScopedGlobalVar sv(name, &v);
     ww.MaybeAddSeparator(separator);
     args.back()->Eval(ev, s);
   }

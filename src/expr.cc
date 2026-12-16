@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Borrow simple references once recording stops and report their revision.
+// Borrow direct references for immediate use outside incremental replay.
 // Recognize empty literals and expression lists without expanding references.
 // Reuse literal separators when folding long continued expressions.
 // Parse single-delimiter function arguments without repeated string searches.
@@ -114,7 +116,7 @@ class Literal : public Value {
 bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text) {
   // Leave possible directives, computed names and multiline input to Parser.
   if (text.empty() || (text.front() >= 'a' && text.front() <= 'z') ||
-      ev->incremental_evaluator()->enabled())
+      ev->incremental_evaluator()->CanRecord())
     return false;
   const size_t sep = text.find(":=");
   if (sep == std::string_view::npos)
@@ -266,6 +268,16 @@ class SymRef : public Value {
       return;
     ev->CheckStack();
     ev->EvalReference(name_, s);
+  }
+
+  std::string_view EvalImmediate(Evaluator* ev,
+                                 std::string* scratch,
+                                 uint64_t* revision) const override {
+    if (ev->incremental_evaluator()->CanRecord())
+      return Value::EvalImmediate(ev, scratch, revision);
+    ev->CheckStack();
+    uint64_t unused;
+    return ev->EvalReference(name_, scratch, revision ? revision : &unused);
   }
 
   virtual std::string DebugString_() const override {

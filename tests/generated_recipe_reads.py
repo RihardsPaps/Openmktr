@@ -4,6 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Focused producer/consumer checks for runtime Ninja recipe expansion."""
 
+import json
 import os
 import re
 from pathlib import Path
@@ -12,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+from graph_features import ALL_FEATURES, graph_flags
+
 
 BINARY = Path(os.environ.get(
     "OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr"
@@ -19,6 +22,163 @@ BINARY = Path(os.environ.get(
 
 
 class GeneratedRecipeReads(unittest.TestCase):
+    def test_prebuilt_dynamic_recipe_survives_equivalent_regeneration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed"
+            result = root / "result"
+            seed.write_text("a")
+            os.utime(seed, (100, 100))
+            result.write_text("prebuilt")
+            os.utime(result, (200, 200))
+            makefile = root / "Makefile"
+            rule = ("selected = reader\nreader = $(WORD):$(shell cat seed)\n"
+                    "all: result\nresult: seed\n"
+                    "\t@printf '%s' '$(call $(selected))' > $@\n")
+
+            def build(word, expected):
+                makefile.write_text("WORD = " + word + "\n" + rule)
+                run = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                                     cwd=root, capture_output=True, text=True,
+                                     timeout=20)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(result.read_text(), expected)
+
+            build("one", "prebuilt")
+            time.sleep(0.01)
+            build("one", "prebuilt")
+            self.assertEqual(result.stat().st_mtime_ns, 200000000000)
+            build("two", "two:a")
+            seed.write_text("b")
+            os.utime(seed, ns=(result.stat().st_mtime_ns + 1,) * 2)
+            build("two", "two:b")
+
+    def test_dynamic_snapshot_checks_global_revisions_after_eval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed").write_text("VALUE")
+            (root / "Makefile").write_text(
+                "all: left assign mid change right\n"
+                "VALUE := a\n"
+                "left mid right: seed\n"
+                "\t@printf '%s' '$($(file <seed))' > $@\n"
+                "assign:\n\t@$(eval target: FLAG := foo)true\n"
+                "change:\n\t@$(eval VALUE += b)true\n")
+            result = subprocess.run(
+                [str(BINARY), "build", "--stats_json=stats", "-j4", "all"],
+                cwd=root, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual([(root / name).read_text()
+                              for name in ("left", "mid", "right")],
+                             ["a", "a", "a b"])
+            counters = [json.loads(line)["counters"]
+                        for line in (root / "stats").read_text().splitlines()]
+            self.assertTrue(any(c.get("recipe.unchanged_global_snapshots")
+                                for c in counters))
+
+    def test_shared_shell_exports_track_changes_and_missing_files(self):
+        with tempfile.TemporaryDirectory(prefix="shared exports ") as tmp:
+            root = Path(tmp)
+            (root / "Makefile").write_text(
+                "".join(f"export VALUE_{i} := {i}\n" for i in range(500)) +
+                "include config.mk\nall: left right\n"
+                "left right:\n\t@printf '%s' \"$$PUBLIC $$VALUE_499\" > $@\n")
+            config = root / "config.mk"
+
+            def check(expected):
+                result = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                                        cwd=root, capture_output=True,
+                                        text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for name in ("left", "right"):
+                    self.assertEqual((root / name).read_text(), expected)
+
+            config.write_text("export PUBLIC := one '$$'\n")
+            check("one '$' 499")
+            shared = list((root / ".openmktr/.omktr-objects").glob("exports-*"))
+            self.assertEqual(len(shared), 1)
+            shared[0].unlink()
+            (root / "left").unlink()
+            check("one '$' 499")
+            config.write_text("export PUBLIC := two\n")
+            check("two 499")
+
+    def test_large_exports_preserve_overrides_and_regenerate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed").write_text("A")
+            (root / "Makefile").write_text(
+                "".join(f"export VALUE_{i} := {i}\n" for i in range(400)) +
+                "include settings.mk\nall: left right\n"
+                "right: export VALUE_399 := local\n"
+                "left right: seed\n"
+                "\t@printf '%s' '$($(file <seed))' > $@\n"
+                "\t@printf '%s' \"$$PUBLIC $$VALUE_399\" >> $@\n")
+            config = root / "settings.mk"
+            config.write_text("A := hi\nexport PUBLIC := one\n")
+
+            def check(value, last):
+                result = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                                        cwd=root, capture_output=True,
+                                        text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((root / "left").read_text(), value + last)
+                self.assertEqual((root / "right").read_text(), value + "local")
+
+            check("hione ", "399")
+            shared = list((root / ".openmktr").glob(".kati-runtime-exports-*"))
+            self.assertTrue(shared)
+            for table in shared:
+                table.unlink()
+            (root / "right").unlink()
+            check("hione ", "399")
+            config.write_text("A := ok\nexport PUBLIC := two\nunexport VALUE_399\n")
+            check("oktwo ", "")
+
+    def test_large_scoped_recipe_bindings_are_shared_and_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed").write_text("A")
+            (root / "Makefile").write_text(
+                "include settings.mk\nall: left right\n"
+                "left right: LOCAL := " + "a" * 9000 + "\n"
+                "left right: seed\n"
+                "\t@printf '%s' '$($(file <seed)) $(words $(LOCAL))' > $@\n"
+                "\t@printf '%s' \"$$PUBLIC\" >> $@\n")
+            config = root / "settings.mk"
+            config.write_text("A := hello\nexport PUBLIC := one\n")
+            command = [str(BINARY), "build", "-j4", "all"]
+
+            def check(expected):
+                result = subprocess.run(command, cwd=root, capture_output=True,
+                                        text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for name in ("left", "right"):
+                    self.assertEqual((root / name).read_text(), expected)
+
+            check("hello 1one")
+            shared = list((root / ".openmktr").glob(".kati-runtime-locals-*"))
+            self.assertEqual(len(shared), 1)
+            shared[0].unlink()
+            (root / "left").unlink()
+            check("hello 1one")
+            self.assertTrue(shared[0].exists())
+            config.write_text("A := changed\nexport PUBLIC := two\n")
+            check("changed 1two")
+
+    def test_empty_bootstrap_does_not_publish_runtime_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed").touch()
+            (root / "Makefile").write_text(
+                "-include missing.d\nmissing.d: seed\n"
+                "\t$(if $(wildcard $@),touch $@)\nall: ; @:\n")
+            subprocess.run([str(BINARY), "build", "all"], cwd=root,
+                           capture_output=True, check=True, timeout=20)
+            cache = root / ".openmktr"
+            self.assertFalse(list(cache.glob(".kati_bootstrap-*")))
+            self.assertFalse(list(cache.glob(".kati_runtime-[0-9]*")))
+
     def test_computed_substitution_names_keep_selected_definitions(self):
         self.check_expression("$($(NAME):.c=.o):$(shell :)", "a.o:",
                               "NAME = LIST\nLIST = a.c\n")
@@ -28,7 +188,7 @@ class GeneratedRecipeReads(unittest.TestCase):
     def test_export_all_keeps_implicit_runtime_definitions(self):
         self.check_expression("$(shell :)'\"$$FROM_FILE\"'", "value",
                               ".EXPORT_ALL_VARIABLES:\nFROM_FILE = value\n")
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -36,7 +196,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                     ".EXPORT_ALL_VARIABLES:\ninclude vars.mk\n"
                     "all: out\nout: seed\n"
                     "\t@$(shell :)printf '%s' \"$$FROM_FILE\" > $@\n")
-                command = [str(BINARY), "build", "--graph_optimizations=" + profile, "all"]
+                command = [str(BINARY), "build", *graph_flags(profile), "all"]
                 for value in ("first", "second"):
                     (root / "vars.mk").write_text("FROM_FILE = " + value + "\n")
                     result = subprocess.run(command, cwd=root, capture_output=True,
@@ -51,7 +211,7 @@ class GeneratedRecipeReads(unittest.TestCase):
             (root / "Makefile").write_text(
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(shell cat seed)' > $@\n")
-            command = [str(BINARY), "build", "--graph_optimizations=aggressive", "all"]
+            command = [str(BINARY), "build", *ALL_FEATURES, "all"]
             subprocess.run(command, cwd=root, check=True, capture_output=True, timeout=20)
             manifests = list((root / ".openmktr").glob(".kati-runtime-inputs-*"))
             self.assertTrue(manifests)
@@ -78,7 +238,7 @@ class GeneratedRecipeReads(unittest.TestCase):
             self.assertEqual((root / "result").read_text(), "first:ready")
 
     def test_deferred_recursion_preserves_implicit_makeflags_reads(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "includes").mkdir()
@@ -93,7 +253,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 (root / "leaf.mk").write_text(
                     "all:\n\t@printf '%s' '$(obj):$(origin MARK):$(MARK)' > result\n")
                 result = subprocess.run(
-                    [str(BINARY), "build", "--graph_optimizations=" + profile,
+                    [str(BINARY), "build", *graph_flags(profile),
                      "-j4", "MARK=kept", "all"], cwd=root,
                     capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -216,7 +376,7 @@ else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_new_and_removed_implicit_exports_invalidate_runtime_recipe(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for expression in ("$(shell cat seed)", "$(call $(selected))"):
                 with self.subTest(profile=profile, expression=expression), \
                         tempfile.TemporaryDirectory() as tmp:
@@ -228,8 +388,7 @@ else:
                         expression + "' \"$$TEST_EXPORTED_NEW\" > $@\n")
                     env = dict(os.environ)
                     env.pop("TEST_EXPORTED_NEW", None)
-                    command = [str(BINARY), "build", "--graph_optimizations=" +
-                               profile, "all"]
+                    command = [str(BINARY), "build", *graph_flags(profile), "all"]
                     for value in (None, "changed", "updated", None):
                         if value is None:
                             env.pop("TEST_EXPORTED_NEW", None)
@@ -244,8 +403,8 @@ else:
                                          "ready:" + (value or ""))
 
     def test_empty_intermediate_and_large_shared_consumer_closure(self):
-        cases = [("direct", "safe", 8), ("ninja", "off", 8),
-                 ("ninja", "safe", 8), ("ninja", "aggressive", 66000)]
+        cases = [("direct", "default", 8), ("ninja", "off", 8),
+                 ("ninja", "default", 8), ("ninja", "features", 66000)]
         for mode, profile, count in cases:
             with self.subTest(mode=mode, profile=profile), \
                     tempfile.TemporaryDirectory() as tmp:
@@ -264,7 +423,7 @@ else:
                     "\n\t@printf %s '$(call $(selected))' > $@\n"
                     "middle:\n\t@printf ready > $@\n")
                 command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
-                command += ["--graph_optimizations=" + profile, "all"]
+                command += [*graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat:
                         with makefile.open("a") as f:
@@ -289,7 +448,7 @@ else:
                 self.assertNotEqual((root / "bundle").stat().st_mtime_ns, stamps[1])
 
     def test_failed_bootstrap_does_not_publish_observed_inputs(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -299,8 +458,7 @@ else:
                     "all: result\nresult: generated.mk\n\t@printf %s $(VALUE) > $@\n"
                     "generated.mk: seed\n\t@printf 'VALUE := %s\\n' "
                     "'$(call $(selected))' > $@; test -f permit\n")
-                command = [str(BINARY), "build", "--graph_optimizations=" +
-                           profile, "all"]
+                command = [str(BINARY), "build", *graph_flags(profile), "all"]
                 failed = subprocess.run(command, cwd=root, capture_output=True,
                                         text=True, timeout=20)
                 self.assertNotEqual(failed.returncode, 0)
@@ -319,7 +477,7 @@ else:
                                          stamp)
 
     def test_bootstrap_oneshell_exports_and_runtime_assignments(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -333,8 +491,7 @@ else:
                     "\ttest \"$$TOKEN\" = target\n"
                     "\tprintf 'VALUE := %s-%s\\n' '$(call $(selected))' "
                     "'$(LOCAL)' > $@\n")
-                command = [str(BINARY), "build", "--graph_optimizations=" +
-                           profile, "all"]
+                command = [str(BINARY), "build", *graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat:
                         with makefile.open("a") as f:
@@ -350,7 +507,7 @@ else:
                                          stamp)
 
     def test_context_regeneration_preserves_missing_intermediate_consumers(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -360,8 +517,7 @@ else:
                     "reader = $(shell cat middle)\nall: result\n"
                     "result: middle\n\t@printf %s '$(call $(selected))' > $@\n"
                     "middle: seed\n\t@cp $< $@\n")
-                command = [str(BINARY), "build", "--graph_optimizations=" +
-                           profile, "all"]
+                command = [str(BINARY), "build", *graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat:
                         with makefile.open("a") as f:
@@ -377,7 +533,7 @@ else:
                         self.assertEqual((root / "result").stat().st_mtime_ns, stamp)
 
     def test_missing_intermediate_with_large_consumers_and_order_only_graph(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for shared in (False, True):
                 with self.subTest(profile=profile, shared=shared), \
                         tempfile.TemporaryDirectory() as tmp:
@@ -393,8 +549,7 @@ else:
                         " | library\n\t@cp middle $@\n"
                         "middle: seed\n\t@cp $< $@\n"
                         "library: " + prerequisites + "\n\t@touch $@\n")
-                    command = [str(BINARY), "build", "--graph_optimizations=" +
-                               profile, "all"]
+                    command = [str(BINARY), "build", *graph_flags(profile), "all"]
                     for repeat in range(3):
                         built = subprocess.run(command, cwd=root, capture_output=True,
                                                text=True, timeout=30)
@@ -412,7 +567,7 @@ else:
                     self.assertEqual((root / "final").read_text(), "changed")
 
     def test_bootstrap_runtime_output_retains_successful_read_certificate(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -424,8 +579,7 @@ else:
                     "'printf %s\\\\n $(call $(selected))' > $@; "
                     "chmod +x $@; printf 'run\\n' >> calls\n"
                     "result: seed\n\t@./tool > $@\n")
-                command = [str(BINARY), "build", "--graph_optimizations=" +
-                           profile, "all"]
+                command = [str(BINARY), "build", *graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat == 1:
                         with (root / "Makefile").open("a") as f:
@@ -442,7 +596,7 @@ else:
 
     def test_runtime_diagnostics_preserve_caller_location_and_stream(self):
         payload = "-n -e 100% 'quoted' $HOME \\literal\nnext\tline"
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for function in ("warning", "error"):
                 with self.subTest(profile=profile, function=function), \
                         tempfile.TemporaryDirectory() as tmp:
@@ -458,7 +612,7 @@ else:
                                             capture_output=True, text=True, timeout=20)
                     (root / "result").unlink(missing_ok=True)
                     generated = subprocess.run(
-                        [str(BINARY), "--ninja", "--graph_optimizations=" + profile, "all"],
+                        [str(BINARY), "--ninja", *graph_flags(profile), "all"],
                         cwd=root, capture_output=True, text=True, timeout=20)
                     self.assertEqual(generated.returncode, 0,
                                      generated.stdout + generated.stderr)
@@ -499,7 +653,7 @@ else:
 
     def test_static_script_guard_tracks_relevant_recipe_context(self):
         for size in (3, 8000):
-            for profile in ("off", "safe", "aggressive"):
+            for profile in ("off", "default", "features"):
                 with self.subTest(size=size, profile=profile), \
                         tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
@@ -509,7 +663,7 @@ else:
                         "include vars.mk\nall: result\nresult: seed\n"
                         "\t@printf '%s' '$(WORD)' > $@\n")
                     command = [str(BINARY), "build",
-                               "--graph_optimizations=" + profile, "all"]
+                               *graph_flags(profile), "all"]
                     for value, unrelated in (("a", False), ("a", True), ("b", False)):
                         (root / "vars.mk").write_text(
                             "WORD = " + value * size + "\n" +
@@ -567,7 +721,7 @@ else:
                                  ":" + (value or "") + ":ready")
 
     def test_missing_intermediate_chain_keeps_current_parent(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "ninja"):
                 with self.subTest(profile=profile, mode=mode), \
                         tempfile.TemporaryDirectory() as tmp:
@@ -579,7 +733,7 @@ else:
                         "second: first\n\t@cp $< $@\n"
                         "first: seed\n\t@cp $< $@\n")
                     command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
-                    command += ["--graph_optimizations=" + profile, "all"]
+                    command += [*graph_flags(profile), "all"]
 
                     def build():
                         result = subprocess.run(command, cwd=root, capture_output=True,
@@ -674,7 +828,7 @@ else:
                 self.assertEqual(emitted.returncode == 0, function == "warning")
 
     def test_removed_path_and_order_only_symlink_observations(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "ninja"):
                 for symlink in (False, True):
                     with self.subTest(profile=profile, mode=mode, symlink=symlink), \
@@ -699,7 +853,7 @@ else:
                             "; touch $@\nresult: " + prerequisite +
                             "\n\t@printf '%s' '" + expression + "' > $@\n")
                         command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
-                        command += ["--graph_optimizations=" + profile, "all"]
+                        command += [*graph_flags(profile), "all"]
                         result = subprocess.run(command, cwd=root, capture_output=True,
                                                 text=True, timeout=20)
                         self.assertEqual(result.returncode, 0,
@@ -801,7 +955,7 @@ else:
             self.assertNotEqual({p: p.read_bytes() for p in paths}, observations)
 
     def test_computed_context_reuses_only_successful_observed_inputs(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -813,7 +967,7 @@ else:
                     "all: result\nresult: seed\n"
                     "\t@printf '%s' '$(call $(selected))' > $@\n")
                 command = [str(BINARY), "build",
-                           "--graph_optimizations=" + profile, "all"]
+                           *graph_flags(profile), "all"]
 
                 def build():
                     result = subprocess.run(command, cwd=root, capture_output=True,
@@ -857,7 +1011,7 @@ else:
                     env.pop("MAKEOVERRIDES", None)
                     if inherited is not None:
                         env["READ_IDENTITY_VALUE"] = inherited
-                    command = [str(BINARY), "build", "--graph_optimizations=aggressive",
+                    command = [str(BINARY), "build", *ALL_FEATURES,
                                *assignments, "all"]
                     for unrelated in ("first", "second"):
                         (root / "vars.mk").write_text(
@@ -898,14 +1052,18 @@ else:
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "seed").write_text("ready")
+            seed = root / "seed"
+            seed.write_text("ready")
+            # Only the malformed observations should trigger these rebuilds.
+            # Keep the unchanged seed older even if the host clock steps back.
+            os.utime(seed, (1, 1))
             (root / "vars.mk").write_text("UNRELATED = initial\n")
             (root / "Makefile").write_text(
                 "include vars.mk\nREAD_IDENTITY_VALUE := same\nselected = reader\n"
                 "reader = $(READ_IDENTITY_VALUE):$(shell cat seed)\n"
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(call $(selected))' > $@; printf x >> calls\n")
-            command = [str(BINARY), "build", "--graph_optimizations=aggressive", "all"]
+            command = [str(BINARY), "build", *ALL_FEATURES, "all"]
 
             def build(calls):
                 built = subprocess.run(command, cwd=root, capture_output=True,
@@ -947,6 +1105,11 @@ else:
                     build(iteration)
                     self.assertEqual((root / "result").stat().st_mtime_ns, stamp)
 
+            # A valid observation must still respect a genuinely newer input.
+            newer = (root / "result").stat().st_mtime_ns + 1
+            os.utime(seed, ns=(newer, newer))
+            build(4)
+
     def test_large_script_guard_settles_without_touching_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -972,7 +1135,7 @@ else:
             self.assertEqual((root / "result").read_text(), "x" * 8000)
 
     def test_large_runtime_guard_with_multiple_sidecars(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 names = ["header_name_" + str(i).zfill(4) for i in range(512)]
@@ -985,7 +1148,7 @@ else:
                     "all: result\nresult: seed " + " ".join(names) + "\n"
                     "\t@printf '%s' '$(shell cat seed)' > $@\n")
                 command = [str(BINARY), "build",
-                           "--graph_optimizations=" + profile, "all"]
+                           *graph_flags(profile), "all"]
                 for invocation in range(2):
                     result = subprocess.run(command, cwd=root,
                                             capture_output=True, text=True,
@@ -995,7 +1158,7 @@ else:
                     self.assertEqual((root / "result").stat().st_mtime_ns, stamp)
 
     def test_old_depfile_addition_does_not_change_unused_automatic_inputs(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
@@ -1005,7 +1168,7 @@ else:
                     "include deps.mk\nall: result\nresult: seed\n"
                     "\t@printf '%s' '$(shell cat seed)' > $@\n")
                 command = [str(BINARY), "build",
-                           "--graph_optimizations=" + profile, "all"]
+                           *graph_flags(profile), "all"]
                 first = subprocess.run(command, cwd=root, capture_output=True,
                                        text=True, timeout=20)
                 self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -1072,7 +1235,7 @@ else:
         # The parent only knows the bootstrap prerequisite. Later source
         # changes are visible inside both children, as with glibc's others
         # targets rebuilding a shared libc_pic archive.
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "build", "launcher", "raw"):
                 for jobs in (1, 8):
                     with self.subTest(profile=profile, mode=mode, jobs=jobs), \
@@ -1112,7 +1275,7 @@ else:
                             self.assertEqual(result.returncode, 0,
                                              result.stdout + result.stderr)
 
-                        options = ["--graph_optimizations=" + profile,
+                        options = [*graph_flags(profile),
                                    f"-j{jobs}", "all"]
                         if mode in ("launcher", "raw"):
                             run([str(BINARY), "--ninja", *options])
@@ -1133,7 +1296,7 @@ else:
                         self.assertEqual((root / "writes").read_text(), "xx")
 
     def test_runtime_consumers_overlap_within_job_limit(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "Makefile").write_text(
@@ -1158,7 +1321,7 @@ else:
                     " time.sleep(.01)\n"
                     "change(-1); pathlib.Path(sys.argv[2]).touch()\n")
                 for command in ([str(BINARY), "--ninja", "--regen",
-                                 "--graph_optimizations=" + profile, "all"],
+                                 *graph_flags(profile), "all"],
                                 ["sh", "./ninja.sh", "-j2"]):
                     result = subprocess.run(command, cwd=root, capture_output=True,
                                             text=True, timeout=15)
@@ -1188,7 +1351,7 @@ else:
                                  result.stdout + result.stderr)
                 return result.stdout + result.stderr
 
-            flags = ("--graph_optimizations=" + profile,)
+            flags = graph_flags(profile)
             if mode == "ninja":
                 output = run(str(BINARY), "--ninja", "--regen", *flags, "all")
                 self.assertFalse((root / "generated").exists())
@@ -1215,7 +1378,7 @@ else:
                 self.assertIn("regenerate", failed.stdout + failed.stderr)
 
     def check_expression(self, expression, expected, prefix=""):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "ninja"):
                 with self.subTest(profile=profile, mode=mode):
                     self.run_case(expression, expected, mode, profile, prefix)
@@ -1240,7 +1403,7 @@ else:
                               "missing")
 
     def test_dense_shared_sources_preserve_automatic_variables(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 names = ["header_" + str(i).zfill(4) for i in range(256)]
@@ -1253,7 +1416,7 @@ else:
                     "\t@printf '%s' '$+|$^' > $@\n" +
                     "".join(name + ":\n" for name in names))
                 command = [str(BINARY), "build",
-                           "--graph_optimizations=" + profile, "all"]
+                           *graph_flags(profile), "all"]
                 for invocation in range(2):
                     result = subprocess.run(command, cwd=root,
                                             capture_output=True, text=True,
@@ -1264,16 +1427,38 @@ else:
                         self.assertEqual((root / name).read_text(),
                                          inputs + "|" + unique)
 
+    def test_per_recipe_normalized_automatic_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("a", "b", "c", "order"):
+                (root / name).touch()
+                os.utime(root / name, (100, 100))
+            (root / "Makefile").write_text(
+                "selected = inputs\ninputs = $^|$+|$|\nall: first second\n"
+                "first: ./a b ./a | order\nsecond: c ./a | b\n"
+                "first second:\n\t@printf '%s' '$(call $(selected))' > $@\n")
+            for mode in ([], ["build"]):
+                run = subprocess.run([str(BINARY), *mode, "-j4", "all"], cwd=root,
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                for output, expected in (("first", "a b|a b a|order"),
+                                         ("second", "c a|c a|b")):
+                    self.assertEqual((root / output).read_text(), expected)
+                    (root / output).unlink()
+
     def test_runtime_context_invalidation(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "seed").write_text("ready")
+                # Isolate command identity from input freshness on hosts
+                # whose wall clock can move backwards between file writes.
+                os.utime(root / "seed", (100, 100))
                 (root / "Makefile").write_text(
                     "include vars.mk\nall: result\nresult: seed\n"
                     "\t@printf '%s' '$(WORD):$(shell cat seed)' > $@\n")
                 command = [str(BINARY), "build",
-                           "--graph_optimizations=" + profile, "all"]
+                           *graph_flags(profile), "all"]
 
                 def build(word, unrelated):
                     (root / "vars.mk").write_text(

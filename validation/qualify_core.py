@@ -57,7 +57,7 @@ def make_plan(config, samples, warmups):
                 # The exact pair order reverses each time, including warmups.
                 order = ("baseline", "candidate") if sample % 2 == 0 else ("candidate", "baseline")
                 for variant in order:
-                    lane = "gnu" if variant == "baseline" else "direct" if entrypoint == "direct" else "safe"
+                    lane = "gnu" if variant == "baseline" else "direct" if entrypoint == "direct" else "default"
                     work = root / "libreoffice" / entrypoint / str(job) / str(sample) / variant
                     command = [sys.executable, str(HERE / "benchmark_libreoffice.py"),
                                "--workspace", str(work), "--report", str(work / "evidence"),

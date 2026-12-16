@@ -5,6 +5,7 @@
 """Behavioral coverage for graph reuse, imports, monitors and output publication."""
 import json
 import os
+from graph_features import ALL_FEATURES, graph_flags
 import platform
 from pathlib import Path
 import signal
@@ -166,7 +167,7 @@ class GraphOptimizations(unittest.TestCase):
                       "export PROBE = $(shell printf marker)\n"
                       ".PHONY: all FORCE child\nall: child\nFORCE:\n"
                       "child: FORCE\n\t@$(MAKE) -C child all\n")
-        result = self.run_tool("build", "--graph_optimizations=aggressive", "-j4")
+        result = self.run_tool("build", *ALL_FEATURES, "-j4")
         self.assertEqual((child / "output").read_text(), "inherited:marker", result.stdout)
         self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
 
@@ -182,7 +183,7 @@ class GraphOptimizations(unittest.TestCase):
                       ".PHONY: all child FORCE\nall: child\nFORCE:\n"
                       "child: FORCE\n\t@$(MAKE) -C child all\n")
         env = dict(os.environ, LABEL="inherited")
-        command = ("build", "--graph_optimizations=aggressive", "-j4")
+        command = ("build", *ALL_FEATURES, "-j4")
         self.run_tool(*command, env=env)
         self.assertEqual((child / "output").read_text(), "reassigned:one")
         self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
@@ -200,7 +201,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile("export PROBE = $(shell printf once >> effects; printf token)\n"
                       ".PHONY: all child FORCE\nall: child\nFORCE:\n"
                       "child: FORCE\n\t@$(MAKE) -C child all\n")
-        self.run_tool("build", "--graph_optimizations=aggressive", "-j4")
+        self.run_tool("build", *ALL_FEATURES, "-j4")
         self.assertEqual((self.root / "effects").read_text(), "once")
         self.assertEqual((child / "output").read_text(), "token")
         self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
@@ -216,7 +217,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile("export PROBE = $(file <mode)\n.PHONY: all child FORCE\n"
                       "all: child\nFORCE:\nfirst:\n\t@printf two > mode\n"
                       "child: first FORCE\n\t@$(MAKE) -C child all\n")
-        command = ("build", "--graph_optimizations=aggressive", "-j4")
+        command = ("build", *ALL_FEATURES, "-j4")
         self.run_tool(*command)
         self.assertEqual((child / "output").read_text(), "one")
         self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
@@ -249,7 +250,7 @@ class GraphOptimizations(unittest.TestCase):
             "init/result:\n\t@printf '%s' '$(VALUE)' > $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -f child.mk all\n")
         env = dict(os.environ, PATH=str(helper) + ":" + os.environ["PATH"])
-        command = ("build", "--graph_optimizations=aggressive",
+        command = ("build", *ALL_FEATURES,
                    "--use_ninja_phony_output", "--kati_stats", "all")
         for mode, expected in (("yes", "supported"), ("no", "")):
             (self.root / "utility-mode").write_text(mode)
@@ -276,7 +277,7 @@ class GraphOptimizations(unittest.TestCase):
                     "VALUE := $(shell " + probe + ")\n.PHONY: all\nall: init/result\n"
                     "init/result:\n\t@printf '%s' '$(VALUE)' > $@\n")
                 self.makefile(f".PHONY: all\nall:\n\t@$(MAKE) -f {child} all\n")
-                command = ("build", "--graph_optimizations=aggressive",
+                command = ("build", *ALL_FEATURES,
                            "--use_ninja_phony_output", "all")
                 for mode, expected in (("yes", "supported"), ("no", "unsupported")):
                     (self.root / "probe-mode").write_text(mode)
@@ -302,18 +303,18 @@ class GraphOptimizations(unittest.TestCase):
                             (prefix + recursive + "\n" if deferred else "") +
                             ".PHONY: all\nall:\n\t@" +
                             ("$($(MODE))" if deferred else recursive) + "\n")
-                        recursive = ("$(MAKE) --ninja --graph_optimizations=aggressive "
+                        recursive = ("$(MAKE) --ninja --enable_graph_optimization=recursive "
                                      "-f child.mk all && ninja all")
                         (work / "Makefile").write_text(
                             (prefix + recursive + "\n" if deferred else "") +
                             ".PHONY: all\nall:\n\t@" +
                             ("$($(MODE))" if deferred else recursive) + "\n")
                         for count in (1, 2):
-                            command = [str(BINARY), "build", "--graph_optimizations=aggressive",
+                            command = [str(BINARY), "build", *ALL_FEATURES,
                                        f"-j{jobs}", "all"]
                             if raw_outer:
                                 generated = subprocess.run(
-                                    [str(BINARY), "--ninja", "--graph_optimizations=aggressive",
+                                    [str(BINARY), "--ninja", *ALL_FEATURES,
                                      f"-j{jobs}", "all"], cwd=work, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
                                 self.assertEqual(generated.returncode, 0, generated.stdout)
@@ -345,7 +346,7 @@ class GraphOptimizations(unittest.TestCase):
                 self.makefile(f".PHONY: all\nall:\n\t@$(MAKE) -f {child} all\n")
                 (self.root / "init/result").unlink(missing_ok=True)
                 previous = set((self.root / ".openmktr/.imports").rglob("build.ninja"))
-                result = self.run_tool("build", "--graph_optimizations=aggressive",
+                result = self.run_tool("build", *ALL_FEATURES,
                                        "--use_ninja_phony_output", "--kati_stats", "all")
                 self.assertEqual((self.root / "init/result").read_text(), "done")
                 self.assertTrue(any(path not in previous and "init/result" in path.read_text()
@@ -398,7 +399,7 @@ class GraphOptimizations(unittest.TestCase):
                     "init/result:\n\t@printf '%s' '$(VALUE)' > $@\n")
                 self.makefile(f".PHONY: all\nall:\n\t@$(MAKE) -f {child} all\n")
                 (self.root / "init/result").unlink(missing_ok=True)
-                command = ["build", "--graph_optimizations=aggressive",
+                command = ["build", *ALL_FEATURES,
                            "--use_ninja_phony_output", "all"]
                 previous = set((self.root / ".openmktr/.imports").rglob("build.ninja"))
                 if deny_bulk:
@@ -429,7 +430,7 @@ class GraphOptimizations(unittest.TestCase):
                 self.run_tool("all")
                 self.assertEqual(result.read_text(), "correct")
                 result.unlink()
-                self.run_tool("build", "--graph_optimizations=aggressive", "all")
+                self.run_tool("build", *ALL_FEATURES, "all")
                 self.assertEqual(result.read_text(), "correct")
                 self.assertTrue(any("printf correct" in path.read_text()
                                     for path in (self.root / ".openmktr/.imports").rglob("build.ninja")))
@@ -440,7 +441,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile("include ./config.mk ready.mk\nready.mk: ready-seed\n"
                       "\t@cp $< $@\n.PHONY: all\nall:\n"
                       "\t@printf '%s' '$(VALUE)' > result\n")
-        command = ("build", "--graph_optimizations=aggressive", "--kati_stats", "all")
+        command = ("build", *ALL_FEATURES, "--kati_stats", "all")
         self.run_tool(*command)
         self.run_tool(*command)
         config = self.root / "config.mk"
@@ -466,7 +467,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile("include config.mk plain.mk\nplain.mk: shared.mk\n"
                       "config.mk: shared.mk\n\t@cp $< $@; printf x >> remakes\n"
                       ".PHONY: all\nall:\n\t@:\n")
-        command = ("build", "--graph_optimizations=aggressive", "all")
+        command = ("build", *ALL_FEATURES, "all")
         self.run_tool(*command)
         self.run_tool(*command)
         self.assertIn("No need to regenerate", self.run_tool(*command).stdout)
@@ -485,7 +486,7 @@ class GraphOptimizations(unittest.TestCase):
                               "config.mk: Makefile\n"
                               "\t@printf 'VALUE := first\\n' > config.mk; touch peer; printf x >> remakes\n"
                               ".PHONY: all\nall:\n\t@:\n")
-                command = ("build", "--graph_optimizations=aggressive", "all")
+                command = ("build", *ALL_FEATURES, "all")
                 for _ in range(3):
                     self.run_tool(*command)
                 self.assertEqual((self.root / "remakes").read_text(), "x")
@@ -505,7 +506,7 @@ class GraphOptimizations(unittest.TestCase):
                 self.makefile(f".PHONY: all FORCE {target}\nall: downstream\nFORCE:\n"
                               f"{target}: FORCE\n\t@$(MAKE) -f child.mk {target}\n"
                               f"downstream: {target}\n\t@printf x >> $@\n")
-                command = ["build", "-j4", "--graph_optimizations=aggressive", "all"]
+                command = ["build", "-j4", *ALL_FEATURES, "all"]
                 if phony_outputs:
                     command.append("--use_ninja_phony_output")
                 for count in (1, 2):
@@ -520,7 +521,7 @@ class GraphOptimizations(unittest.TestCase):
         (self.root / "seed").touch()
         self.makefile("MODE := RUN\nRUN := :\n.PHONY: all a b c d\n"
                       "all: a b c d\na b c d: seed\n\t@$($(MODE))\n")
-        self.run_tool("--ninja", "--graph_optimizations=aggressive", "all")
+        self.run_tool("--ninja", *ALL_FEATURES, "all")
         state = self.root / ".kati-recursion-lock"
         fifo = self.root / "tokens"
         os.mkfifo(fifo)
@@ -581,7 +582,7 @@ class GraphOptimizations(unittest.TestCase):
         (self.root / "input").write_text("first")
         self.makefile(f".PHONY: all FORCE\nall: {result}\nFORCE:\n"
                       f"{result}: FORCE\n\t@$(MAKE) -f child.mk all\n")
-        command = ("build", "-j4", "--graph_optimizations=aggressive",
+        command = ("build", "-j4", *ALL_FEATURES,
                    "--use_ninja_phony_output", "all")
         for count in (1, 2):
             self.run_tool(*command)
@@ -602,7 +603,7 @@ class GraphOptimizations(unittest.TestCase):
                     "action:\n\t@printf x >> actions\n")
                 for output in ("result", "downstream", "actions"):
                     (self.root / output).unlink(missing_ok=True)
-                command = ["build", "-j4", "--graph_optimizations=aggressive", "all"]
+                command = ["build", "-j4", *ALL_FEATURES, "all"]
                 if phony_outputs:
                     command.append("--use_ninja_phony_output")
                 for count in (1, 2):
@@ -626,7 +627,7 @@ class GraphOptimizations(unittest.TestCase):
         (self.root / "seed").touch()
         (self.root / "compiler-mode").write_text("RUN")
         goals = " ".join(f"task{i}" for i in range(12))
-        options = ("build", "-j4", "--graph_optimizations=aggressive", "all")
+        options = ("build", "-j4", *ALL_FEATURES, "all")
         self.makefile(f"MODE = $(file <compiler-mode)\nRUN := python worker.py\n.PHONY: all {goals}\n"
                       f"all: {goals}\n{goals}: seed\n\t@$($(MODE))\n")
         self.run_tool(*options)
@@ -637,7 +638,7 @@ class GraphOptimizations(unittest.TestCase):
         self.assertGreaterEqual(state["peak"], 3)
         self.assertLessEqual(state["peak"], 4)
         (self.root / "counter").unlink()
-        self.run_tool("--ninja", "--graph_optimizations=aggressive", "all")
+        self.run_tool("--ninja", *ALL_FEATURES, "all")
         subprocess.run(["ninja", "-f", "build.ninja", "-j4"], cwd=self.root,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        check=True, timeout=30)
@@ -696,7 +697,7 @@ class GraphOptimizations(unittest.TestCase):
                                   f"{goals}: seed\n\t@$($(MODE))\n"
                                   f"known: seed\n\t@{BINARY} -k -f child.mk all\n")
                     self.run_tool("build" if native else "--ninja", "-j4",
-                                  "--graph_optimizations=aggressive", "all")
+                                  *ALL_FEATURES, "all")
                     graph = self.root / (".openmktr/build.ninja" if native else "build.ninja")
                     self.assertIn("--internal-run-admitted-recipe", graph.read_text())
                     if not native:
@@ -721,7 +722,7 @@ class GraphOptimizations(unittest.TestCase):
                       "\t@$(MAKE) -f child.mk obj=$@ all\n")
         outputs = []
         for _ in range(2):
-            outputs.append(self.run_tool("build", "-j4", "--graph_optimizations=aggressive",
+            outputs.append(self.run_tool("build", "-j4", *ALL_FEATURES,
                           "--use_ninja_phony_output", "--kati_stats", "all").stdout)
         self.assertEqual((self.root / "init/result").read_text(), "init:ready:inherited")
         self.assertFalse((self.root / "first/result").exists())
@@ -739,7 +740,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile(".PHONY: all recursive FORCE\nall: init/main.o\nFORCE:\n"
                       "recursive: FORCE\n\t@$(MAKE) -f child.mk all\n"
                       "init/main.o: recursive\n\t@:\n")
-        command = ("build", "-j4", "--kati_stats", "--graph_optimizations=aggressive",
+        command = ("build", "-j4", "--kati_stats", *ALL_FEATURES,
                    "--use_ninja_phony_output", "all")
         self.run_tool(*command)
         self.run_tool(*command)
@@ -776,7 +777,7 @@ class GraphOptimizations(unittest.TestCase):
             ".PHONY: all\nall: init/result\n"
             "init/result: mapped-input\n\t@printf '%s' '$(VALUE)' > $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -f child.mk all\n")
-        result = self.run_tool("build", "--graph_optimizations=aggressive",
+        result = self.run_tool("build", *ALL_FEATURES,
                                "--use_ninja_phony_output", "--kati_stats", "all")
         self.assertEqual((self.root / "init/result").read_text(), "mapped")
         self.assertTrue(any("init/result" in path.read_text()
@@ -792,7 +793,7 @@ class GraphOptimizations(unittest.TestCase):
             ".PHONY: all\nall: init/result\n"
             "init/result: init/main.c\n\t@printf '%s' '$(MODE)' > $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -f child.mk all\n")
-        command = ("build", "--graph_optimizations=aggressive",
+        command = ("build", *ALL_FEATURES,
                    "--use_ninja_phony_output", "--kati_stats", "all")
         first = self.run_tool(*command)
         self.assertIn("imported child graph", first.stdout)
@@ -842,7 +843,7 @@ class GraphOptimizations(unittest.TestCase):
                 os.write(writer, b"ab")
                 os.close(writer)
                 with os.fdopen(reader, "rb") as source:
-                    result = self.run_tool("--ninja", "--graph_optimizations=aggressive",
+                    result = self.run_tool("--ninja", *ALL_FEATURES,
                                            "--use_ninja_phony_output", "--kati_stats", "all", stdin=source)
                     self.assertEqual(source.read(), b"ab", result.stdout)
         self.assertEqual((self.root / "result").read_text(), "original")
@@ -859,7 +860,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -f child.mk all\n")
         (self.root / "caller-input").write_bytes(b"ab")
         with (self.root / "caller-input").open("rb") as source:
-            result = self.run_tool("--ninja", "--graph_optimizations=aggressive",
+            result = self.run_tool("--ninja", *ALL_FEATURES,
                                    "--use_ninja_phony_output", "--kati_stats", "all", stdin=source)
             self.assertEqual(source.tell(), 0, result.stdout)
             self.assertEqual(source.read(), b"ab")
@@ -873,7 +874,7 @@ class GraphOptimizations(unittest.TestCase):
                       "recursive: ready\n\t@$(MAKE) -f child.mk all\n"
                       "ready: seed\n\t@cp $< $@\n")
         (self.root / "seed").write_text("ready")
-        command = ("build", "--graph_optimizations=aggressive",
+        command = ("build", *ALL_FEATURES,
                    "--use_ninja_phony_output", "all")
         self.run_tool(*command)
         self.assertEqual((self.root / "effects").read_text(), "x")
@@ -888,7 +889,7 @@ class GraphOptimizations(unittest.TestCase):
         (self.root / "input").touch()
         self.makefile("all: output\noutput: input\n"
                       "\t@$(info recipe-info)$(warning recipe-warning)cp $< $@\n")
-        command = ("build", "--graph_optimizations=aggressive", "--kati_stats", "all")
+        command = ("build", *ALL_FEATURES, "--kati_stats", "all")
         first = self.run_tool(*command)
         self.assertEqual(first.stdout.count("recipe-info"), 1, first.stdout)
         self.assertEqual(first.stdout.count("recipe-warning"), 1, first.stdout)
@@ -906,7 +907,7 @@ class GraphOptimizations(unittest.TestCase):
                       "config.mk: .KATI_IMPLICIT_OUTPUTS := peer\nconfig.mk: seed\n"
                       "\t@cp $< config.mk; cp $< peer; printf x >> remakes\n"
                       ".PHONY: all\nall:\n\t@printf '%s' '$(VALUE)' > result\n")
-        command = ("build", "--graph_optimizations=aggressive", "--kati_stats", "all")
+        command = ("build", *ALL_FEATURES, "--kati_stats", "all")
         self.run_tool(*command)
         self.run_tool(*command)
         self.assertIn("No need to regenerate", self.run_tool(*command).stdout)
@@ -927,7 +928,7 @@ class GraphOptimizations(unittest.TestCase):
                       "MAKEOVERRIDES += local=1\nMFLAGS += local-flag\n"
                       ".PHONY: all\nall:\n"
                       "\t@printf '%s' '$(MAKEOVERRIDES)|$(MFLAGS)|$(obj)' > result\n")
-        command = ("build", "--graph_optimizations=aggressive", "--kati_stats", "obj=init", "all")
+        command = ("build", *ALL_FEATURES, "--kati_stats", "obj=init", "all")
         env = dict(os.environ)
         for key in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
             env.pop(key, None)
@@ -970,7 +971,7 @@ class GraphOptimizations(unittest.TestCase):
             f"\t@$(MAKE) -f {source}/child.mk obj=other all\n")
         self.root = build
         command = ("build", "-j4", "-f", str(source / "Makefile"),
-                   "--graph_optimizations=aggressive", "--use_ninja_phony_output",
+                   *ALL_FEATURES, "--use_ninja_phony_output",
                    "--kati_stats", "all")
         self.run_tool(*command)
         self.run_tool(*command)
@@ -1076,7 +1077,7 @@ class GraphOptimizations(unittest.TestCase):
             "action.done:\n\t@printf x >> $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
         for repeat in (1, 2):
-            self.run_tool("build", "-j8", "--graph_optimizations=aggressive",
+            self.run_tool("build", "-j8", *ALL_FEATURES,
                           "--use_ninja_phony_output", "all")
             for output in ("output", "action.done"):
                 self.assertEqual((child / output).read_text(), "x" * repeat, output)
@@ -1091,7 +1092,7 @@ class GraphOptimizations(unittest.TestCase):
             ".PHONY: all\nall: output\noutput: config $(SOURCES)\n"
             "\t@printf '%s' '$(VALUE):$(SOURCES)' > $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        command = ("build", "-j8", "--graph_optimizations=aggressive",
+        command = ("build", "-j8", *ALL_FEATURES,
                    "--use_ninja_phony_output", "all")
         self.run_tool(*command)
         self.assertEqual((child / "output").read_text(), "one:first.src")
@@ -1109,7 +1110,7 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile(".PHONY: all child\nall: child\nchild: ready\n"
                       "\t@$(MAKE) -C child all\nready:\n\t@touch $@\n")
         for repeat in (1, 2):
-            self.run_tool("build", "-j8", "--graph_optimizations=aggressive",
+            self.run_tool("build", "-j8", *ALL_FEATURES,
                           "--use_ninja_phony_output", "all")
             self.assertEqual((child / "effects").read_text(), "../ready\n" * repeat)
 
@@ -1117,7 +1118,7 @@ class GraphOptimizations(unittest.TestCase):
         (self.root / "seed").write_text("ready")
         self.makefile("all: output\noutput: seed\n"
                       "\t@printf '%s:%s' '$(shell cat seed)' \"$$TEST_VALUE\" > $@\n")
-        command = ("build", "--graph_optimizations=aggressive", "all")
+        command = ("build", *ALL_FEATURES, "all")
         env = {**os.environ, "TEST_VALUE": "one"}
         self.run_tool(*command, env=env)
         graph_time = (self.root / ".openmktr/build.ninja").stat().st_mtime_ns
@@ -1134,7 +1135,7 @@ class GraphOptimizations(unittest.TestCase):
         child.mkdir()
         (child / "Makefile").write_text("all: output\noutput:\n\t@touch $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        command = [str(executable), "build", "--graph_optimizations=aggressive",
+        command = [str(executable), "build", *ALL_FEATURES,
                    "--use_ninja_phony_output", "all"]
         subprocess.run(command, cwd=self.root, check=True, capture_output=True,
                        timeout=30)
@@ -1152,7 +1153,7 @@ class GraphOptimizations(unittest.TestCase):
         makefile = child / "Makefile"
         makefile.write_text("all: output\noutput:\n\t@printf first > $@\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        command = ("build", "--graph_optimizations=aggressive", "all")
+        command = ("build", *ALL_FEATURES, "all")
         self.run_tool(*command)
         before = makefile.stat()
         makefile.write_text(makefile.read_text().replace("first", "other"))
@@ -1169,7 +1170,7 @@ class GraphOptimizations(unittest.TestCase):
             child.mkdir()
             (child / "Makefile").write_text(
                 f"all: {output}\n{output}:\n\t@printf value > {output}\n")
-        self.run_tool("--ninja", "--graph_optimizations=aggressive",
+        self.run_tool("--ninja", *ALL_FEATURES,
                       "--use_ninja_phony_output", "all")
         self.assertNotIn("subninja ", (self.root / "build.ninja").read_text())
         self.assertFalse((self.root / "shared").exists())
@@ -1182,7 +1183,7 @@ class GraphOptimizations(unittest.TestCase):
             "a:\n\t@printf a > $@\nb:\n\t@test -d dir && printf b > $@\n"
             "dir:\n\t@mkdir -p dir\ndir/:\n\t@mkdir -p dir\n")
         # Visit the existing directory alias before the tag removes it.
-        self.run_tool("--ninja", "-j32", "--graph_optimizations=aggressive",
+        self.run_tool("--ninja", "-j32", *ALL_FEATURES,
                       "dir/", "all")
         graph = (self.root / "build.ninja").read_text()
         self.assertRegex(graph, r"(?m)^build a: \S+ \|\| \S+/.omktr-objects/env-\d+$")
@@ -1204,7 +1205,7 @@ class GraphOptimizations(unittest.TestCase):
             with self.subTest(mode=mode):
                 for name in ("a", "b"):
                     (self.root / name).unlink(missing_ok=True)
-                args = ["-j32", "--graph_optimizations=aggressive", "all"]
+                args = ["-j32", *ALL_FEATURES, "all"]
                 if mode == "build":
                     args.insert(0, "build")
                 self.run_tool(*args)
@@ -1212,7 +1213,7 @@ class GraphOptimizations(unittest.TestCase):
                     self.assertEqual((self.root / name).read_text(),
                                      f"first second|first second first|first|{word}|ready")
         (self.root / "first").write_text("changed")
-        self.run_tool("build", "-j32", "--graph_optimizations=aggressive", "all")
+        self.run_tool("build", "-j32", *ALL_FEATURES, "all")
         for name, word in (("a", "alpha"), ("b", "beta")):
             self.assertEqual((self.root / name).read_text(),
                              f"first second|first second first|first|{word}|changed")
@@ -1225,7 +1226,7 @@ class GraphOptimizations(unittest.TestCase):
             "$(subst x,y,x$(item)))\n"
             "$(eval LAST := $(lastword $(VALUES)))\n"
             "all:\n\t@printf '%s' '$(words $(VALUES)):$(firstword $(VALUES)):$(LAST)' > result\n")
-        output = self.run_tool("build", "-j32", "--graph_optimizations=aggressive",
+        output = self.run_tool("build", "-j32", *ALL_FEATURES,
                                "--kati_stats", "all").stdout
         self.assertLess(output.index("evaluation recording disabled"),
                         output.index("EXPANSION-END"))
@@ -1243,13 +1244,13 @@ class GraphOptimizations(unittest.TestCase):
         self.makefile("$(eval include bulk.mk)\n"
                       "$(eval EFFECT := $(V69999))\n"
                       "all:\n\t@printf '%s' '$(V0):$(EFFECT)' > result\n")
-        output = self.run_tool("build", "-j32", "--graph_optimizations=aggressive",
+        output = self.run_tool("build", "-j32", *ALL_FEATURES,
                                "--kati_stats", "all").stdout
         self.assertIn("evaluation recording disabled", output)
         self.assertLess(output.index("evaluation recording disabled"),
                         output.index("ADMISSION-NESTED-END"))
         self.assertEqual((self.root / "result").read_text(), "Y0:Y69999")
-        output = self.run_tool("-j32", "--graph_optimizations=aggressive", "all").stdout
+        output = self.run_tool("-j32", *ALL_FEATURES, "all").stdout
         self.assertEqual((self.root / "result").read_text(), "Y0:Y69999")
 
     def test_compact_absolute_paths_preserve_outputs(self):
@@ -1258,15 +1259,15 @@ class GraphOptimizations(unittest.TestCase):
         target = directory / "output"
         (directory / "Makefile").write_text(
             f"all: {target}\n{target}:\n\t@printf done > $@\n")
-        for profile in ("off", "aggressive"):
+        for profile in ("off", "features"):
             if target.exists():
                 target.unlink()
             subprocess.run([str(BINARY), "build", "-j32",
-                            "--graph_optimizations=" + profile], cwd=directory,
+                            *graph_flags(profile)], cwd=directory,
                            capture_output=True, check=True, timeout=30)
             self.assertEqual(target.read_text(), "done")
             graph = (directory / ".openmktr/build.ninja").read_text()
-            self.assertEqual("omktr_path_" in graph, profile == "aggressive")
+            self.assertEqual("omktr_path_" in graph, profile == "features")
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="omktr-graph-")
@@ -1337,7 +1338,7 @@ Path(sys.argv[1]).write_text('built')
                 command = [str(BINARY), *(["build"] if execution_mode != "direct" else []),
                            f"-j{jobs}", "all", "--kati_stats"]
                 if execution_mode == "recursive":
-                    command.append("--graph_optimizations=aggressive")
+                    command.extend(ALL_FEATURES)
                 result = subprocess.run(command, cwd=build, text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         timeout=30, check=True)
@@ -1526,7 +1527,7 @@ print(sys.argv[1])
                       "b:\n\t@printf 'b $$HOME' > b\n")
         self.run_tool("--ninja", "--graph_optimizations=off")
         plain = subprocess.check_output(["ninja", "-t", "commands"], cwd=self.root)
-        self.run_tool("--ninja", "--graph_optimizations=safe")
+        self.run_tool("--ninja", "--graph_optimizations=default")
         compact = subprocess.check_output(["ninja", "-t", "commands"], cwd=self.root)
         # Profiles are carried by immutable environment snapshots. The
         # serialization comparison excludes only that content-selected path.
@@ -1578,7 +1579,7 @@ print(sys.argv[1])
             os.kill(pid, signal.SIGCONT)
         self.assertIn("fallback", self.run_tool("monitor", "status").stdout)
         self.makefile("all:\n\t@printf correct > result\n")
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
         self.assertEqual((self.root / "result").read_text(), "correct")
 
     def test_persistent_evaluation_handles_dynamic_state_and_effects(self):
@@ -1593,7 +1594,7 @@ print(sys.argv[1])
                       "\t@printf '%s' '$(DYNAMIC)|$(BRANCH)|$(WORDS)' > result\n")
         for index, (extra, select) in enumerate((("z", "one"), ("z", "two"), ("a", "one"), ("a", "one"))):
             (self.root / "config.mk").write_text(f"EXTRA := {extra}\nSELECT := {select}\n")
-            result = self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats")
+            result = self.run_tool("build", *ALL_FEATURES, "--kati_stats")
             self.assertEqual(result.stdout.count("visible"), 1)
             expected = " ".join(sorted(("first", extra)))
             self.assertEqual((self.root / "result").read_text(), f"{expected}|{select}|b c a c")
@@ -1603,7 +1604,7 @@ print(sys.argv[1])
         cache = self.root / ".openmktr/.kati_stamp.evaluation"
         self.assertTrue(cache.exists())
         cache.write_bytes(b"broken")
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
         self.assertIn("first", (self.root / "result").read_text())
 
     def test_filesystem_queries_refresh_after_ordered_effects(self):
@@ -1617,14 +1618,14 @@ print(sys.argv[1])
                   "FIND_AFTER := $(shell find . -name '*.marker' -type f)\n"
                   ".PHONY: all\nall:\n"
                   "\t@printf '%s' '$(BEFORE)|$(FIND_BEFORE)|$(MIDDLE)|$(FIND_MIDDLE)|$(AFTER)|$(FIND_AFTER)' > result\n")
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ([], ["build"]):
                 self.makefile(source)
-                self.run_tool(*mode, f"--graph_optimizations={profile}", "--use_find_emulator", "all")
+                self.run_tool(*mode, *graph_flags(profile), "--use_find_emulator", "all")
                 self.assertEqual((self.root / "result").read_text(), "||one.marker|./one.marker||")
 
     def test_include_iteration_keeps_its_snapshot_across_file_effects(self):
-        for profile in ("off", "aggressive"):
+        for profile in ("off", "features"):
             case = self.root / profile
             (case / "inc").mkdir(parents=True)
             (case / "Makefile").write_text("include inc/*.mk\nall:\n"
@@ -1632,7 +1633,7 @@ print(sys.argv[1])
             (case / "inc/a.mk").write_text("A := a\n$(file >inc/extra.mk,EXTRA := unexpected)\n"
                                            "SEEN := $(wildcard inc/*.mk)\n")
             (case / "inc/b.mk").write_text("B := b\n")
-            subprocess.run([str(BINARY), "build", f"--graph_optimizations={profile}", "all"],
+            subprocess.run([str(BINARY), "build", *graph_flags(profile), "all"],
                            cwd=case, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=30)
             self.assertEqual((case / "result").read_text(), "a|b||inc/a.mk inc/b.mk inc/extra.mk")
 
@@ -1640,7 +1641,7 @@ print(sys.argv[1])
         self.makefile("X = one\nA := $(X)\nX += two\nB := $(X)\n"
                       ".PHONY: all\nall:\n\t@printf '%s' '$(A)|$(B)' > result\n")
         for _ in range(2):
-            self.run_tool("build", "--graph_optimizations=aggressive")
+            self.run_tool("build", *ALL_FEATURES)
             self.assertEqual((self.root / "result").read_text(), "one|one two")
 
     def test_assignment_replay_preserves_state_precedence_and_branch_removal(self):
@@ -1651,15 +1652,15 @@ print(sys.argv[1])
                   "$(info force evaluation)\n.PHONY: all\nall:\n"
                   "\t@printf '%s' '$(ASSIGNED)|$(COPY)|$(origin ASSIGNED)|$(REMOVABLE)' > result\n")
         self.makefile(source)
-        options = ("build", "--graph_optimizations=aggressive", "--kati_stats", "KEEP=yes")
+        options = ("build", *ALL_FEATURES, "--kati_stats", "KEEP=yes")
         self.run_tool(*options)
         second = self.run_tool(*options)
         self.assertGreater(int(re.search(r"assignment region replays: (\d+)", second.stdout)[1]), 0)
         self.assertEqual((self.root / "result").read_text(), "one two|one two tail|file|present")
-        self.run_tool("build", "--graph_optimizations=aggressive", "KEEP=no", "ASSIGNED=override")
+        self.run_tool("build", *ALL_FEATURES, "KEEP=no", "ASSIGNED=override")
         self.assertEqual((self.root / "result").read_text(), "override|override tail|command line|")
         (self.root / "config.mk").write_text("INPUT := three\n")
-        self.run_tool("build", "--graph_optimizations=aggressive", "KEEP=no")
+        self.run_tool("build", *ALL_FEATURES, "KEEP=no")
         self.assertEqual((self.root / "result").read_text(), "one three|one three tail|file|")
 
     def test_undefined_read_replay_preserves_symbol_observations_and_invalidation(self):
@@ -1674,7 +1675,7 @@ print(sys.argv[1])
             ordinary = self.run_tool("build", "--graph_optimizations=off")
             expected = next(line for line in ordinary.stdout.splitlines() if line.startswith("SYMBOLS="))
             for _ in range(2):
-                cached = self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats")
+                cached = self.run_tool("build", *ALL_FEATURES, "--kati_stats")
                 observed = next(line for line in cached.stdout.splitlines() if line.startswith("SYMBOLS="))
                 self.assertEqual(observed, expected)
                 self.assertEqual((self.root / "result").read_text(), "x" * 201)
@@ -1687,13 +1688,13 @@ print(sys.argv[1])
                   "%.o: FLAG += broad\nab.o: FLAG += explicit\n"
                   "%.o:\n\t@printf '%s' '$(FLAG)' > $@\n")
         expected = None
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for mode in ("direct", "ninja"):
                 case = self.root / f"{profile}-{mode}"
                 case.mkdir()
                 (case / "Makefile").write_text(source)
                 command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
-                subprocess.run([*command, f"--graph_optimizations={profile}", "all"],
+                subprocess.run([*command, *graph_flags(profile), "all"],
                                cwd=case, check=True, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=30)
                 value = (case / "ab.o").read_text()
@@ -1721,7 +1722,7 @@ print(sys.argv[1])
                   "AFTER = input.src\n$(file >>effects,x)\n")
         cases = []
         for mode, profile in (("direct", "off"), ("ninja", "off"),
-                              ("ninja", "aggressive")):
+                              ("ninja", "features")):
             directory = self.root / f"{mode}-{profile}"
             directory.mkdir()
             (directory / "source").mkdir()
@@ -1739,7 +1740,7 @@ print(sys.argv[1])
                 expected = None
                 for directory, mode, profile in cases:
                     command = [str(BINARY), *(["build"] if mode == "ninja" else []),
-                               f"--graph_optimizations={profile}", "--kati_stats", "-j8", "all"]
+                               *graph_flags(profile), "--kati_stats", "-j8", "all"]
                     result = subprocess.run(command, cwd=directory, check=True, text=True,
                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                             timeout=30)
@@ -1749,7 +1750,7 @@ print(sys.argv[1])
                         expected = outputs
                     self.assertEqual(outputs, expected)
                     self.assertEqual((directory / "effects").read_text(), "x\n" * invocations)
-                    if profile == "aggressive" and repeat:
+                    if profile == "features" and repeat:
                         for kind in ("assign", "rule", "conditional", "export",
                                      "undefine", "vpath", "command", "include"):
                             match = re.search(rf"state operation replays \({kind}\): (\d+)", result.stdout)
@@ -1770,7 +1771,7 @@ print(sys.argv[1])
             expected = (self.root / "result").read_text()
             symbols = next(line for line in ordinary.stdout.splitlines() if line.startswith("LOCALS="))
             for _ in range(3):
-                cached = self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats", "--regen_debug")
+                cached = self.run_tool("build", *ALL_FEATURES, "--kati_stats", "--regen_debug")
                 self.assertEqual((self.root / "result").read_text(), expected)
                 self.assertEqual(next(line for line in cached.stdout.splitlines()
                                       if line.startswith("LOCALS=")), symbols)
@@ -1785,7 +1786,7 @@ print(sys.argv[1])
         for status in ("0", "1"):
             for repeat in range(2):
                 invocations += 1
-                result = self.run_tool("build", "--graph_optimizations=aggressive",
+                result = self.run_tool("build", *ALL_FEATURES,
                                        "--kati_stats", "--regen_debug", f"RET={status}")
                 self.assertEqual((self.root / "result").read_text(), status)
                 self.assertEqual((self.root / "effects").read_text(), "x" * invocations)
@@ -1797,9 +1798,9 @@ print(sys.argv[1])
                       "define inner\n$(eval 1 := discarded)$(1)\nendef\n"
                       ".PHONY: all\nall:\n"
                       "\t@printf '%s' '$(call inner,argument)|$(1)' > result\n")
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for _ in range(2):
-                self.run_tool("build", f"--graph_optimizations={profile}")
+                self.run_tool("build", *graph_flags(profile))
                 self.assertEqual((self.root / "result").read_text(), "argument|outer")
 
     def test_native_file_and_wildcard_replay_tracks_negative_dependencies(self):
@@ -1825,9 +1826,9 @@ print(sys.argv[1])
                 (self.root / "files/new/a.src").unlink()
             (self.root / "config.mk").write_text(f"UNRELATED := {change}\n")
             expected = None
-            for profile in ("off", "aggressive", "aggressive"):
+            for profile in ("off", "features", "features"):
                 effects += 1
-                result = self.run_tool("build", f"--graph_optimizations={profile}",
+                result = self.run_tool("build", *graph_flags(profile),
                                        "--regen_debug", "--kati_stats")
                 value = (self.root / "result").read_text()
                 if expected is None:
@@ -1854,8 +1855,8 @@ print(sys.argv[1])
             elif change == 3:
                 (self.root / "top.src").unlink()
             expected = None
-            for profile in ("off", "aggressive", "aggressive"):
-                result = self.run_tool("build", f"--graph_optimizations={profile}",
+            for profile in ("off", "features", "features"):
+                result = self.run_tool("build", *graph_flags(profile),
                                        "--use_find_emulator", "--regen_debug", "--kati_stats")
                 value = (self.root / "result").read_text()
                 if expected is None:
@@ -1882,15 +1883,15 @@ print(sys.argv[1])
                       "generated.mk:\n\t@printf 'VALUE := ready\\n' > $@\n"
                       ".PHONY: all\nall: output\n"
                       "output: input\n\t@cat $< > $@\n")
-        self.run_tool("build", "-j8", "--graph_optimizations=aggressive", "all")
+        self.run_tool("build", "-j8", *ALL_FEATURES, "all")
         self.assertEqual((self.root / "output").read_text(), "local")
-        noop = self.run_tool("build", "-j8", "--graph_optimizations=aggressive",
+        noop = self.run_tool("build", "-j8", *ALL_FEATURES,
                              "--regen_debug", "all")
         self.assertIn("ninja: no work to do.", noop.stdout)
 
         (self.root / "input").unlink()
         (self.root / "search/input").write_text("vpath")
-        result = self.run_tool("build", "-j8", "--graph_optimizations=aggressive",
+        result = self.run_tool("build", "-j8", *ALL_FEATURES,
                                "--regen_debug", "all")
         self.assertEqual((self.root / "output").read_text(), "vpath")
         self.assertNotIn("No need to regenerate ninja file", result.stdout)
@@ -1899,17 +1900,17 @@ print(sys.argv[1])
         self.makefile("VALUE := first\n.PHONY: all\nall:\n"
                       "\t@printf '%s' '$(VALUE)' > result\n")
         makefile = self.root / "Makefile"
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
         before = makefile.stat()
         os.utime(makefile, ns=(before.st_atime_ns,
                                before.st_mtime_ns + 2_000_000_000))
-        noop = self.run_tool("build", "--graph_optimizations=aggressive")
+        noop = self.run_tool("build", *ALL_FEATURES)
         self.assertIn("No need to regenerate ninja file", noop.stdout)
         self.assertEqual((self.root / "result").read_text(), "first")
 
         makefile.write_text("VALUE := second\n.PHONY: all\nall:\n"
                             "\t@printf '%s' '$(VALUE)' > result\n")
-        changed = self.run_tool("build", "--graph_optimizations=aggressive")
+        changed = self.run_tool("build", *ALL_FEATURES)
         self.assertNotIn("No need to regenerate ninja file", changed.stdout)
         self.assertEqual((self.root / "result").read_text(), "second")
 
@@ -1954,8 +1955,8 @@ print(sys.argv[1])
                 (self.root / "absent/created.src").unlink()
                 (self.root / "absent").rmdir()
             expected = None
-            for profile in ("off", "aggressive", "aggressive"):
-                self.run_tool("build", "--use_find_emulator", f"--graph_optimizations={profile}")
+            for profile in ("off", "features", "features"):
+                self.run_tool("build", "--use_find_emulator", *graph_flags(profile))
                 value = (self.root / "result").read_text()
                 if expected is None:
                     expected = value
@@ -1963,7 +1964,7 @@ print(sys.argv[1])
         self.makefile("FOUND := $(shell find missing -name '*.src')\n"
                       ".PHONY: all\nall:\n\t@:\n")
         for _ in range(3):
-            result = self.run_tool("build", "--use_find_emulator", "--graph_optimizations=aggressive")
+            result = self.run_tool("build", "--use_find_emulator", *ALL_FEATURES)
             self.assertEqual(result.stdout.count("FindEmulator: find:"), 1, result.stdout)
 
     def test_recipe_metadata_epochs_reuse_pure_checks_and_invalidate_commands(self):
@@ -1975,7 +1976,7 @@ print(sys.argv[1])
                       "\t@printf new > seed; printf x >>effects\n"
                       "second: seed mutate FORCE\n"
                       "\t@$(if $(filter seed,$?),cp seed $@,:)\n")
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             old = time.time_ns() - 30_000_000_000
             (self.root / "seed").write_text("old")
             os.utime(self.root / "seed", ns=(old, old))
@@ -1984,7 +1985,7 @@ print(sys.argv[1])
                 os.utime(self.root / name, ns=(old + 10_000_000_000,
                                               old + 10_000_000_000))
             (self.root / "effects").write_text("")
-            result = self.run_tool(f"--graph_optimizations={profile}", "--kati_stats", "-j8")
+            result = self.run_tool(*graph_flags(profile), "--kati_stats", "-j8")
             self.assertEqual((self.root / "second").read_text(), "new")
             self.assertEqual((self.root / "first").read_text(), "settled")
             self.assertEqual((self.root / "warm").read_text(), "settled")
@@ -2020,10 +2021,10 @@ print(sys.argv[1])
         self.makefile("VALUE := $(shell printf x >> effects; cat value)\n"
                       ".PHONY: all\nall:\n\t@printf '%s' '$(sort $(VALUE))' > result\n")
         effects = 0
-        for profile in ("safe", "aggressive"):
+        for profile in ("default", "features"):
             for value in ("one", "two", "two"):
                 (self.root / "value").write_text(value)
-                self.run_tool("build", f"--graph_optimizations={profile}")
+                self.run_tool("build", *graph_flags(profile))
                 effects += 1
                 self.assertEqual((self.root / "effects").read_text(), "x" * effects)
                 self.assertEqual((self.root / "result").read_text(), value)
@@ -2052,7 +2053,7 @@ print(sys.argv[1])
                       "fresh.out: fresh.in\n"
                       "\t@printf '%s\\n' '$?' >> actions; cp $< $@\n")
         observations = self.root / "content-statistics.jsonl"
-        options = ("--graph_optimizations=aggressive", "--regen_debug",
+        options = (*ALL_FEATURES, "--regen_debug",
                    f"--stats_json={observations}", "-j1", "all")
 
         def build(step):
@@ -2090,6 +2091,67 @@ print(sys.argv[1])
         self.assertEqual((self.root / "result").read_text(), "two")
         self.assertEqual((self.root / "actions").read_text(), "fresh.in\n" * 2)
 
+    def test_reuse_dynamic_recipe_after_quiet_include_pass(self):
+        self.makefile("include config.mk\nconfig.mk: | marker\nmarker:\n"
+                      "selected = message\nmessage = $(MODE)-$(EXTERNAL)\n"
+                      "all: out\nout: seed\n\t@echo $(call $(selected)) > $@\n")
+        (self.root / "config.mk").write_text("MODE := initial\n")
+        (self.root / "seed").touch()
+
+        def build(label, reuse):
+            run = self.run_tool("build", "all", env=dict(os.environ, EXTERNAL=label))
+            self.assertEqual("No need to regenerate" in run.stdout, reuse)
+            self.assertEqual((self.root / "out").read_text(), "initial-" + label + "\n")
+
+        build("one", False)
+        build("one", True)
+        (self.root / "marker").touch()
+        build("one", False)
+        build("two", False)
+        build("two", True)
+        (self.root / "out").unlink()
+        build("two", True)
+
+    def test_bootstrap_empty_recipe_rechecks_missing_input(self):
+        self.makefile("-include generated.mk\n"
+                      "generated.mk: | marker\n"
+                      "\t@$(if $(wildcard seed),cp seed $@)\n"
+                      "marker:\nall:\n\t@echo '$(MODE)' > output\n")
+        self.run_tool("build", "all")
+        self.assertFalse((self.root / "generated.mk").exists())
+        self.assertIn("No need to regenerate", self.run_tool("build", "all").stdout)
+        (self.root / "seed").write_text("MODE := created\n")
+        self.assertNotIn("No need to regenerate", self.run_tool("build", "all").stdout)
+        self.assertEqual((self.root / "output").read_text(), "created\n")
+
+    def test_reuse_refreshed_include_checks_order_and_contents(self):
+        self.makefile("include config.mk\nconfig.mk: generated helper\n"
+                      "\t@cp generated $@; echo made >> calls\n"
+                      "generated: | marker\n\t@echo 'MODE := regenerated' > $@\n"
+                      "helper: source\n\t@touch $@\n"
+                      "marker:\nall:\n\t@echo $(MODE) > output\n")
+        seed, config = self.root / "generated", self.root / "config.mk"
+        for f in [seed, config]:
+            f.write_text("MODE := initial\n")
+        for name in ("source", "helper"):
+            (self.root / name).touch()
+            os.utime(self.root / name, (90, 90))
+        os.utime(seed, (100, 100))
+        os.utime(config, (200, 200))
+        self.run_tool("build", "all")
+        os.utime(seed, (300, 300))
+        os.utime(config, (400, 400))
+        self.assertIn("No need to regenerate", self.run_tool("build", "all").stdout)
+        os.utime(seed, ns=(400000000001,) * 2)
+        self.assertNotIn("No need to regenerate", self.run_tool("build", "all").stdout)
+        self.assertEqual((self.root / "calls").read_text(), "made\n")
+        config.write_text("MODE := changed\n")
+        self.run_tool("build", "all")
+        self.assertEqual((self.root / "output").read_text(), "changed\n")
+        seed.unlink()
+        self.run_tool("build", "all")
+        self.assertEqual((self.root / "output").read_text(), "regenerated\n")
+
     def test_explicit_generated_include_certificate_invalidates(self):
         (self.root / "seed").write_text("MODE := one\n")
         self.makefile("include config.mk\n.PHONY: all\nall: result\n"
@@ -2112,6 +2174,73 @@ print(sys.argv[1])
         self.run_tool("build")
         self.assertEqual((self.root / "result").read_text(), "two")
 
+    def _recursive_fanout(self, count=8):
+        names = [f"pkg{i}" for i in range(count)]
+        for name in names:
+            child = self.root / name
+            child.mkdir()
+            (child / "input").write_text(name)
+            (child / "Makefile").write_text(
+                ".PHONY: all\nall: output\noutput: input\n"
+                "\t@printf '%s' '$(LABEL):$(MAKELEVEL):' > output && cat input >> output\n")
+        self.makefile("export LABEL := ok\n.PHONY: all " + " ".join(names) +
+                      "\nall: " + " ".join(names) + "\n" +
+                      "".join(f"{name}:\n\t@$(MAKE) -C {name} all\n" for name in names))
+        return self.root / ".openmktr/build.ninja"
+
+    def test_default_recursive_import_learns_only_successful_fanout(self):
+        graph = self._recursive_fanout()
+        source = self.root / "pkg1/input"
+        source.unlink()
+        result = self.run_tool("build", "-j4", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        source.write_text("restored")
+        for _ in range(3):
+            self.run_tool("build", "-j4")
+            self.assertNotIn("subninja ", graph.read_text())
+        self.run_tool("build", "-j4")
+        self.assertEqual(graph.read_text().count("subninja "), 8)
+        other = self.root / "pkg0/output"
+        before = other.stat().st_mtime_ns
+        source.write_text("changed")
+        self.run_tool("build", "-j4")
+        self.assertEqual((source.parent / "output").read_text(), "ok:1:changed")
+        self.assertEqual(other.stat().st_mtime_ns, before)
+        (source.parent / "Makefile").write_text(
+            ".PHONY: all\nall: output\noutput: input\n\t@printf new > output\n")
+        (source.parent / "output").unlink()
+        self.run_tool("build", "-j4")
+        self.assertEqual((source.parent / "output").read_text(), "new")
+
+    def test_default_recursive_import_requires_repeated_same_generation(self):
+        graph = self._recursive_fanout()
+        for _ in range(2):
+            self.run_tool("build", "-j4")
+        self.run_tool("build", "-j3")
+        self.run_tool("build", "-j3")
+        self.assertNotIn("subninja ", graph.read_text())
+        for _ in range(4):
+            self.run_tool("build", "--disable_graph_optimization=recursive")
+            self.assertNotIn("subninja ", graph.read_text())
+
+    def test_small_recursive_graph_stays_opaque_unless_requested(self):
+        graph = self._recursive_fanout(2)
+        for _ in range(4):
+            self.run_tool("build")
+            self.assertNotIn("subninja ", graph.read_text())
+        self.run_tool("build", "--enable_graph_optimization=recursive")
+        self.assertEqual(graph.read_text().count("subninja "), 2)
+
+    def test_warm_recursive_fanout_still_checks_child_effects(self):
+        graph = self._recursive_fanout()
+        for _ in range(3):
+            self.run_tool("build", "-j4")
+        child = self.root / "pkg7"
+        (child / "Makefile").write_text("$(file >>effects,once)\nall:\n\t@:\n")
+        self.run_tool("build", "-j4")
+        self.assertNotIn("subninja ", graph.read_text())
+        self.assertEqual((child / "effects").read_text().splitlines(), ["once"])
+
     def test_recursive_import_preserves_exports_and_working_directory(self):
         child = self.root / "child"
         child.mkdir()
@@ -2120,21 +2249,21 @@ print(sys.argv[1])
         (child / "input").write_text("input")
         self.makefile("export LABEL := inherited\n.PHONY: all child\nall: child\n"
                       "child:\n\t@$(MAKE) -C child all\n")
-        result = self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats", "-j8")
+        result = self.run_tool("build", *ALL_FEATURES, "--kati_stats", "-j8")
         self.assertIn("imported child graph:", result.stdout)
         self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
         self.assertEqual((child / "output").read_text(), "inherited:1")
         before = (child / "output").stat().st_mtime_ns
         graph_before = (self.root / ".openmktr/build.ninja").stat().st_mtime_ns
-        self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats", "-j8")
+        self.run_tool("build", *ALL_FEATURES, "--kati_stats", "-j8")
         self.assertEqual(before, (child / "output").stat().st_mtime_ns)
         self.assertEqual(graph_before, (self.root / ".openmktr/build.ninja").stat().st_mtime_ns)
         (child / "Makefile").write_text((child / "Makefile").read_text().replace("inherited", "different").replace("$(LABEL):", "changed:"))
-        self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats", "-j8")
+        self.run_tool("build", *ALL_FEATURES, "--kati_stats", "-j8")
         # Make-style existing-output guards remain in effect; deleting the
         # output must execute the updated imported recipe.
         (child / "output").unlink()
-        self.run_tool("build", "--graph_optimizations=aggressive", "--kati_stats", "-j8")
+        self.run_tool("build", *ALL_FEATURES, "--kati_stats", "-j8")
         self.assertEqual((child / "output").read_text(), "changed:1")
 
     def test_recursive_effectful_child_falls_back_without_discovery_effects(self):
@@ -2142,14 +2271,14 @@ print(sys.argv[1])
         child.mkdir()
         (child / "Makefile").write_text("$(file >>effects,once)\nall:\n\t@printf done > output\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
         self.assertEqual((child / "effects").read_text().splitlines(), ["once"])
         self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
         self.makefile("export LABEL = $(shell pwd)\n.PHONY: all\nall: ready\n"
                       "\t@$(MAKE) -C child all\nready:\n\t@touch ready\n")
         (child / "Makefile").write_text("all: captured\ncaptured:\n"
                                         "\t@printf '%s' '$(LABEL)' > captured\n")
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
         self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
         self.assertEqual((child / "captured").read_text(), str(self.root))
 
@@ -2162,7 +2291,7 @@ print(sys.argv[1])
         (self.root / "b/Makefile").write_text("$(file >>effects,once)\n"
                                               "all: output\noutput:\n\t@printf b > output\n")
         for index, jobs in enumerate((1, 8, 16), 1):
-            self.run_tool("--ninja", "--graph_optimizations=aggressive", f"-j{jobs}")
+            self.run_tool("--ninja", *ALL_FEATURES, f"-j{jobs}")
             self.assertNotIn("subninja ", (self.root / "build.ninja").read_text())
             self.assertEqual((self.root / "b/effects").read_text() if index > 1 else "",
                              "once\n" * (index - 1))
@@ -2174,7 +2303,7 @@ print(sys.argv[1])
         (self.root / "a/Makefile").write_text(".NOTPARALLEL:\nall: output\n"
                                               "output:\n\t@printf a > output\n")
         (self.root / "b/Makefile").write_text("all: output\noutput:\n\t@printf b > output\n")
-        self.run_tool("build", "--graph_optimizations=aggressive", "-j16")
+        self.run_tool("build", *ALL_FEATURES, "-j16")
         self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
 
     def test_recursive_import_propagates_feature_ablations(self):
@@ -2182,7 +2311,7 @@ print(sys.argv[1])
         child.mkdir()
         (child / "Makefile").write_text("all: output\noutput:\n\t@printf done > output\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        self.run_tool("build", "--graph_optimizations=aggressive",
+        self.run_tool("build", *ALL_FEATURES,
                       "--disable_graph_optimization=compact")
         self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
         graphs = list({path.resolve() for path in (self.root / ".openmktr/.imports").rglob("build.ninja")})
@@ -2195,7 +2324,7 @@ print(sys.argv[1])
         (child / "Makefile").write_text("all: output\noutput:\n\t@printf old > output\n"
                                         "output:\n\t@printf new > output\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        result = self.run_tool("build", "--graph_optimizations=aggressive")
+        result = self.run_tool("build", *ALL_FEATURES)
         self.assertEqual(result.stdout.count("warning: overriding commands"), 1)
         self.assertNotIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
         self.assertEqual((child / "output").read_text(), "new")
@@ -2210,13 +2339,13 @@ print(sys.argv[1])
                                    ("all: MAKEFLAGS := -n\n", []),
                                    ("all: first .WAIT second\nfirst second:\n\t@:\n", [])):
             self.makefile(".PHONY: all first second\nall:\n\t@$(MAKE) -C child all\n" + declaration)
-            self.run_tool("--ninja", "--graph_optimizations=aggressive", "-j8", *extra)
+            self.run_tool("--ninja", *ALL_FEATURES, "-j8", *extra)
             self.assertNotIn("subninja ", (self.root / "build.ninja").read_text())
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
         for declaration in (".PRECIOUS: output\n", ".IGNORE: output\n"):
             (child / "Makefile").write_text("all: output\n" + declaration +
                                             "output:\n\t@printf done > output\n")
-            self.run_tool("--ninja", "--graph_optimizations=aggressive")
+            self.run_tool("--ninja", *ALL_FEATURES)
             self.assertNotIn("subninja ", (self.root / "build.ninja").read_text())
 
     def test_recursive_import_rejects_shared_output_ownership(self):
@@ -2227,7 +2356,7 @@ print(sys.argv[1])
             child.mkdir()
             (child / "Makefile").write_text(".PHONY: all\nall: ../shared\n"
                                             "../shared:\n\t@printf result > ../shared\n")
-        self.run_tool("--ninja", "--graph_optimizations=aggressive")
+        self.run_tool("--ninja", *ALL_FEATURES)
         self.assertNotIn("subninja ", (self.root / "build.ninja").read_text())
         self.assertFalse((self.root / "shared").exists())
         subprocess.run(["sh", "ninja.sh", "-j8"], cwd=self.root, check=True,
@@ -2242,7 +2371,7 @@ print(sys.argv[1])
         (child / "Makefile").write_text(".PHONY: all\nall: output\noutput:\n"
                                         "\t@test -f ../ready && printf done > output\n")
         for jobs in (1, 8, 16):
-            self.run_tool("build", "--graph_optimizations=aggressive", f"-j{jobs}")
+            self.run_tool("build", *ALL_FEATURES, f"-j{jobs}")
             self.assertEqual((child / "output").read_text(), "done")
             (self.root / "ready").unlink()
             (child / "output").unlink()
@@ -2255,7 +2384,7 @@ print(sys.argv[1])
             child = self.root / name
             child.mkdir()
             (child / "Makefile").write_text(f"all: {output}\n{output}:\n\t@printf value > {output}\n")
-        self.run_tool("--ninja", "--graph_optimizations=aggressive")
+        self.run_tool("--ninja", *ALL_FEATURES)
         self.assertNotIn("subninja ", (self.root / "build.ninja").read_text())
         self.assertFalse((self.root / "shared").exists())
 
@@ -2265,7 +2394,7 @@ print(sys.argv[1])
         (child / "Makefile").write_text(".DELETE_ON_ERROR:\nall: output\noutput:\n"
                                         "\t@printf partial > output; exit 7\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        failed = self.run_tool("build", "--graph_optimizations=aggressive", "-j8", check=False)
+        failed = self.run_tool("build", *ALL_FEATURES, "-j8", check=False)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("subninja ", (self.root / ".openmktr/build.ninja").read_text())
         self.assertFalse((child / "output").exists())
@@ -2276,7 +2405,7 @@ print(sys.argv[1])
         (child / "Makefile").write_text("all: output\noutput:\n"
                                         "\t@printf partial > output; touch ready; sleep 30\n")
         self.makefile(".PHONY: all\nall:\n\t@$(MAKE) -C child all\n")
-        command = [str(BINARY), "build", "--graph_optimizations=aggressive", "-j16"]
+        command = [str(BINARY), "build", *ALL_FEATURES, "-j16"]
         process = subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT)
         try:
@@ -2315,30 +2444,30 @@ print(sys.argv[1])
         (self.root / "input").write_text("one")
         self.assertIn("ready", self.run_tool("monitor", "start").stdout)
         self.assertIn("ready", self.run_tool("monitor", "status").stdout)
-        self.run_tool("build", "--graph_optimizations=aggressive")
-        self.run_tool("build", "--graph_optimizations=aggressive", "--regen_debug")
+        self.run_tool("build", *ALL_FEATURES)
+        self.run_tool("build", *ALL_FEATURES, "--regen_debug")
         (self.root / "input").write_text("two")
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
         self.assertEqual((self.root / "output").read_text(), "two")
         self.run_tool("monitor", "stop")
         self.assertNotEqual(self.run_tool("monitor", "status", check=False).returncode, 0)
-        self.run_tool("build", "--graph_optimizations=aggressive")
+        self.run_tool("build", *ALL_FEATURES)
 
     def test_corrupt_evaluation_records_fall_back_to_ordinary_evaluation(self):
         self.makefile("VALUE := $(sort z b a z)\nall:\n\t@printf '$(VALUE)' > result\n")
         for damaged in (b"corrupt", b"OMKTR_GRAPH0", b"OMKTR_GRAPH1" + b"\xff" * 32):
-            self.run_tool("--ninja", "--graph_optimizations=aggressive")
+            self.run_tool("--ninja", *ALL_FEATURES)
             cache = self.root / ".kati_stamp.evaluation"
             self.assertTrue(cache.is_file())
             cache.write_bytes(damaged)
-            self.run_tool("--ninja", "--graph_optimizations=aggressive")
+            self.run_tool("--ninja", *ALL_FEATURES)
             self.assertNotEqual(cache.read_bytes(), damaged)
             subprocess.run(["sh", "ninja.sh"], cwd=self.root, check=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual((self.root / "result").read_text(), "a b z")
 
     def test_missing_native_read_does_not_hide_a_later_path_error(self):
-        for profile in ("off", "safe", "aggressive"):
+        for profile in ("off", "default", "features"):
             for force_evaluation in (False, True):
                 slot = self.root / "slot"
                 if slot.exists():
@@ -2346,10 +2475,10 @@ print(sys.argv[1])
                 self.makefile("VALUE := $(file <slot/value)\n" +
                               ("$(file >>effects,x)\n" if force_evaluation else "") +
                               ".PHONY: all\nall:\n\t@printf '%s' '$(VALUE)' > result\n")
-                self.run_tool("build", f"--graph_optimizations={profile}")
+                self.run_tool("build", *graph_flags(profile))
                 slot.write_text("not a directory")
                 ordinary = self.run_tool("--graph_optimizations=off", check=False)
-                cached = self.run_tool("build", f"--graph_optimizations={profile}", check=False)
+                cached = self.run_tool("build", *graph_flags(profile), check=False)
                 self.assertEqual(cached.returncode, ordinary.returncode)
                 self.assertNotEqual(cached.returncode, 0)
                 self.assertIn("*** open failed", cached.stdout)
@@ -2382,11 +2511,11 @@ print(sys.argv[1])
     def test_nonregular_cache_files_are_nonblocking_misses(self):
         self.makefile("VALUE := $(sort c b a)\n.PHONY: all\nall:\n"
                       "\t@printf '%s' '$(VALUE)' > result\n")
-        self.run_tool("--ninja", "--graph_optimizations=aggressive")
+        self.run_tool("--ninja", *ALL_FEATURES)
         cache = self.root / ".kati_stamp.evaluation"
         cache.unlink()
         os.mkfifo(cache)
-        subprocess.run([str(BINARY), "--ninja", "--graph_optimizations=aggressive"],
+        subprocess.run([str(BINARY), "--ninja", *ALL_FEATURES],
                        cwd=self.root, check=True, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, timeout=5)
         self.assertTrue(cache.is_file())
@@ -2428,7 +2557,7 @@ print(sys.argv[1])
                 self.run_tool("monitor", "start")
 
                 def check(value):
-                    self.run_tool("build", "--graph_optimizations=aggressive")
+                    self.run_tool("build", *ALL_FEATURES)
                     self.assertEqual((self.root / "result").read_text(), value)
 
                 check("one")
@@ -2549,24 +2678,26 @@ print(sys.argv[1])
         (self.root / "child/grand/Makefile").write_text(
             "all:\n\t@printf '%s\\n' \"$$KATI_GRAPH_SETTINGS\" "
             "'$(origin KATI_GRAPH_SETTINGS)' '$(MAKE)' > result\n")
+        default = ("evaluation=1 includes=1 recursive=0 compact=1 monitor=0 "
+                "depfiles=0 full=0 pinned_recipes=0 adaptive_recursive=1 pattern_index=1 resolution=1")
         cases = [
+            ([], "v1:default", default),
+            (["--graph_optimizations=default"], "v1:default", default),
             (["--graph_optimizations=off"], "v1:off",
-             "evaluation=0 includes=0 recursive=0 compact=0 monitor=0 depfiles=0 full=0 pattern_index=0 resolution=0"),
-            (["--graph_optimizations=safe"], "v1:safe",
-             "evaluation=1 includes=1 recursive=0 compact=1 monitor=0 depfiles=0 full=0 pattern_index=1 resolution=1"),
-            (["--graph_optimizations=aggressive", "--disable_graph_optimization=evaluation",
-              "--disable_graph_optimization=compact"], "v1:aggressive:evaluation:compact",
-             "evaluation=0 includes=1 recursive=1 compact=0 monitor=1 depfiles=1 full=1 pattern_index=1 resolution=1"),
-            (["--graph_optimizations=aggressive", "--disable_graph_optimization=pattern_index"],
-             "v1:aggressive:pattern_index",
-             "evaluation=1 includes=1 recursive=1 compact=1 monitor=1 depfiles=1 full=1 pattern_index=0 resolution=1"),
+             "evaluation=0 includes=0 recursive=0 compact=0 monitor=0 depfiles=0 full=0 pinned_recipes=0 adaptive_recursive=0 pattern_index=0 resolution=0"),
+            ([*ALL_FEATURES, "--disable_graph_optimization=evaluation",
+              "--disable_graph_optimization=compact"], "v1:default:evaluation:+recursive:compact:+monitor:+depfiles:+statement_replay:+pinned_recipes",
+             "evaluation=0 includes=1 recursive=1 compact=0 monitor=1 depfiles=1 full=1 pinned_recipes=1 adaptive_recursive=0 pattern_index=1 resolution=1"),
+            ([*ALL_FEATURES, "--disable_graph_optimization=pattern_index"],
+             "v1:default:pattern_index:+recursive:+monitor:+depfiles:+statement_replay:+pinned_recipes",
+             "evaluation=1 includes=1 recursive=1 compact=1 monitor=1 depfiles=1 full=1 pinned_recipes=1 adaptive_recursive=0 pattern_index=0 resolution=1"),
         ]
-        cases.append((["--graph_optimizations=safe", "--disable_graph_optimization=resolution"],
-                      "v1:safe:resolution",
-                      "evaluation=1 includes=1 recursive=0 compact=1 monitor=0 depfiles=0 full=0 pattern_index=1 resolution=0"))
-        cases.append((["--graph_optimizations=aggressive", "--disable_graph_optimization=depfiles"],
-                      "v1:aggressive:depfiles",
-                      "evaluation=1 includes=1 recursive=1 compact=1 monitor=1 depfiles=0 full=1 pattern_index=1 resolution=1"))
+        cases.append((["--graph_optimizations=default", "--disable_graph_optimization=resolution"],
+                      "v1:default:resolution",
+                      "evaluation=1 includes=1 recursive=0 compact=1 monitor=0 depfiles=0 full=0 pinned_recipes=0 adaptive_recursive=1 pattern_index=1 resolution=0"))
+        cases.append(([*ALL_FEATURES, "--disable_graph_optimization=depfiles"],
+                      "v1:default:+recursive:+monitor:depfiles:+statement_replay:+pinned_recipes",
+                      "evaluation=1 includes=1 recursive=1 compact=1 monitor=1 depfiles=0 full=1 pinned_recipes=1 adaptive_recursive=0 pattern_index=1 resolution=1"))
         for jobs in (1, 8, 16):
             for options, transport, settings in cases:
                 for ninja in (False, True):
@@ -2589,18 +2720,41 @@ print(sys.argv[1])
 
     def test_invalid_inherited_graph_controls_fall_back_and_cli_profile_wins(self):
         self.makefile("all:\n\t@:\n")
-        env = dict(os.environ, KATI_GRAPH_SETTINGS="v99:aggressive:unknown")
+        env = dict(os.environ, KATI_GRAPH_SETTINGS="v99:default:unknown")
         output = self.run_tool("--kati_stats", env=env).stdout
         self.assertIn("ignored invalid inherited graph controls", output)
         self.assertIn("evaluation=0 includes=0 recursive=0 compact=0 monitor=0 depfiles=0 full=0", output)
-        output = self.run_tool("--kati_stats", "--graph_optimizations=aggressive", env=env).stdout
+        output = self.run_tool("--kati_stats", "--graph_optimizations=default", *ALL_FEATURES, env=env).stdout
         self.assertIn("evaluation=1 includes=1 recursive=1 compact=1 monitor=1 depfiles=1 full=1", output)
+
+    def test_default_and_individual_feature_precedence(self):
+        self.makefile("all:\n\t@:\n")
+        def settings(*options):
+            output = self.run_tool("--kati_stats", *options).stdout
+            return next(line for line in output.splitlines()
+                        if "graph optimization settings:" in line)
+        default = settings()
+        self.assertEqual(default, settings("--graph_optimizations=default"))
+        self.assertIn("adaptive_recursive=1", default)
+        for feature in ("monitor", "depfiles", "statement_replay", "pinned_recipes", "recursive"):
+            enable = "--enable_graph_optimization=" + feature
+            disable = "--disable_graph_optimization=" + feature
+            key = "full" if feature == "statement_replay" else feature
+            with self.subTest(feature=feature):
+                self.assertIn(key + "=1", settings(disable, enable, enable))
+                self.assertIn(key + "=0", settings(enable, disable))
+                self.assertIn(key + "=0", settings("--graph_optimizations=off", enable))
+                if feature != "recursive":
+                    self.assertIn("adaptive_recursive=1", settings(enable))
+        self.assertIn("adaptive_recursive=0", settings("--disable_graph_optimization=recursive"))
 
     def test_profile_and_ablation_validation(self):
         self.makefile("all:\n\t@:\n")
-        for option in ("--graph_optimizations=unknown", "--disable_graph_optimization=unknown"):
+        for option in ("--graph_optimizations=unknown", "--graph_optimizations=safe",
+                       "--graph_optimizations=aggressive", "--enable_graph_optimization=unknown",
+                       "--disable_graph_optimization=unknown"):
             self.assertNotEqual(self.run_tool(option, check=False).returncode, 0)
-        result = self.run_tool("build", "--graph_optimizations=aggressive",
+        result = self.run_tool("build", *ALL_FEATURES,
                                "--disable_graph_optimization=compact", "--kati_stats")
         self.assertIn("graph validation and generation time:", result.stdout)
         self.assertIn("Ninja execution time:", result.stdout)

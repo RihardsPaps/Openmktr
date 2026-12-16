@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track individual graph switches independently of default behavior.
 // Borrow positional arguments until evaluation needs target symbols.
 // Share reuse modes and diagnostic argument positions.
 // Resolve command-line precedence once and retain ordered export names.
@@ -49,8 +50,10 @@
 #include "symtab.h"
 
 struct Flags {
-  enum class GraphOptimizations { kOff, kSafe, kAggressive };
-  GraphOptimizations graph_optimizations = GraphOptimizations::kSafe;
+  enum class GraphOptimizations { kOff, kDefault };
+  GraphOptimizations graph_optimizations = GraphOptimizations::kDefault;
+  std::vector<std::string> enabled_graph_optimizations;
+  bool AdaptiveRecursiveImport() const;
   std::vector<std::string> disabled_graph_optimizations;
   const char* import_root = nullptr;
   const char* import_gate = nullptr;

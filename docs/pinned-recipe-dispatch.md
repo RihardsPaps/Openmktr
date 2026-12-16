@@ -9,7 +9,7 @@ keep a stable helper command while the launcher supplies the checks for the
 selected generation.
 
 On systems supporting sealed Linux memory files, `omktr build` can select
-this path with the aggressive profile and compact graph optimization enabled.
+this path with `--enable_graph_optimization=pinned_recipes` and compact graph optimization enabled.
 An explicit [arena capsule experiment](terminal-graph-capsules.md) can also
 pin eligible commands with proven runtime identity. Imported graphs retain
 the ordinary emitter.
