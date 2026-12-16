@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Complete existing source leaves during the parallel graph walk.
 // Batch completed prerequisite state reads on parallel ready nodes.
 // Grow the ready queue worker pool only on admission to real shell work.
 // Lend recursive shells' jobserver slots to their children.
@@ -329,14 +330,6 @@ class Executor {
       n.execution_updated = false;
       if (cancel_requested_.load(std::memory_order_relaxed))
         return *state = {NodeOutcome::Failed, kNotExist};
-      // The ready-graph walk already observed source leaves. They have no
-      // rule, expansion or dependency work, and need no running transition
-      // or second directory probe while recipe workers contend for state.
-      if (parallel_ && initial_timestamp && initial_timestamp->exists() &&
-          !n.has_rule && !n.is_phony && n.cmds.empty() && n.deps.empty() &&
-          n.order_onlys.empty() && n.validations.empty()) {
-        return *state = {NodeOutcome::Succeeded, *initial_timestamp};
-      }
     }
     // Evaluator tracing uses one process-global stack.  Parallel workers
     // cannot push/pop that stack concurrently; doing so corrupts the stack
@@ -975,16 +968,37 @@ class Executor {
     std::vector<FileStamp> timestamps;
     std::vector<ReadyTask> tasks;
     {
+      // Seed the recipe cache before workers start. Effects invalidate the
+      // snapshot, so later automatic variables still see rewritten inputs.
+      ce_.BeginInputSnapshot();
       std::unordered_map<Symbol, size_t> ids;
       std::vector<unsigned char> colors;
+      constexpr size_t completed = static_cast<size_t>(-1);
       auto add = [&](const DepNode* node, const char* parent) {
+        FileStamp timestamp = FileStamp::Read(node->output.c_str());
+        // Compiler dependency records often give every header an empty
+        // rule. Existing inputs need only their observed timestamp. Leave
+        // missing inputs to StartNode and FinishNode for errors or logical
+        // updates, and keep producer and alias handling on the normal path.
+        if (!g_flags.explain && timestamp.exists() && !node->is_phony &&
+            node->cmds.empty() && node->deps.empty() &&
+            node->order_onlys.empty() && node->validations.empty() &&
+            node->implicit_outputs.empty() &&
+            node->DoubleColon().inputs.empty() &&
+            !node->vpath_provider.IsValid()) {
+          node->execution_updated = false;
+          ce_.RememberSource(node->output, timestamp);
+          done_.emplace(node->output,
+                        NodeState{NodeOutcome::Succeeded, timestamp});
+          ids.emplace(node->output, completed);
+          return completed;
+        }
         const size_t id = nodes.size();
         ids.emplace(node->output, id);
         nodes.push_back(node);
         needed_by.push_back(parent);
         tasks.emplace_back();
         colors.push_back(1);
-        FileStamp timestamp = FileStamp::Read(node->output.c_str());
         if (timestamp == kNotExist && node->vpath_provider.IsValid())
           timestamp = FileStamp::Read(node->vpath_provider.c_str());
         timestamps.push_back(timestamp);
@@ -994,8 +1008,10 @@ class Executor {
       for (const auto& root : roots) {
         if (ids.count(root.second->output))
           continue;
-        std::vector<std::pair<size_t, size_t>> stack{
-            {add(root.second, nullptr), 0}};
+        const size_t root_id = add(root.second, nullptr);
+        if (root_id == completed)
+          continue;
+        std::vector<std::pair<size_t, size_t>> stack{{root_id, 0}};
         while (!stack.empty()) {
           if (GetBuildSignal())
             return;
@@ -1024,15 +1040,17 @@ class Executor {
             }
           }
           const auto found = ids.find(child->output);
-          if (found != ids.end() && colors[found->second] == 1) {
+          const bool discovered = found == ids.end();
+          const size_t child_id =
+              discovered ? add(child, node.output.c_str()) : found->second;
+          if (child_id == completed)
+            continue;
+          if (!discovered && colors[child_id] == 1) {
             WARN("Circular %s <- %s dependency dropped.", node.output.c_str(),
                  child->output.c_str());
             ignored_inputs_[node.output][child->output] = kIgnoredEdge;
             continue;
           }
-          const bool discovered = found == ids.end();
-          const size_t child_id =
-              discovered ? add(child, node.output.c_str()) : found->second;
           tasks[id].dependencies.push_back(child_id);
           if (discovered)
             stack.emplace_back(child_id, 0);
@@ -1040,7 +1058,7 @@ class Executor {
       }
     }
     RecordStatCounter("scheduler_nodes", nodes.size());
-    done_.reserve(nodes.size());
+    done_.reserve(done_.size() + nodes.size());
     const ReadyQueueStats stats = RunReadyQueue(
         // The caller and lazy workers share ready work. ProcessLease also
         // admits evaluation shells to the same job budget.

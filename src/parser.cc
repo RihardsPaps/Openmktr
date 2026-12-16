@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Store simple continued dependency lists without per-word expression trees.
 // Skip directive lookups for expansions and uppercase assignments.
 // Parse export assignments once and store one conditional frame per endif.
 // Share rule comment scanning and borrow input while parsing.
@@ -37,6 +38,9 @@
 
 #include "expr.h"
 #include "file.h"
+#include "fileutil.h"
+#include "flags.h"
+#include "func.h"
 #include "loc.h"
 #include "log.h"
 #include "stats.h"
@@ -44,6 +48,93 @@
 #include "strutil.h"
 
 namespace {
+
+// Generated dependency assignments can contain thousands of literal paths
+// interleaved with single-word wildcard probes. Keep the slices in source
+// order. Only := consumes this representation, and only during direct builds
+// where no expression identity or replay record is needed.
+class ContinuedList final : public Value {
+ public:
+  static Value* Parse(const Loc& loc, std::string_view text) {
+    if (text.size() < 1024 || g_flags.generate_ninja ||
+        g_flags.enable_stat_logs || g_flags.stats_json ||
+        g_flags.dump_variable_assignment_trace ||
+        HasValidatedEvaluationPrefix() || text.find("\\\n") == text.npos)
+      return nullptr;
+
+    std::vector<std::string_view> words;
+    words.reserve(text.size() / 48);
+    size_t literal_bytes = 0;
+    while (!text.empty()) {
+      const size_t end = text.find('\n');
+      auto word = text.substr(0, end);
+      if (end != text.npos) {
+        if (!HasSuffix(word, " \\"))
+          return nullptr;
+        word.remove_suffix(2);
+      }
+      auto path = word;
+      if (HasPrefix(word, kWildcard) && word.back() == ')') {
+        path.remove_prefix(kWildcard.size());
+        path.remove_suffix(1);
+      } else {
+        literal_bytes += word.size();
+      }
+      if (path.empty())
+        return nullptr;
+      for (unsigned char c : path)
+        if (c <= ' ' || c == '\\' || c == '#' || c == '$' || c == '(' ||
+            c == ')' || c == '{' || c == '}')
+          return nullptr;
+      words.push_back(word);
+      if (end == text.npos)
+        break;
+      text.remove_prefix(end + 1);
+      while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
+        text.remove_prefix(1);
+      if (text.empty())
+        words.emplace_back();  // Preserve a final folded newline.
+    }
+    return new ContinuedList(loc, std::move(words), literal_bytes);
+  }
+
+  void Eval(Evaluator*, std::string* out) const override {
+    // Probe at expansion time, after assignment precedence and conditional
+    // selection. A missing match still has a separator on either side.
+    out->reserve(out->size() + literal_bytes_ + words_.size());
+    bool first = true;
+    for (auto word : words_) {
+      if (!first)
+        out->push_back(' ');
+      first = false;
+      if (word.empty() || word.front() != '$') {
+        out->append(word);
+      } else {
+        word.remove_prefix(kWildcard.size());
+        word.remove_suffix(1);
+        WordWriter writer(out);
+        for (const auto& match : Glob(word))
+          writer.Write(match);
+      }
+    }
+  }
+  bool IsFunc(Evaluator*) const override {
+    for (auto word : words_)
+      if (!word.empty() && word.front() == '$')
+        return true;
+    return false;
+  }
+
+ private:
+  ContinuedList(const Loc& loc,
+                std::vector<std::string_view> words,
+                size_t literal_bytes)
+      : Value(loc), words_(std::move(words)), literal_bytes_(literal_bytes) {}
+  std::string DebugString_() const override { return JoinStrings(words_, " "); }
+  static constexpr std::string_view kWildcard = "$(wildcard ";
+  std::vector<std::string_view> words_;
+  size_t literal_bytes_;
+};
 
 class DeferredParseError : public Value {
  public:
@@ -303,14 +394,18 @@ class Parser {
     Loc mutable_loc(loc_);
     stmt->set_loc(loc_);
     stmt->lhs = ParseExpr(&mutable_loc, lhs);
-    stmt->rhs =
-        op == AssignOp::EQ &&
-                HasUnterminatedReference(
-                    argv_assignment_ ? rhs : StripRuleComment(rhs))
-            ? static_cast<Value*>(new DeferredParseError(mutable_loc, rhs))
-            : ParseExpr(
-                  &mutable_loc, rhs,
-                  argv_assignment_ ? ParseExprOpt::ARGV : ParseExprOpt::NORMAL);
+    stmt->rhs = op == AssignOp::COLON_EQ && !argv_assignment_
+                    ? ContinuedList::Parse(mutable_loc, rhs)
+                    : nullptr;
+    if (!stmt->rhs)
+      stmt->rhs =
+          op == AssignOp::EQ &&
+                  HasUnterminatedReference(
+                      argv_assignment_ ? rhs : StripRuleComment(rhs))
+              ? static_cast<Value*>(new DeferredParseError(mutable_loc, rhs))
+              : ParseExpr(&mutable_loc, rhs,
+                          argv_assignment_ ? ParseExprOpt::ARGV
+                                           : ParseExprOpt::NORMAL);
     stmt->orig_rhs = rhs;
     stmt->op = op;
     stmt->directive = current_directive_;

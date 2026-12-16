@@ -18,6 +18,50 @@ KATI = Path(os.environ.get(
 
 
 class BuildCorrectness(unittest.TestCase):
+    def test_continued_dependency_assignment_keeps_wildcard_semantics(self):
+        for name in ("a.h", "b.h"):
+            (self.directory / name).touch()
+        words = ["include/long-path/header.h", "$(wildcard absent)",
+                 "$(wildcard *.h)", "$(wildcard a.h)"] * 32
+        body = " \\\n  ".join(words)
+        self.makefile(f"DEPS := {body} \\\n\n"
+                      f"FALLBACK := {body} \\\n  $(addprefix x,tail)\n"
+                      "all:\n\t@printf '%s\\n' '[$(DEPS)]' '[$(FALLBACK)]' > result\n")
+        expected = "include/long-path/header.h  a.h b.h a.h " * 32
+        for mode in ((), ("build",)):
+            with self.subTest(mode=mode):
+                self.direct(*mode, "all")
+                self.assertEqual((self.directory / "result").read_text(),
+                                 f"[{expected}]\n[{expected}xtail]\n")
+                (self.directory / "result").unlink()
+
+    def test_parallel_source_snapshot_expires_on_recipe_effect(self):
+        self.makefile("out: seed force\n"
+                      "\t@printf '%s' '$(filter seed,$?)' > changed\n"
+                      "seed:\n.PHONY: force\nforce:\n\t@touch seed\n")
+        for name in ("seed", "out"):
+            (self.directory / name).touch()
+        os.utime(self.directory / "seed", (100, 100))
+        os.utime(self.directory / "out", (200, 200))
+        self.direct("-j4", "out")
+        self.assertEqual((self.directory / "changed").read_text(), "seed")
+
+    def test_existing_header_leaves_skip_ready_queue(self):
+        self.makefile("headers := a.h b.h c.h\n$(headers):\n"
+                      "out: $(headers) | order\n"
+                      "\t@printf '%s' '$?' > out\n")
+        for name in ("a.h", "b.h", "c.h", "order"):
+            (self.directory / name).touch()
+        self.direct("-j4", "--stats_json=stats", "out")
+        self.assertEqual((self.directory / "out").read_text(), "a.h b.h c.h")
+        counters = json.loads((self.directory / "stats").read_text())["counters"]
+        self.assertEqual(counters["scheduler_nodes"], 1)
+        self.direct("-j4", "-W", "b.h", "out")
+        self.assertEqual((self.directory / "out").read_text(), "b.h")
+        (self.directory / "c.h").unlink()
+        self.direct("-j4", "out")
+        self.assertEqual((self.directory / "out").read_text(), "c.h")
+
     def test_repeated_header_rules_preserve_recipes_and_edge_order(self):
         self.makefile(
             "h.h i.h:\nh.h: x.h\nh.h i.h:\n"
@@ -1958,6 +2002,38 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("--ninja", "--regen", "all")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text(), "ready")
+
+    def test_recursive_append_preserves_saved_flags_and_deferred_values(self):
+        self.makefile(
+            "LDFLAGS_vmlinux =\nLDFLAGS_vmlinux +=\n"
+            "LDFLAGS_vmlinux += -z\nLDFLAGS_vmlinux += $(PAGE)\n"
+            "LDFLAGS_vmlinux +=\nPAGE = max-page-size=0x200000\n"
+            "DEFERRED = $(EMPTY)\nDEFERRED += tail\n"
+            "LOCAL =\nall: LOCAL += first\nall: LOCAL += second\n"
+            "all: SNAP := $(LOCAL)\n"
+            "all:\n\t@printf '%s' '[$(LDFLAGS_vmlinux)][$(DEFERRED)]"
+            "[$(LOCAL)][$(SNAP)]' > result\n")
+        for mode in ((), ("build",)):
+            with self.subTest(mode=mode):
+                self.direct(*mode, "all")
+                result = self.directory / "result"
+                self.assertEqual(result.read_text(),
+                                 "[-z max-page-size=0x200000][ tail]"
+                                 "[first second][first second]")
+                result.unlink()
+
+    def test_empty_recursive_append_survives_command_line_propagation(self):
+        self.makefile(
+            "all:\n\t@$(MAKE) -s child\n"
+            "child: PART := value\n"
+            "child:\n\t@printf '%s' '[$(LIBS)]' > result\n")
+        for mode in ((), ("build",)):
+            with self.subTest(mode=mode):
+                self.direct(*mode, "LIBS=", "LIBS+=$(PART)", "LIBS+=",
+                            "LIBS+=tail", "all")
+                result = self.directory / "result"
+                self.assertEqual(result.read_text(), "[value tail]")
+                result.unlink()
 
     def test_append_to_empty_simple_variable_preserves_saved_flags(self):
         self.makefile(

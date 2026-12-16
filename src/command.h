@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share prerequisite observations with the initial parallel graph walk.
 // Track literal export revisions for unobserved no-op recipes.
 // Retain ordered export names for one command evaluator.
 // Capture checked recipe reads during the original producer inspection.
@@ -424,6 +425,9 @@ class CommandEvaluator {
   ~CommandEvaluator();
   void BindAutomaticVariables(const DepNode& node);
   void EndAutomaticTarget();
+  void BeginInputSnapshot();
+  void RememberSource(Symbol input, FileStamp stamp);
+  FileStamp InputTimestamp(Symbol input) const;
   std::vector<Command> Eval(const DepNode& n);
   std::vector<Command> Eval(const DepNode& n, FileStamp target_age);
   std::vector<Command> Eval(const DepNode& n,
@@ -452,6 +456,8 @@ class CommandEvaluator {
   std::vector<std::string> ambient_;
   uint64_t export_epoch_ = UINT64_MAX;
   FileObservationCache observations_;
+  std::vector<FileStamp> source_stamps_;
+  uint64_t source_epoch_ = 0;
   uint64_t filesystem_epoch_ = static_cast<uint64_t>(-1);
 };
 

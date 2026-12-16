@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse the ready graph's input metadata until the first filesystem effect.
 // Resolve newer prerequisites in one pass over dependency aliases.
 // Reuse static inspection and skip materializing unconsumed literal exports.
 // Keep no-op export handling consistent with the shell launcher.
@@ -3876,7 +3877,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
                             !ObservationLog::Active() && !FactCensusEnabled();
     for (Symbol ai : ce_->actual_inputs()) {
       FileStamp input_age =
-          probe_once ? FileStamp::Read(ai.str()) : FileStamp::Missing();
+          probe_once ? ce_->InputTimestamp(ai) : FileStamp::Missing();
       if (!input_age.exists()) {
         ai = EffectivePrerequisite(ev, n, ai);
         input_age = RuntimeInputTimestamp(*n, ai);
@@ -3886,8 +3887,9 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       if ((n->runtime_inputs && std::find(n->runtime_inputs->phony.begin(),
                                           n->runtime_inputs->phony.end(), ai) !=
                                     n->runtime_inputs->phony.end()) ||
-          std::find(g_flags.what_if_files.begin(), g_flags.what_if_files.end(),
-                    ai.str()) != g_flags.what_if_files.end())
+          (!g_flags.what_if_files.empty() &&
+           std::find(g_flags.what_if_files.begin(), g_flags.what_if_files.end(),
+                     ai.str()) != g_flags.what_if_files.end()))
         input_age = FileStamp::Updated();
       // A completed explicit rule can intentionally leave no physical file.
       // Missing intermediates are excluded: their pruning is edge-specific.
@@ -4181,6 +4183,34 @@ const std::vector<Symbol>& CommandEvaluator::order_only_inputs() const {
 std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
                                             FileStamp target_age) {
   return Eval(n, target_age, static_cast<size_t>(-1));
+}
+
+void CommandEvaluator::BeginInputSnapshot() {
+  if (!g_flags.generate_ninja &&
+      g_flags.GraphOptimizationEnabled("evaluation") &&
+      !FilesystemEffectsActive()) {
+    InvalidateEvaluationFilesystemQueries();
+    source_epoch_ = filesystem_epoch_ = FilesystemObservationEpoch();
+  }
+}
+
+void CommandEvaluator::RememberSource(Symbol input, FileStamp stamp) {
+  // Bound the table even if unrelated variables occupy many symbol slots.
+  const size_t slot = input.val();
+  if (!source_epoch_ || slot >= 65536)
+    return;
+  if (slot >= source_stamps_.size())
+    source_stamps_.resize(slot + 1);
+  source_stamps_[slot] = stamp;
+}
+
+FileStamp CommandEvaluator::InputTimestamp(Symbol input) const {
+  const size_t slot = input.val();
+  if (slot < source_stamps_.size() && source_stamps_[slot].exists() &&
+      !FilesystemEffectsActive() &&
+      source_epoch_ == FilesystemObservationEpoch())
+    return source_stamps_[slot];
+  return FileStamp::Read(input.str());
 }
 
 std::vector<Command> CommandEvaluator::Eval(const DepNode& n,

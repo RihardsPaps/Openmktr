@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Stream ordinary prerequisites without an intermediate word vector.
 // Intern ordinary prerequisites directly from their expanded text.
 // Skip unused wait groups and allocate deferred expressions on demand.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -42,14 +43,8 @@ namespace {
 
 // Escaped references survive the first expansion as make expressions. Their
 // argument whitespace must not split the expression into file names.
-std::vector<std::string_view> PrerequisiteWords(std::string_view text,
-                                                bool deferred) {
+std::vector<std::string_view> DeferredPrerequisiteWords(std::string_view text) {
   std::vector<std::string_view> words;
-  if (!deferred) {
-    for (std::string_view word : WordScanner(text))
-      words.push_back(word);
-    return words;
-  }
   std::vector<char> closing;
   size_t start = std::string_view::npos;
   for (size_t i = 0; i < text.size(); ++i) {
@@ -112,7 +107,7 @@ void Rule::ParseSecondaryInputs(
       wait_groups_out->push_back(std::move(wait_group));
     wait_group.clear();
   };
-  for (std::string_view input : PrerequisiteWords(prerequisites, true)) {
+  for (std::string_view input : DeferredPrerequisiteWords(prerequisites)) {
     if (input == "|") {
       is_order_only = true;
       continue;
@@ -181,16 +176,16 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
       wait_group.push_back(input);
   };
   std::string scratch;
-  for (auto const& input : PrerequisiteWords(inputs_str, secondary_expansion)) {
+  auto parse = [&](std::string_view input) {
     if (input == "|") {
       is_order_only = true;
-      continue;
+      return;
     }
     if (input == ".WAIT") {
       has_wait = true;
       wait_groups.push_back(std::move(wait_group));
       wait_group.clear();
-      continue;
+      return;
     }
 
     const auto trimmed = RulePath(input, &scratch, secondary_expansion);
@@ -210,12 +205,19 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
           Symbol input_sym = Intern(normalized_file);
           add_input(input_sym);
         }
-        continue;
+        return;
       }
     }
 
     Symbol input_sym = Intern(trimmed);
     add_input(input_sym);
+  };
+  if (secondary_expansion) {
+    for (auto word : DeferredPrerequisiteWords(inputs_str))
+      parse(word);
+  } else {
+    for (auto word : WordScanner(inputs_str))
+      parse(word);
   }
   if (has_wait)
     wait_groups.push_back(std::move(wait_group));

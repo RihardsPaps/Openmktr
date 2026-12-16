@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Omit redundant provider probes for canonical absolute direct outputs.
 // Reuse interned prerequisite names and already planned direct dependencies.
 // Avoid capsule state and observation callbacks on ordinary builds.
 // Keep live prerequisite resolution and its variable scopes on an explicit
@@ -3374,7 +3375,14 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       vpath_inputs_token_ = token;
       vpath_inputs_revision_ = revision;
     }
+    // Empty declarations are already in rules_ and always keep their
+    // lexical name. Avoid consulting the filesystem snapshot for each
+    // repeated edge, except when collecting the lookup trace or counters.
+    const bool skip_declared = !g_flags.generate_ninja && !g_flags.stats_json &&
+                               !ObservationLog::Active();
     for (Symbol& input : *inputs) {
+      if (skip_declared && empty_declarations_.exists(input))
+        continue;
       RecordStatCounter("vpath_input_queries");
       if (!token || ObservationLog::Active() ||
           ActiveFileObservationToken() != token) {
@@ -8462,6 +8470,11 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       return;
     const std::string parent_path = target_path.substr(0, slash + 1);
     const bool local = ObserveVpathKind(parent_path) == S_IFDIR;
+    // A local directory already satisfies this edge. Only a proof or an
+    // instrumented lookup needs the redundant provider observation.
+    if (local && !ObservationLog::Active() && !FactCensusEnabled() &&
+        !g_flags.stats_json)
+      return;
     Symbol symbol = Intern(parent_path);
     const auto provider = ev_->ResolveVpath(symbol);
     const bool in_vpath =
@@ -8614,13 +8627,23 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     bool picked = PickRule(output, n, &rule_merger, &pattern_rule, &vars,
                            implicit_rules_used, &selected_implicit_rule);
 
+    // ConcatDir ignores its directory for an absolute name. For an already
+    // normalized absolute path it cannot select a different VPATH provider.
+    // Keep full probes when recording evidence for generation or includes.
+    const auto probe_provider = [&](Symbol name) {
+      return NeedsProviderProbe(name) &&
+             (g_flags.generate_ninja || !add_parent_directory_edges_ ||
+              ObservationLog::Active() || FactCensusEnabled() ||
+              name.get(0) != '/' || normalized_output != name.str() ||
+              name.str().back() == '/' || name.str().size() >= PATH_MAX);
+    };
     if (!picked) {
       // A requested target may already exist in a VPATH directory.  This is
       // also true for recursive make invocations that name the file directly
       // (for example, Automake's "make m4.1" in an out-of-tree doc build).
       // Resolve it to the existing provider before treating it as missing.
       std::string vpath_output;
-      if (NeedsProviderProbe(output))
+      if (probe_provider(output))
         vpath_output = ev_->ResolveVpath(output);
       if (!vpath_output.empty() && vpath_output != output.str()) {
         DepNode* provider =
@@ -8659,7 +8682,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     const RuleMerger* active_merger = rule_merger ? rule_merger : &empty_merger;
     const bool secondary =
         active_merger->FillDepNode(output, pattern_rule.get(), n);
-    if ((rule_merger || pattern_rule) && NeedsProviderProbe(n->output)) {
+    if ((rule_merger || pattern_rule) && probe_provider(n->output)) {
       // A declared output may appear after its first build. Its only
       // consumed projection is the non-local alias, checked live on replay.
       // Keep the actual probes in regeneration even on the first build.

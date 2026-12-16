@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Distinguish empty definitions from expressions that expand to nothing.
 // Allocate expression identities on demand and evaluate literal assignments.
 // Borrow already-computed expression identity for bounded optional reuse.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -96,6 +97,8 @@ class Value : public Evaluable, public SessionAllocated<Value> {
 
   static Value* NewLiteral(std::string_view s);
   virtual ~Value();
+  // Recursive += joins unexpanded definitions without evaluating either side.
+  virtual bool IsEmptyDefinition() const { return false; }
   virtual bool IsLiteral() const { return false; }
   // Only safe after IsLiteral() returns true.
   virtual std::string_view GetLiteralValueUnsafe() const { return ""; }

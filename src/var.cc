@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Insert recursive append separators only between nonempty definitions.
 // Avoid a leading separator when appending to an empty simple variable.
 // Keep visibility and diagnostic text only on annotated variables.
 // Prepare borrowed scope copies before publishing their bindings.
@@ -245,11 +246,17 @@ void RecursiveVar::Eval(Evaluator* ev, std::string* s) const {
 
 void RecursiveVar::AppendVar(Evaluator* ev, Value* v) {
   ev->CheckStack();
+  if (v->IsEmptyDefinition())
+    return;
   MarkFingerprintChanged();
+  // The inherited prefix is resolved later, so keep the separator in the
+  // target-specific suffix even when the current definition is empty.
   if (TargetAppend())
     SetTargetAppend(Value::NewExpr(v->Location(), TargetAppend(),
                                    Value::NewLiteral(" "), v));
-  v_ = Value::NewExpr(v->Location(), v_, Value::NewLiteral(" "), v);
+  v_ = v_->IsEmptyDefinition()
+           ? v
+           : Value::NewExpr(v->Location(), v_, Value::NewLiteral(" "), v);
   definition_ = ev->CurrentFrame();
 }
 
