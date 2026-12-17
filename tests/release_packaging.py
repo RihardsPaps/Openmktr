@@ -80,6 +80,9 @@ class ReleasePackagingTest(unittest.TestCase):
 
     def test_complete_distribution(self):
         self.package()
+        notes = (self.output / 'release-notes.md').read_text(encoding='utf-8')
+        self.assertIn(f'Openmktr {VERSION}', notes)
+        self.assertIn(REVISION, notes)
         binary_archive = self.output / f'openmktr-{VERSION}-linux-x86_64-musl.tar.gz'
         with tarfile.open(binary_archive) as archive:
             for name in RELEASE.LICENSE_FILES:
@@ -102,6 +105,14 @@ class ReleasePackagingTest(unittest.TestCase):
         for line in checksums:
             digest, name = line.split('  ')
             self.assertEqual(digest, hashlib.sha256((self.output / name).read_bytes()).hexdigest())
+
+    def test_versioned_release_notes(self):
+        notes = "## What's new\n\n- Faster builds — by default.\n"
+        with zipfile.ZipFile(self.source, 'a') as archive:
+            archive.writestr(f'openmktr-{VERSION}/docs/releases/{VERSION}.md', notes)
+            archive.writestr(f'openmktr-{VERSION}/docs/releases/v0.2.0.md', 'Other release')
+        self.package()
+        self.assertEqual((self.output / 'release-notes.md').read_text(encoding='utf-8'), notes)
 
     def test_reject_mismatched_license(self):
         self.write_source(corrupt_license=True)

@@ -65,6 +65,9 @@ def package(version, revision, repository, output):
     source = output / f'{prefix}-source.zip'
     files = {'bin/omktr': (ROOT / 'omktr').read_bytes()}
     with zipfile.ZipFile(source) as archive:
+        notes_path = f'{prefix}/docs/releases/{version}.md'
+        notes = (archive.read(notes_path).decode('utf-8')
+                 if notes_path in archive.namelist() else None)
         if archive.read(f'{prefix}/src/main.cc') != (ROOT / 'src/main.cc').read_bytes():
             raise ValueError('Source archive differs from build tree: src/main.cc')
         sources = {name: name for name in LICENSE_FILES} | SUPPORT_FILES
@@ -135,7 +138,7 @@ Build-time runtime dependencies (paths refer to the test container):
         for path in (source, binary_archive)
     )
     (output / 'SHA256SUMS').write_text(checksums, encoding='utf-8')
-    (output / 'release-notes.md').write_text(
+    default_notes = (
         f'Openmktr {version} reads Makefiles, executes targets in parallel, '
         'and generates Ninja build graphs.\n\n'
         f'Source revision: `{revision}`.\n\n'
@@ -147,7 +150,8 @@ Build-time runtime dependencies (paths refer to the test container):
         'correctness, Make compatibility regressions, direct/Ninja snapshot '
         'regressions, include-dump smoke test, and ASan/UBSan checks before '
         'packaging. Other platforms are best effort; Makefile compatibility '
-        'depends on the project and build mode.\n', encoding='utf-8')
+        'depends on the project and build mode.\n')
+    (output / 'release-notes.md').write_text(notes or default_notes, encoding='utf-8')
 
 
 if __name__ == '__main__':
