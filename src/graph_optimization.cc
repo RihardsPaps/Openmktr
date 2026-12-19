@@ -1,4 +1,5 @@
 // Fork change (2026): always check persisted cache data on read.
+// Return the pre-validation identity to callers refreshing the checkpoint.
 // Sync independent object payloads concurrently before sealing a large batch.
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -304,7 +305,9 @@ bool SealGraphStamp(FILE* stream) {
          fflush(stream) == 0;
 }
 
-FILE* OpenGraphStamp(const std::string& path, bool writable) {
+FILE* OpenGraphStamp(const std::string& path,
+                     bool writable,
+                     struct stat* opened) {
   int fd = open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC |
                                   O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0)
@@ -338,6 +341,8 @@ FILE* OpenGraphStamp(const std::string& path, bool writable) {
     errno = EBADMSG;
     return nullptr;
   }
+  if (opened)
+    *opened = metadata;
   return stream;
 }
 

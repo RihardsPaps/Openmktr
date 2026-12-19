@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Store validation records in blocks and prefetch independent literal globs.
+// Refresh only the verified stamp and transfer shell output to ordered replay.
 // Keep small stamp probes on ordinary validation without monitor IPC.
 // Check generated include freshness with nanosecond precision.
 // Leave effectful stamp validation to the isolated generator.
@@ -57,10 +59,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <filesystem>
-#include <future>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -556,15 +557,6 @@ class StampChecker {
  public:
   StampChecker() : needs_regen_(false) {}
 
-  ~StampChecker() {
-    for (GlobResult* gr : globs_) {
-      delete gr;
-    }
-    for (ShellResult* sr : commands_) {
-      delete sr;
-    }
-  }
-
   bool NeedsRegen(double start_time,
                   const std::string& orig_args,
                   bool probe = false) {
@@ -574,7 +566,17 @@ class StampChecker {
       RETURN_TRUE;
 
     COLLECT_STATS("stamp validation");
-    if (CheckStep1(orig_args))
+    const std::string stamp_filename = GetNinjaStampFilename();
+    const bool refresh = !g_flags.explain && !g_flags.import_root;
+    struct stat opened;
+    FILE* fp = OpenGraphStamp(stamp_filename, refresh, &opened);
+    if (!fp) {
+      if (g_flags.regen_debug)
+        printf("%s: %s\n", stamp_filename.c_str(), strerror(errno));
+      return true;
+    }
+    ScopedFile sfp(fp);
+    if (CheckStep1(orig_args, stamp_filename, fp))
       RETURN_TRUE;
 
     // These observations must run exactly once, in the same session that
@@ -601,15 +603,16 @@ class StampChecker {
       RETURN_TRUE;
     }
 
-    if (!needs_regen_ && !g_flags.explain && !g_flags.import_root) {
-      FILE* fp = OpenGraphStamp(GetNinjaStampFilename(), true);
-      if (!fp)
+    if (!needs_regen_ && refresh) {
+      // Effects can replace or modify the stamp. Keep the checked descriptor
+      // open so a replacement can never receive this graph's checkpoint.
+      struct stat current;
+      if (lstat(stamp_filename.c_str(), &current) != 0 ||
+          GetFileIdentityFromStat(current) != GetFileIdentityFromStat(opened))
         return true;
-      ScopedFile sfp(fp);
-      if (fseek(fp, 0, SEEK_SET) < 0)
-        PERROR("fseek");
-      size_t r = fwrite(&start_time, sizeof(start_time), 1, fp);
-      CHECK(r == 1);
+      if (fseek(fp, 0, SEEK_SET) != 0 ||
+          fwrite(&start_time, sizeof(start_time), 1, fp) != 1 || fflush(fp))
+        return true;
     }
     return needs_regen_;
   }
@@ -639,7 +642,9 @@ class StampChecker {
     return false;
   }
 
-  bool CheckStep1(const std::string& orig_args) {
+  bool CheckStep1(const std::string& orig_args,
+                  const std::string& stamp_filename,
+                  FILE* fp) {
 #define LOAD_INT(fp)                                               \
   ({                                                               \
     int v = LoadInt(fp);                                           \
@@ -657,15 +662,6 @@ class StampChecker {
       RETURN_TRUE;                                                 \
     }                                                              \
   })
-
-    const std::string& stamp_filename = GetNinjaStampFilename();
-    FILE* fp = OpenGraphStamp(stamp_filename);
-    if (!fp) {
-      if (g_flags.regen_debug)
-        printf("%s: %s\n", stamp_filename.c_str(), strerror(errno));
-      return true;
-    }
-    ScopedFile sfp(fp);
 
     double gen_time = 0;
     size_t r = fread(&gen_time, sizeof(gen_time), 1, fp);
@@ -698,8 +694,8 @@ class StampChecker {
         if (!ConsumeGraphString(&view, &path) ||
             !ConsumeGraphString(&view, &identity))
           RETURN_TRUE;
-        proof_paths.push_back(path);
-        proof_identities.push_back(identity);
+        proof_paths.push_back(std::move(path));
+        proof_identities.push_back(std::move(identity));
       }
       const auto proof_metadata = StatFiles(proof_paths);
       for (size_t i = 0; i < proof_paths.size(); ++i) {
@@ -789,8 +785,8 @@ class StampChecker {
     const std::filesystem::path proof_path(stamp_filename + ".vpath");
     const std::string proof_name = proof_path.filename();
     for (int i = 0; i < num_files; i++) {
-      s = paths[i];
-      s2 = recorded[i];
+      const auto& s = paths[i];
+      auto& s2 = recorded[i];
       const bool generated_artifact = s2.compare(0, 10, "generated:") == 0;
       if (generated_artifact)
         s2.erase(0, 10);
@@ -926,11 +922,8 @@ class StampChecker {
     }
 
     int num_globs = LOAD_INT(fp);
-    std::string pat;
     for (int i = 0; i < num_globs; i++) {
-      GlobResult* gr = new GlobResult;
-      globs_.push_back(gr);
-
+      GlobResult* gr = &globs_.emplace_back();
       LOAD_STRING(fp, &gr->pat);
       int num_files = LOAD_INT(fp);
       gr->result.resize(num_files);
@@ -941,8 +934,7 @@ class StampChecker {
 
     int num_crs = LOAD_INT(fp);
     for (int i = 0; i < num_crs; i++) {
-      ShellResult* sr = new ShellResult;
-      commands_.push_back(sr);
+      ShellResult* sr = &commands_.emplace_back();
       sr->op = static_cast<CommandOp>(LOAD_INT(fp));
       LOAD_STRING(fp, &sr->shell);
       LOAD_STRING(fp, &sr->shellflag);
@@ -998,15 +990,7 @@ class StampChecker {
   bool CheckGlobResult(const GlobResult* gr, std::string* err) {
     COLLECT_STATS("glob time (regen)");
     const auto& files = Glob(gr->pat);
-    bool needs_regen = files.size() != gr->result.size();
-    for (size_t i = 0; i < gr->result.size(); i++) {
-      if (!needs_regen) {
-        if (files[i] != gr->result[i]) {
-          needs_regen = true;
-          break;
-        }
-      }
-    }
+    const bool needs_regen = files != gr->result;
     if (needs_regen) {
       if (ShouldIgnoreDirty(gr->pat)) {
         if (g_flags.dump_kati_stamp) {
@@ -1145,23 +1129,25 @@ class StampChecker {
       // The native path already returns command-substitution text and the
       // literal branch's status; the compiler itself is always executed.
     } else {
+      result.reserve(sr->result.size());
       const int raw_status = RunCommand(
           sr->shell, sr->shellflag, sr->cmd, RedirectStderr::NONE, &result,
           true, {}, -1, &sr->environment, &sr->unset_environment);
       FormatForCommandSubstitution(&result);
       status = WIFEXITED(raw_status) ? WEXITSTATUS(raw_status) : 1;
     }
+    const bool changed = sr->result != result || sr->status != status;
     if (sr->op == CommandOp::SHELL || sr->op == CommandOp::FIND)
       RememberValidatedShellResult(sr->shell, sr->shellflag, sr->cmd,
                                    sr->environment, sr->unset_environment,
-                                   result, status, native_packet);
-    if (sr->result != result || sr->status != status) {
+                                   std::move(result), status,
+                                   std::move(native_packet));
+    if (changed) {
       if (g_flags.dump_kati_stamp) {
         printf("shell %s: dirty\n", sr->cmd.c_str());
       } else {
         *err = StringPrintf("$(shell %s) was changed, regenerating...\n",
                             sr->cmd.c_str());
-        //*err += StringPrintf("%s => %s\n", expected.c_str(), result.c_str());
       }
       return true;
     } else if (g_flags.regen_debug) {
@@ -1171,62 +1157,46 @@ class StampChecker {
   }
 
   bool CheckStep2() {
-    auto check_globs = [this, session = BuildSession::Active()]() {
-      SessionBinding binding(session);
-      std::string err;
-      // TODO: Make glob cache thread safe and create a task for each glob.
-      for (GlobResult* gr : globs_) {
-        if (CheckGlobResult(gr, &err)) {
-          std::unique_lock<std::mutex> lock(mu_);
-          if (!needs_regen_) {
-            needs_regen_ = true;
-            msg_ = err;
-          }
-          break;
-        }
+    // A dirty wildcard must select the new branch before we execute effects
+    // with the recorded environment. Keep evaluation and diagnostics ordered.
+    if (globs_.size() >= 2048 && !ImportObservationActive()) {
+      std::vector<const std::string*> patterns;
+      patterns.reserve(globs_.size());
+      for (const auto& gr : globs_)
+        patterns.push_back(&gr.pat);
+      PrimeLiteralGlobs(patterns);
+    }
+    for (const auto& gr : globs_) {
+      if (CheckGlobResult(&gr, &msg_)) {
+        needs_regen_ = true;
+        break;
       }
-    };
+    }
 
-    auto check_shells = [this, session = BuildSession::Active()]() {
-      SessionBinding binding(session);
+    if (!needs_regen_) {
       bool untracked = false;
-      for (ShellResult* sr : commands_) {
-        if (sr->op == CommandOp::EVAL_BARRIER) {
+      for (const auto& sr : commands_) {
+        if (sr.op == CommandOp::EVAL_BARRIER) {
           untracked = true;
           continue;
         }
-        std::string err;
         // An explicitly untracked operation need not run on a clean build.
         // Its state cannot certify later effects, however: if one of those
         // effects then requested evaluation it could be executed twice.
         const bool requires_evaluation =
             untracked &&
-            (sr->op == CommandOp::SHELL || sr->op == CommandOp::WRITE ||
-             sr->op == CommandOp::APPEND);
+            (sr.op == CommandOp::SHELL || sr.op == CommandOp::WRITE ||
+             sr.op == CommandOp::APPEND);
         if (requires_evaluation)
-          err = "untracked operation precedes an effect, regenerating...\n";
-        if (requires_evaluation || CheckShellResult(sr, &err)) {
-          std::unique_lock<std::mutex> lock(mu_);
-          if (!needs_regen_) {
-            needs_regen_ = true;
-            msg_ = err;
-          }
+          msg_ = "untracked operation precedes an effect, regenerating...\n";
+        if (requires_evaluation || CheckShellResult(&sr, &msg_)) {
+          needs_regen_ = true;
           // Later commands may belong to a branch selected by this result.
           // Replay the validated prefix during evaluation, then execute the
           // newly selected branch exactly once.
           break;
         }
       }
-    };
-
-    // An exported value or command can depend on a wildcard. Validate those
-    // observations before executing effects with the recorded environment;
-    // a dirty wildcard must re-evaluate the new branch first.
-    if (!globs_.empty()) {
-      check_globs();
-    }
-    if (!needs_regen_ && !commands_.empty()) {
-      check_shells();
     }
     if (!needs_regen_) {
       for (const std::string& plan : import_plans_)
@@ -1247,10 +1217,9 @@ class StampChecker {
   std::string vpath_proof_;
   std::string vpath_proof_path_;
   std::string vpath_identity_;
-  std::vector<GlobResult*> globs_;
-  std::vector<ShellResult*> commands_;
+  std::deque<GlobResult> globs_;
+  std::deque<ShellResult> commands_;
   std::vector<std::string> import_plans_;
-  std::mutex mu_;
   bool needs_regen_;
   std::string msg_;
   std::string monitor_checkpoint_;

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Batch literal wildcard probes without sharing the glob cache with workers.
 // Borrow stable observation keys for repeated wildcard lookups.
 // Include the exception propagation declarations used by metadata workers.
 // Share bounded filesystem workers with generation publication.
@@ -893,10 +894,16 @@ std::optional<size_t> ExecutablePathSessionCapacityBound(size_t limit) {
 
 namespace {
 
+bool LiteralGlob(const std::string& pat) {
+  return strcspn(pat.c_str(), "?*[\\") == pat.size();
+}
+
 class GlobCache {
  public:
   ~GlobCache() { Clear(); }
-  const GlobMap::mapped_type& Get(std::string_view pat) {
+  const GlobMap::mapped_type& Get(std::string_view pat,
+                                  std::optional<bool> exists = std::nullopt,
+                                  uint64_t probe_epoch = 0) {
     const uint64_t filesystem_epoch = FilesystemObservationEpoch();
     if (filesystem_epoch != filesystem_epoch_ || FilesystemEffectsActive()) {
       Invalidate();
@@ -907,7 +914,7 @@ class GlobCache {
       // Only a fresh probe needs a NUL-terminated copy of the bounded word.
       std::string key(pat);
       GlobMap::mapped_type files;
-      if (strcspn(key.c_str(), "?*[\\") != key.size()) {
+      if (!LiteralGlob(key)) {
         glob_t gl = {};
         int result = glob(key.c_str(), 0, NULL, &gl);
         // glob() may fail with GLOB_NOMATCH, GLOB_ABORTED, or GLOB_NOSPACE.
@@ -920,7 +927,10 @@ class GlobCache {
         }
         globfree(&gl);
       } else {
-        if (Exists(key))
+        if (!exists || probe_epoch != filesystem_epoch ||
+            FilesystemEffectsActive())
+          exists = Exists(key);
+        if (*exists)
           files.push_back(key);
       }
       auto [observation, first] =
@@ -996,6 +1006,29 @@ const GlobMap::mapped_type& Glob(std::string_view pat) {
     ObservationLog::Record(std::move(record));
   }
   return result;
+}
+
+void PrimeLiteralGlobs(const std::vector<const std::string*>& patterns) {
+  const uint64_t epoch = FilesystemObservationEpoch();
+  if (ScopedFileObservations::active_ || ObservationLog::Active() ||
+      FactCensusEnabled() || FilesystemEffectsActive())
+    return;
+
+  // Workers write disjoint slots. Only the calling thread owns the cache,
+  // including its first-observation and post-effect consistency checks.
+  std::vector<std::optional<bool>> probes(patterns.size());
+  VisitFileBatches(patterns.size(), [&](size_t begin, size_t end) {
+    struct stat metadata;
+    for (size_t i = begin; i < end; ++i) {
+      const auto& pat = *patterns[i];
+      if (pat.size() < PATH_MAX && LiteralGlob(pat))
+        probes[i] = stat(pat.c_str(), &metadata) == 0;
+    }
+  });
+  auto& cache = g_gc;
+  for (size_t i = 0; i < patterns.size(); ++i)
+    if (probes[i])
+      cache.Get(*patterns[i], probes[i], epoch);
 }
 
 const GlobMap& GetAllGlobCache() {

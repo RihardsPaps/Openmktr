@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Normalize shell output in a single bounded pass over the retained text.
 // Scan long words, rule prefixes and makefile lines in bounded batches.
 // Share single-pattern filtering with filter-out.
 // Skip nonmatching words by searching for a filter's literal prefix.
@@ -592,10 +593,8 @@ void FormatForCommandSubstitution(std::string* s) {
     s->resize(nul);
   while (!s->empty() && s->back() == '\n')
     s->pop_back();
-  for (size_t i = 0; i < s->size(); i++) {
-    if ((*s)[i] == '\n')
-      (*s)[i] = ' ';
-  }
+  for (char& c : *s)
+    c = c == '\n' ? ' ' : c;
 }
 
 std::string ConcatDir(std::string_view b, std::string_view n) {

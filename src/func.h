@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Transfer validated command output into the replay queue.
 // Classify incremental evaluation once in the built-in function table.
 // Share immediate shell expansion, captured environments and ordered replay.
 // Preserve captured Make environments and ordered validation effects.
@@ -85,9 +86,9 @@ void RememberValidatedShellResult(const std::string& shell,
                                   const std::string& command,
                                   const std::vector<std::string>& environment,
                                   const std::vector<std::string>& unsets,
-                                  const std::string& result,
+                                  std::string result,
                                   int status,
-                                  const std::string& native_packet = {});
+                                  std::string native_packet = {});
 void RememberValidatedFileEffect(CommandOp op,
                                  const std::string& filename,
                                  const std::string& text);

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Batch durable runtime metadata publication while remaking included files.
 // Preserve order-only work when skipping missing implicit intermediates.
 // Retire obsolete bootstrap receipts after unobserved makefile updates.
 // Retain source links across dummy VPATH recipes and precious intermediates.
@@ -1196,7 +1197,18 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
     }
   }
   Executor executor(ev, parallel, runtime_bootstrap);
-  executor.RunRoots(roots);
+  if (runtime_bootstrap) {
+    // PrepareBootstrapReads publishes immutable recipe objects under eval_mu_.
+    // Only the in-process evaluator consumes them before restart. Keep mutable
+    // read observations and success receipts on their per-recipe path.
+    GraphObjectBatch objects;
+    executor.RunRoots(roots);
+    // Join the workers before flushing the final partial batch. No generated
+    // graph can refer to these objects until all barriers have completed.
+    objects.Flush();
+  } else {
+    executor.RunRoots(roots);
+  }
   std::unordered_set<Symbol> visited;
   std::vector<DepNode*> pending;
   // Keep the original unlink order, but skip the graph walk unless needed.

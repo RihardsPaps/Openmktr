@@ -2483,6 +2483,46 @@ print(sys.argv[1])
                 self.assertNotEqual(cached.returncode, 0)
                 self.assertIn("*** open failed", cached.stdout)
 
+    def test_large_literal_glob_batch_preserves_order_and_effects(self):
+        names = " ".join(f"f{i}" for i in range(3000))
+        self.makefile(
+            f"files := $(wildcard {names} *.key)\n"
+            "seen := $(shell echo '$(files)' >> seen)\n"
+            ".PHONY: all\nall:\n\t@printf '%s' '$(files)' > result\n")
+        (self.root / "f2999").touch()
+        (self.root / "x.key").touch()
+        expected = []
+        for change, value in [(None, "f2999 x.key"), (None, "f2999 x.key"),
+                              ("add", "f0 f2999 x.key"), ("remove", "f0 x.key"),
+                              ("pattern", "f0")]:
+            if change == "add":
+                (self.root / "f0").touch()
+            elif change == "remove":
+                (self.root / "f2999").unlink()
+            elif change == "pattern":
+                (self.root / "x.key").unlink()
+            self.run_tool("build", "-j4")
+            expected.append(value)
+            self.assertEqual((self.root / "result").read_text(), value)
+            self.assertEqual((self.root / "seen").read_text().splitlines(), expected)
+
+    def test_stamp_replaced_during_validation_is_not_refreshed(self):
+        self.makefile("VALUE := $(shell python3 observe.py)\nall:\n\t@:\n")
+        (self.root / "observe.py").write_text(
+            "from pathlib import Path\n"
+            "with open('calls', 'a') as f: print('x', file=f)\n"
+            "if Path('replace').exists():\n"
+            "    stamp = Path('.kati_stamp').resolve()\n"
+            "    new = stamp.with_name('replacement')\n"
+            "    new.write_bytes(stamp.read_bytes())\n"
+            "    new.replace(stamp)\n")
+        command = ("--ninja", "--regen")
+        self.run_tool(*command)
+        self.assertIn("No need to regenerate", self.run_tool(*command).stdout)
+        (self.root / "replace").touch()
+        self.assertNotIn("No need to regenerate", self.run_tool(*command).stdout)
+        self.assertEqual((self.root / "calls").read_text(), "x\nx\nx\n")
+
     def test_stamp_integrity_rejects_flag_corruption_and_tampered_graphs(self):
         self.makefile("$(file >>effects,x)\n.PHONY: all\nall:\n\t@printf correct > result\n")
         self.run_tool("build")
