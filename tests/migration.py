@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -177,6 +178,27 @@ class Migration(unittest.TestCase):
                         dict(name="test"), c.root / "test")
         self.assertEqual(report["timing"]["modes"]["ninja"]["cumulative_ms"],
                          {"1": 3, "5": 15, "20": 60, "100": 300})
+
+    def test_gate_archives_literal_paths_and_preserves_status(self):
+        def probe(args):
+            tree = args.output / "parity-1/cases/escaped-colon/build"
+            tree.mkdir(parents=True)
+            (tree / "a:b").write_text("result")
+            (args.output / "gate.json").write_text("{}")
+            return status
+
+        for status in (0, 1, 2, 3):
+            evidence = self.root / str(status)
+            evidence.mkdir()
+            archive = evidence / "qualification.tar.gz"
+            with patch.object(sys, "argv", ["gate.py", "--archive", str(archive)]), \
+                    patch.object(gate, "run", probe):
+                self.assertEqual(gate.main(), status)
+            self.assertEqual(list(evidence.iterdir()), [archive])
+            with tarfile.open(archive, "r:gz") as saved:
+                path = "qualification/parity-1/cases/escaped-colon/build/a:b"
+                self.assertEqual(saved.extractfile(path).read(), b"result")
+                self.assertEqual(saved.extractfile("qualification/gate.json").read(), b"{}")
 
     def test_gate_preserves_failures_and_detects_repeat_excess(self):
         def report(extra=False):

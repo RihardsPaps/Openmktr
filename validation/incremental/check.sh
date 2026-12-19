@@ -9,4 +9,4 @@ docker build --build-arg "BASE_IMAGE=$image" -f validation/incremental/Dockerfil
 mkdir -p incremental-evidence
 docker run --rm --network none -v "$PWD/incremental-evidence:/evidence" \
     --entrypoint python openmktr-incremental validation/incremental/gate.py \
-    --output /evidence/qualification
+    --archive /evidence/qualification.tar.gz

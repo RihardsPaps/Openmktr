@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 WORK = ("baseline_noop_rebuilt", "unnecessary_rebuilds", "noop_rebuilt")
@@ -101,15 +103,33 @@ def timing_gate(run):
 
 
 def main():
-    from compare_cli import check
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--output", type=Path, help="New evidence directory")
+    destination.add_argument("--archive", type=Path, help="New .tar.gz file for CI upload")
     parser.add_argument("--jobs", nargs="+", default=[1, 4], type=int)
     parser.add_argument("--omktr", type=Path, default=Path("/workspace/omktr"))
     parser.add_argument("--make", default="gmake")
     parser.add_argument("--baseline", type=Path,
                         help="Optional same-toolchain baseline on a dedicated performance runner")
     args = parser.parse_args()
+    if args.archive is None:
+        return run(args)
+
+    # GitHub rejects some literal Make filenames (e.g. a:b) as artifact paths.
+    # Keep them inside the archive, including partial evidence on failure.
+    with tempfile.TemporaryDirectory() as temp:
+        args.output = Path(temp) / "qualification"
+        try:
+            return run(args)
+        finally:
+            if args.output.is_dir():
+                with tarfile.open(args.archive, "x:gz", compresslevel=1) as archive:
+                    archive.add(args.output, arcname=args.output.name)
+
+
+def run(args):
+    from compare_cli import check
     args.output.mkdir(parents=True, exist_ok=False)
     statuses = []
     summary = {}

@@ -147,6 +147,11 @@ Matching extra actions on the same output, phase, case and mode block
 the gate. A one-off difference is reported as inconclusive. Any correctness
 or infrastructure failure still blocks. The original reports, repeat,
 gate summary and generated tested-scenario matrix are retained together.
+CI uses `gate.py --archive` to preserve literal filenames such as `a:b`
+inside `qualification.tar.gz`, including partial evidence on failure.
+After downloading the artifact, run `python3 -m tarfile -l qualification.tar.gz`
+to list its contents. Use `--output` for an unpacked local run.
+
 An installed CLI probe also verifies all four comparison statuses and the
 allowlisted report. The portable `python tests/migration.py` checks invalid
 arguments, artifact coverage, timing calculations and status handling.
