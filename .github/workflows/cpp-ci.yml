@@ -1,4 +1,6 @@
 # FORK MODIFICATION NOTICE (2026)
+# Run graph, parser, timeline and compiler-tool regressions under sanitizers.
+# Gate repeated excess work and serial/parallel GNU comparison cases.
 # Run native inspection and managed frontend regressions under sanitizers.
 # Check typed adoption and competing publication with sanitizers.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -63,18 +65,8 @@ jobs:
           docker run --rm openmktr-frontend
       - name: Check incremental campaign harness without GNU dependencies
         run: docker run --rm openmktr-test python tests/incremental_campaign.py
-      - name: Compare incremental builds with external GNU Make
-        shell: sh
-        run: |
-          docker build -f validation/incremental/Dockerfile -t openmktr-incremental .
-          mkdir -p incremental-evidence
-          status=0
-          docker run --rm -v "$PWD/incremental-evidence:/evidence" openmktr-incremental || status=$?
-          if [ "$status" -eq 3 ]; then
-            echo '::warning::Incremental campaign found unnecessary rebuilding; see evidence'
-          elif [ "$status" -ne 0 ]; then
-            exit "$status"
-          fi
+      - name: Compare serial and parallel builds with external GNU Make
+        run: sh validation/incremental/check.sh openmktr-test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -102,6 +94,9 @@ jobs:
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/architecture.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/correctness.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/build_tools.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/build_reliability.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/semantics_compat.py &&
+            OMKTR_BINARY=/workspace/omktr-sanitized python tests/timeline.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/generated_recipe_reads.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/graph_optimizations.py &&
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/pinned_recipes.py &&

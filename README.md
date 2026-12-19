@@ -1,4 +1,5 @@
 > FORK MODIFICATION NOTICE (2026)
+> Document build reliability, comparison, editor and workspace controls.
 > Documented GNU switch changes, the static archive and build inspection.
 > Documented individual feature switches and adaptive recursive import.
 > Documented automatic CPU parallelism and default linking of available LLVM C++ archives.
@@ -426,14 +427,20 @@ and [LLVM and U-Boot configuration examples](docs/incremental-generators.md).
 | `-B` or `--always-make` | Force recipes even when output files exist. |
 | `-rR` | Disable built-in rules and default compiler variables. |
 | `--targets [--json]` | List explicit and phony targets. |
-| `--check-deps [--json]` | Audit compiler dependency records against normal Make edges. |
-| `--compdb[=PATH]` | Export literal compiler commands for the requested graph. |
+| `--describe [--public]` | Include adjacent `##` help text and optionally list only documented goals. |
+| `--features-json` | Show supported Make features and limitations by engine. |
+| `--trace`, `--debug=b` | Print build decisions to stderr. |
+| `--timeline=PATH` | Save a [Perfetto build timeline](docs/timeline.md). |
+| `--track-commands` | Rebuild recognized compiler commands on changes in Direct mode. |
+| `-W FILE`, `-o FILE` | Treat an input as new or ignore its update for this invocation. |
+| `--check-deps [--json]` | Audit dependency records. Add `--strict-coverage` for CI or `--fresh-scan` for a new Clang scan. |
+| `--compdb[=PATH]` | Export compiler commands. Use `--compdb-recursive` for literal submakes and `--min-coverage=N` to guard partial exports. |
 | `--compare --help` | Compare disposable builds against an external GNU Make. |
 | `--profile` | Report phase timings and effective jobs on stderr. |
 | `--version-json` | Print machine-readable product and revision fields. |
 | `-n` | Print ordinary recipes without executing them. Recursive Make commands and recipes marked `+` can still run. |
-| `-q` | Check whether targets need building. |
-| `-t` | Update target timestamps instead of running ordinary recipes. |
+| `-q` | Direct mode returns 0 for current targets, 1 for pending work and 2 on error. |
+| `-t` | In Direct mode, update timestamps in place of running ordinary recipes. |
 | `--ninja` | Generate a Ninja graph, environment script, and launcher. |
 | `build` | First argument: validate or generate a graph in `.openmktr/`, then run Ninja. |
 | `--regen` | Check recorded inputs before reusing a generated graph. |
@@ -442,7 +449,7 @@ and [LLVM and U-Boot configuration examples](docs/incremental-generators.md).
 | `--graph_optimizations=PROFILE` | Select `default` or turn off graph optimizations with `off`. |
 | `--enable_graph_optimization=FEATURE` | Enable one feature. Repeat for additional features. |
 | `--disable_graph_optimization=FEATURE` | Disable one optimization for controlled comparisons; repeatable. |
-| `--explain TARGET` | Explain resolved rules and Make freshness without running recipes. |
+| `--explain TARGET` or `--why TARGET` | Explain resolved rules and Make freshness without running recipes. |
 | `--strict-compat` | Reject known constructs whose behavior cannot be preserved in the selected mode. |
 | `--ninja_dir DIR` | Write generated files into the specified directory. |
 | `--version` | Print a Make compatibility banner and the Openmktr source revision. |
@@ -626,14 +633,19 @@ generated Makefile needs rebuilding, explanation stops with a diagnostic: run a
 normal build first so the report can use its resulting rules. `--explain`
 cannot be combined with `-n`, `-q` or `-t`.
 
-Enable `--strict-compat` to turn known compatibility gaps into source-located
-errors. It currently rejects `.NOTINTERMEDIATE` in both modes, and rejects
-intermediate-file lifetime differences and recipe-time `$(eval)` in Ninja mode.
-Use direct execution for those Ninja limitations, or mark deliberately retained
-intermediates with `.SECONDARY`. Parse-time `$(eval)` and recursive builds remain
-supported. Strict mode propagates to recursive Openmktr calls. This is an
-incremental set of checks, not a proof of complete Make compatibility; opaque
-shell recipes and external tool behavior remain outside its coverage.
+Enable `--strict-compat` to catch known compatibility gaps before running
+the affected recipe. For Ninja, use Direct mode when a recipe uses
+`$(eval)` or relies on removal of intermediates. To retain intermediates
+explicitly use `.NOTINTERMEDIATE` with no prerequisites, filenames or
+patterns. Strict checks propagate to recursive Openmktr calls. Shell scripts
+and external tool behavior still require testing.
+
+See the [switching guide](docs/switching.md) for a disposable comparison with
+a content edit. The [Makefile reference](docs/make-semantics.md) covers
+assignments, includes and recursion. The [build tools guide](docs/build-tools.md)
+explains grouped outputs, hidden dependencies, compiler databases and audits.
+For storage budgets, resource estimates and opt-in experiments see
+[workspaces](docs/workspaces.md) and [workspace experiments](docs/workspace-experiments.md).
 
 | Symptom | What to check |
 | --- | --- |
