@@ -5,7 +5,7 @@ The supported reference build uses the stable packages in
 system and transitive toolchain dependencies. The verified base image digest,
 distribution repository, tested versions, compatibility image digests and CI
 action commits are recorded in [`tools/dependencies.json`](../tools/dependencies.json).
-The package lock was refreshed from the stable repository on 2026-12-16.
+The package lock was refreshed from the stable repository on 2026-12-19.
 The pinned base image is unchanged. The lock upgrades its system packages
 and includes the LLVM 23 toolchain, its static C++ runtime archives and the
 default compiler selectors.
