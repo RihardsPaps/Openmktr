@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MPL-2.0
+# Release-only link step. Keep the exact normal toolchain lock unchanged.
+ARG BASE_IMAGE=openmktr-release
+FROM ${BASE_IMAGE}
+RUN apk add --no-cache musl-devel-static=1.2.6-r6 libatomic-chimera-devel-static=0.90.0-r1
+RUN python tools/build_static.py && OMKTR_BINARY=/workspace/omktr-static python tests/build_tools.py

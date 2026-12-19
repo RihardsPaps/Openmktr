@@ -1,6 +1,6 @@
 # Differential incremental correctness
 
-This external campaign compares GNU Make, direct Openmktr, and generated Ninja
+This external campaign compares GNU Make, Direct, managed `omktr build` and standalone Ninja
 from equivalent disposable source copies. It supplements `tests/correctness.py`,
 `tests/make_compat_regressions.py`, and the release-build campaign. GNU Make is
 installed only in an external comparison image; the portable image and runtime
@@ -36,9 +36,13 @@ a deleted object, tracked flags, an included Makefile's graph change, and recove
 after interruption. Flags are tracked by `flags.mk` prerequisites: GNU Make does
 not automatically rebuild merely because a command-line variable changed.
 
-Each scenario has an independent warm baseline. The runner regenerates with
-the same arguments and `--regen` before every Ninja invocation, then executes
-`sh ninja.sh`. It observes target hashes, nanosecond mtimes, sizes and inodes,
+For an individual project see the [migration guide](../../docs/build-tools.md).
+`--source` with `--artifact` builds a temporary campaign definition. Add
+`--touch` to advance an existing file's timestamp in each disposable copy.
+
+Each scenario has an independent warm baseline. The managed lane uses
+`omktr build`. The standalone lane regenerates with the same arguments and
+`--regen` before executing `sh ninja.sh`. It observes target hashes, nanosecond mtimes, sizes and inodes,
 so rewriting identical bytes is still recorded as work. Controlled input edits
 advance beyond existing timestamps and wait for wall time, including coarse
 timestamp filesystems. It compares target sets without relying on parallel log

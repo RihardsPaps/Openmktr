@@ -10,6 +10,10 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'tools/package_release.py'
+      - 'tools/build_static.py'
+      - 'packaging/Dockerfile.static'
+      - 'packaging/install.sh'
+      - 'tests/build_tools.py'
       - 'tools/chimera-packages.lock'
       - 'tools/dependencies.json'
       - 'tools/install_reference_packages.sh'
@@ -125,15 +129,17 @@ jobs:
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/workspace.py
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/ninja_jobserver.py
             OMKTR_BINARY=/workspace/omktr-sanitized python tests/make_compat_regressions.py'
+      - name: Build and test the standalone binary
+        run: docker build -f packaging/Dockerfile.static -t openmktr-portable .
       - name: Archive exact source and package tested binary
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           python3 -c 'from pathlib import Path; Path("dist").mkdir()'
           git archive --format=zip --prefix="openmktr-$VERSION/" --output="dist/openmktr-$VERSION-source.zip" HEAD
-          docker run --rm -v "$PWD/dist:/dist" -e VERSION -e GITHUB_SHA -e GITHUB_REPOSITORY openmktr-release \
+          docker run --rm -v "$PWD/dist:/dist" -e VERSION -e GITHUB_SHA -e GITHUB_REPOSITORY openmktr-portable \
             python tools/package_release.py --version "$VERSION" --revision "$GITHUB_SHA" \
-            --repository "$GITHUB_REPOSITORY" --output /dist
+            --repository "$GITHUB_REPOSITORY" --output /dist --portable omktr-static
       - name: Retain release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -168,10 +174,11 @@ jobs:
             const names = [
               `openmktr-${tag}-source.zip`,
               `openmktr-${tag}-linux-x86_64-musl.tar.gz`,
+              `openmktr-${tag}-linux-x86_64-static.tar.gz`,
               'SHA256SUMS'
             ];
             const checksums = fs.readFileSync('dist/SHA256SUMS', 'utf8').trim().split('\n');
-            for (const name of names.slice(0, 2)) {
+            for (const name of names.slice(0, -1)) {
               const digest = crypto.createHash('sha256').update(fs.readFileSync(`dist/${name}`)).digest('hex');
               if (!checksums.includes(`${digest}  ${name}`)) {
                 throw new Error(`Checksum mismatch: ${name}`);

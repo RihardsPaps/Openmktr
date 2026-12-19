@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep forced builds from reusing cleaned intermediate chains.
+// Force scheduled recipes on request even when outputs exist.
 // Discover static recursive fanout after repeated native Ninja builds.
 // Seal optional native timestamp checks alongside pinned recipe commands.
 // Bind generated include leaves to their consuming makefile.
@@ -284,12 +286,31 @@ static bool EnsureDirectory(std::string_view path) {
   return true;
 }
 
-// Infer only a literal compiler invocation. Shell syntax, response files and
-// unknown wrappers require explicit .KATI_DEPFILE metadata.
+static bool ParseCompiler(std::string*,
+                          std::string*,
+                          bool,
+                          bool,
+                          CompileAction*);
+
 bool GetDepfileFromCommand(std::string* cmd,
                            std::string* out,
                            bool relaxed_flags,
                            bool copy_for_makefile) {
+  return ParseCompiler(cmd, out, relaxed_flags, copy_for_makefile, nullptr);
+}
+
+bool ParseCompileAction(const std::string& command, CompileAction* action) {
+  std::string copy = command;
+  return ParseCompiler(&copy, nullptr, true, false, action);
+}
+
+// Infer only a literal compiler invocation. Shell syntax, response files and
+// unknown wrappers require explicit .KATI_DEPFILE metadata.
+static bool ParseCompiler(std::string* cmd,
+                          std::string* out,
+                          bool relaxed_flags,
+                          bool copy_for_makefile,
+                          CompileAction* action) {
   std::vector<std::string> owned_words;
   std::vector<std::string_view> words;
   if (relaxed_flags) {
@@ -368,7 +389,7 @@ bool GetDepfileFromCommand(std::string* cmd,
   bool compile = false;
   bool dependencies = false;
   std::string_view output;
-  std::string_view depfile;
+  std::string_view depfile, source;
   for (size_t i = compiler + 1; i < words.size(); ++i) {
     const std::string_view word = words[i];
     if (word == "-c") {
@@ -404,6 +425,10 @@ bool GetDepfileFromCommand(std::string* cmd,
       // Option operands must never be mistaken for dependency flags.
       if (++i == words.size())
         return false;
+    } else if (action && !word.empty() && word.front() != '-') {
+      if (!source.empty())
+        return false;
+      source = word;
     } else if (!relaxed_flags && !word.empty() && word.front() == '-' &&
                word != "-MP" && word != "-g" && word != "-O0" &&
                word != "-O1" && word != "-O2" && word != "-O3" &&
@@ -412,6 +437,20 @@ bool GetDepfileFromCommand(std::string* cmd,
                !HasPrefix(word, "-U")) {
       return false;
     }
+  }
+  if (action) {
+    if (!compile || assembler || source.empty() || output == "-")
+      return false;
+    action->source = std::string(source);
+    action->output = output.empty()
+                         ? std::string(StripExt(Basename(source))) + ".o"
+                         : std::string(output);
+    if (dependencies)
+      action->depfile = depfile.empty()
+                            ? std::string(StripExt(action->output)) + ".d"
+                            : std::string(depfile);
+    action->arguments = std::move(owned_words);
+    return true;
   }
   if ((!compile && !assembler) || !dependencies || output.empty() ||
       output == "-")
@@ -1288,8 +1327,8 @@ class NinjaGenerator {
         intermediate_consumer_proofs_[root] = path;
       }
     };
-    if (!node->intermediate || intermediate_required_.count(node) ||
-        !g_flags.what_if_files.empty())
+    if (g_flags.always_make || !node->intermediate ||
+        intermediate_required_.count(node) || !g_flags.what_if_files.empty())
       return "";
     std::vector<const DepNode*> pending{node}, roots;
     std::unordered_set<const DepNode*> seen;
@@ -2833,7 +2872,7 @@ class NinjaGenerator {
       // let it suppress a scheduled compiler recipe in a managed workspace.
       // Keep commands stable before/after first output creation and restore.
       const bool make_freshness_guard =
-          (recipe_state.empty() || !has_depfile) &&
+          !g_flags.always_make && (recipe_state.empty() || !has_depfile) &&
           std::find(node->DoubleColon().has_prerequisites.begin(),
                     node->DoubleColon().has_prerequisites.end(),
                     false) == node->DoubleColon().has_prerequisites.end();
@@ -4286,7 +4325,7 @@ class NinjaGenerator {
       }
     }
     out << ": " << rule_name;
-    if (node->is_phony) {
+    if (node->is_phony || (g_flags.always_make && rule_name != "phony")) {
       out << ' ' << EscapeBuildTarget(EmissionIntern("_kati_always_build_"));
     }
     // Normal phony prerequisites must continue to invalidate their consumers.
@@ -4699,7 +4738,7 @@ class NinjaGenerator {
         out << "builddir = " << g_flags.ninja_dir << "\n\n";
       }
 
-      if (!g_flags.use_ninja_phony_output ||
+      if (g_flags.always_make || !g_flags.use_ninja_phony_output ||
           std::any_of(nodes_.begin(), nodes_.end(),
                       [](const NinjaNode& nn) {
                         return nn.node && nn.node->is_phony;
@@ -5042,7 +5081,7 @@ class NinjaGenerator {
     launch.public_graph =
         std::string(g_flags.ninja_dir ? g_flags.ninja_dir : ".") + "/build" +
         (g_flags.ninja_suffix ? g_flags.ninja_suffix : "") + ".ninja";
-    launch.jobs = std::to_string(g_flags.num_cpus > 0 ? g_flags.num_cpus : 1);
+    launch.jobs = std::to_string(g_flags.num_jobs);
     if (g_flags.remote_num_jobs > 0)
       launch.remote_jobs = "-j" + std::to_string(g_flags.remote_num_jobs);
     if (!intermediate_proof_nodes_.empty()) {

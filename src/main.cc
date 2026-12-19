@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Disambiguate recursive goals and inspect the managed Ninja graph.
 // Allow small stamp validation when the optional monitor is absent.
 // Advance eligible recursive import hints only after successful Ninja builds.
 // Keep a shared direct job budget without creating a FIFO on a no-op build.
@@ -153,6 +154,7 @@
 #include "graph_import.h"
 #include "graph_optimization.h"
 #include "import_observer.h"
+#include "inspection.h"
 #include "jobserver.h"
 #include "log.h"
 #include "monitor.h"
@@ -301,7 +303,8 @@ static void AppendInvocationArgument(std::string_view arg, std::string* args) {
 
 static bool ReuseBuildGraph(const std::vector<char*>& generation) {
   if (g_flags.import_root || g_flags.enable_stat_logs || g_flags.stats_json ||
-      g_flags.regen_debug || !g_flags.diagnostic_arg_indices.empty() ||
+      g_flags.print_database || g_flags.regen_debug ||
+      !g_flags.diagnostic_arg_indices.empty() ||
       g_flags.GraphOptimizationEnabled("graph_capsules") ||
       (g_flags.GraphOptimizationEnabled("monitor") && MonitorSocketPresent()) ||
       getenv("OMKTR_RECURSIVE_CACHE"))
@@ -332,6 +335,16 @@ static bool ReuseBuildGraph(const std::vector<char*>& generation) {
   return reused;
 }
 
+static void PrintDirectory(const char* action) {
+  if (g_flags.print_directory && !g_flags.no_print_directory) {
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) {
+      printf("omktr[%d]: %s directory '%s'\n", g_flags.make_level, action, cwd);
+      fflush(stdout);
+    }
+  }
+}
+
 static int HandleBuild(int argc, char** argv) {
   std::string executable = GetExecutablePath();
   std::vector<char*> generation = {
@@ -342,17 +355,25 @@ static int HandleBuild(int argc, char** argv) {
   generation.push_back(nullptr);
   g_flags.Parse(generation.size() - 1, generation.data());
   generation.pop_back();
-  if (g_flags.explain)
-    ERROR("use omktr --ninja --regen --explain TARGET to inspect a build");
+  if (!g_flags.ninja_dir) {
+    g_flags.ninja_dir = ".openmktr";
+    generation.insert(
+        std::find_if(generation.begin(), generation.end(),
+                     [](const char* arg) { return !strcmp(arg, "--"); }),
+        const_cast<char*>("--ninja_dir=.openmktr"));
+  }
+  // Inspect the exact same generator invocation, without taking a build
+  // lock, regenerating the graph, or executing build recipes.
+  if (g_flags.explain || g_flags.list_targets) {
+    generation.push_back(nullptr);
+    execv(executable.c_str(), generation.data());
+    PERROR("inspect build");
+  }
   if (g_flags.is_question || g_flags.is_touch || g_flags.is_syntax_check_only ||
       g_flags.generate_empty_ninja || g_flags.dump_kati_stamp) {
     ERROR(
         "build does not support question, touch, syntax-only, empty-graph, "
         "or stamp-dump modes");
-  }
-  if (!g_flags.ninja_dir) {
-    g_flags.ninja_dir = ".openmktr";
-    generation.push_back(const_cast<char*>("--ninja_dir=.openmktr"));
   }
   char invocation_dir[PATH_MAX];
   if (g_flags.working_dir) {
@@ -362,6 +383,8 @@ static int HandleBuild(int argc, char** argv) {
       PERROR("chdir build");
   }
 
+  PrintDirectory("Entering");
+  ScopedTimeReporter total("managed build total");
   // One lock per recipe working directory also serializes Ninja's log files
   // and builds with different suffixes or output directories. Never unlink it:
   // waiters must continue locking the same inode after a previous build exits.
@@ -371,6 +394,31 @@ static int HandleBuild(int argc, char** argv) {
   struct flock lock = {};
   lock.l_type = F_WRLCK;
   lock.l_whence = SEEK_SET;
+  // An explicitly nested frontend may use -C to return to an ancestor
+  // directory. Waiting for that build would deadlock the recipe.
+  if (g_flags.make_level > 0) {
+    struct flock held = lock;
+    if (fcntl(lock_fd.get(), F_GETLK, &held) == 0 && held.l_type != F_UNLCK) {
+      for (pid_t pid = getppid(); pid > 0;) {
+        if (pid == held.l_pid)
+          ERROR(
+              "nested Ninja build in an active parent directory; use $(MAKE) "
+              "-- TARGET");
+        FILE* status = fopen(StringPrintf("/proc/%d/status", pid).c_str(), "r");
+        if (!status)
+          break;
+        char line[256];
+        pid_t parent = 0;
+        while (fgets(line, sizeof(line), status))
+          if (sscanf(line, "PPid: %d", &parent) == 1)
+            break;
+        fclose(status);
+        if (parent == pid)
+          break;
+        pid = parent;
+      }
+    }
+  }
   if (HANDLE_EINTR(fcntl(lock_fd.get(), F_SETLKW, &lock)) < 0)
     PERROR("lock build");
 
@@ -447,6 +495,7 @@ static int HandleBuild(int argc, char** argv) {
     if (status == 0)
       unlink(dirty_marker.c_str());
   }
+  PrintDirectory("Leaving");
   ReportAllStats();
   return status;
 }
@@ -742,32 +791,35 @@ extern "C" const char* __asan_default_options() {
 
 static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
                                   std::vector<Stmt*>* stmts) {
-  std::string bootstrap =
-      ("CC?=cc\n"
-       "CXX?=c++\n"
-       "AR?=ar\n"
-       "ARFLAGS?=rv\n"
-       "CPP?=$(CC) -E\n"
-       "FC?=f77\n"
-       "RANLIB?=ranlib\n"
-       "RM?=rm -f\n"
-       // These are GNU make's default compilation variables. Projects often
-       // reuse them in explicit pattern rules rather than spelling out the
-       // compiler command, even when they provide their own dependency flags.
-       "COMPILE.c = $(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
-       "COMPILE.f = $(FC) $(FFLAGS) $(TARGET_ARCH) -c\n"
-       "COMPILE.S = $(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c\n"
-       "LINK.c = $(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
-       "LINK.o = $(CC) $(LDFLAGS) $(TARGET_ARCH)\n"
-       "OUTPUT_OPTION = -o $@\n"
-       // Pretend to be GNU make 4.2.1, for compatibility.
-       "MAKE_VERSION?=4.2.1\n"
-       ".FEATURES?=output-sync undefine\n"
-       "KATI?=omktr\n"
-       // Overwrite $SHELL environment variable.
-       "SHELL=/bin/sh\n"
-       // TODO: Add more builtin vars.
-      );
+  std::string bootstrap;
+  if (!g_flags.no_builtin_variables)
+    bootstrap =
+        ("CC?=cc\n"
+         "CXX?=c++\n"
+         "AR?=ar\n"
+         "ARFLAGS?=rv\n"
+         "CPP?=$(CC) -E\n"
+         "FC?=f77\n"
+         "RANLIB?=ranlib\n"
+         "RM?=rm -f\n"
+         // These are GNU make's default compilation variables. Projects often
+         // reuse them in explicit pattern rules rather than spelling out the
+         // compiler command, even when they provide their own dependency flags.
+         "COMPILE.c = $(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
+         "COMPILE.f = $(FC) $(FFLAGS) $(TARGET_ARCH) -c\n"
+         "COMPILE.S = $(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c\n"
+         "LINK.c = $(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "LINK.o = $(CC) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "OUTPUT_OPTION = -o $@\n");
+  bootstrap += (
+      // Pretend to be GNU make 4.2.1, for compatibility.
+      "MAKE_VERSION?=4.2.1\n"
+      ".FEATURES?=output-sync undefine\n"
+      "KATI?=omktr\n"
+      // Overwrite $SHELL environment variable.
+      "SHELL=/bin/sh\n"
+      // TODO: Add more builtin vars.
+  );
 
   if (!g_flags.no_builtin_rules) {
     bootstrap += (
@@ -902,6 +954,10 @@ static void UpdateMakeFlags(Evaluator* ev, const std::vector<Symbol>& names) {
     const char* option;
     bool append;
   } modes[] = {{"-n", g_flags.is_dry_run},
+               {"-i", g_flags.ignore_errors},
+               {"-B", g_flags.always_make},
+               {"-R", g_flags.no_builtin_variables},
+               {"-w", g_flags.print_directory},
                {"-q", g_flags.is_question && !g_flags.explain},
                {"-k", g_flags.keep_going},
                {"-t", g_flags.is_touch},
@@ -1106,8 +1162,10 @@ static int Run(char** argv,
                const std::string& orig_args,
                const char* invocation_dir,
                std::vector<std::string_view> goals) {
+  const bool restarted = g_flags.always_make && getenv("OMKTR_FORCE_RESTART");
+  if (restarted)
+    unsetenv("OMKTR_FORCE_RESTART");
   double start_time = GetWallTime();
-  InvocationEnvironmentIdentity();
   if (g_flags.import_root && getenv("KATI_IMPORT_VALIDATE_ONLY")) {
     if (!ImportObservationActive() || !g_flags.generate_ninja || !g_flags.regen)
       return 3;
@@ -1125,7 +1183,8 @@ static int Run(char** argv,
       return 3;
   }
   RecursiveCache recursive_cache(orig_args);
-  if (!g_flags.explain && recursive_cache.Reuse())
+  if (!g_flags.explain && !g_flags.always_make && !g_flags.print_database &&
+      !g_flags.list_targets && recursive_cache.Reuse())
     return 0;
 
   const bool has_stdin_makefile =
@@ -1133,13 +1192,15 @@ static int Run(char** argv,
                   [](const char* name) { return strcmp(name, "-") == 0; });
   // Stdin has no persistent timestamp. Even a real file named '-' cannot
   // establish that the stream supplied to this invocation is unchanged.
-  if (!has_stdin_makefile && g_flags.generate_ninja &&
+  if (!g_flags.list_targets && !has_stdin_makefile && g_flags.generate_ninja &&
       (g_flags.regen || g_flags.dump_kati_stamp || g_flags.explain)) {
     ScopedTimeReporter tr("regen check time");
     const bool needs_regen = NeedsRegen(start_time, orig_args);
     if (g_flags.explain) {
-      printf("Regeneration: %s\n", needs_regen ? "required (see diagnostics)"
-                                               : "recorded inputs unchanged");
+      SetRegeneration(needs_regen);
+      if (!g_flags.json && !g_flags.check_deps && !g_flags.compdb)
+        printf("Regeneration: %s\n", needs_regen ? "required (see diagnostics)"
+                                                 : "recorded inputs unchanged");
     } else if (!needs_regen) {
       if (!g_flags.import_root)
         fprintf(stderr, "No need to regenerate ninja file\n");
@@ -1151,13 +1212,19 @@ static int Run(char** argv,
     }
     ClearGlobCache();
   }
-  if (g_flags.explain) {
+  if (g_flags.explain && !g_flags.json && !g_flags.compdb &&
+      !g_flags.check_deps) {
     if (!g_flags.generate_ninja)
       printf("Regeneration: not applicable in direct mode\n");
     else if (has_stdin_makefile)
       printf("Regeneration: required because a Makefile is read from stdin\n");
     printf("Explanation uses Make freshness decisions; recipes are not run.\n");
   }
+
+  // A stamp that depends on the full environment requests its identity
+  // during validation. Otherwise defer sorting and copying it until we
+  // know evaluation is needed, before bootstrap modifies any exports.
+  InvocationEnvironmentIdentity();
 
   // A clean stamp and the build supervisor need only the original argv.
   // Intern in argument order before the bootstrap creates any other symbols.
@@ -1271,6 +1338,12 @@ static int Run(char** argv,
     for (ParseErrorStmt* err : GetParseErrors()) {
       WARN_LOC(err->loc(), "warning for parse error in an unevaluated line: %s",
                err->msg.c_str());
+    }
+
+    if (g_flags.list_targets) {
+      PrintTargets(&ev);
+      ev.Finish();
+      return 0;
     }
 
     // Provide one budget across include remakes and normal goals. Without
@@ -1463,8 +1536,14 @@ static int Run(char** argv,
           // restart this process forever, even when it is up to date.
           const bool touch_mode = g_flags.is_touch;
           g_flags.is_touch = false;
+          // Force included files once. On re-exec a freshly written
+          // makefile must be eligible for a normal freshness check.
+          if (restarted)
+            g_flags.always_make = false;
           include_result = Exec(include_remake_nodes, &ev, true,
                                 g_flags.generate_ninja, false);
+          if (restarted)
+            g_flags.always_make = true;
           if (include_result.needs_build)
             InvalidateEvaluationFilesystemQueries();
           if (g_flags.explain && include_result.needs_build)
@@ -1680,6 +1759,8 @@ static int Run(char** argv,
         // The owner descriptor closes on exec, discarding any tokens. Do
         // not advertise that empty FIFO to the restarted invocation.
         jobserver.reset();
+        if (g_flags.always_make && setenv("OMKTR_FORCE_RESTART", "1", 1))
+          PERROR("set makefile restart marker");
         execvp(argv[0], argv);
         ERROR(
             "*** failed to restart Kati after remaking included makefiles: %s",
@@ -1689,6 +1770,8 @@ static int Run(char** argv,
     }
 
   includes_done:
+    if (g_flags.print_database)
+      PrintTargets(&ev);
 
     if (g_flags.dump_include_graph != nullptr)
       ev.DumpIncludeJSON(std::string(g_flags.dump_include_graph));
@@ -1762,7 +1845,7 @@ static int Run(char** argv,
 
       if (g_flags.explain) {
         ev.set_avoid_io(false);
-        return finish(execution.failed ? 1 : 0);
+        return finish(execution.failed ? 1 : FinishInspection());
       }
       if (g_flags.is_question)
         return finish(execution.failed ? 2 : execution.needs_build ? 1 : 0);
@@ -2101,8 +2184,8 @@ static int HandleFileRead(int argc, char** argv) {
 
 static bool IsWorkspaceAction(const char* argument) {
   for (const char* action :
-       {"run", "path", "status", "pack", "unpack", "gc", "list",
-        "portage-prepare", "portage-enter", "--help", "-h"}) {
+       {"run", "path", "status", "pack", "unpack", "gc", "list", "storage",
+        "prune", "portage-prepare", "portage-enter", "--help", "-h"}) {
     if (!strcmp(action, argument))
       return true;
   }
@@ -2193,29 +2276,45 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
         (!strcmp(argv[2], "start") || !strcmp(argv[2], "status") ||
          !strcmp(argv[2], "stop")))
       return MonitorCommand(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--complete")) {
+      FindFirstMakefile();
+      return CompleteTargets(
+          g_flags.makefiles.empty() ? nullptr : g_flags.makefiles.front());
+    }
+    if (argc == 2 && HasPrefix(argv[1], "--completion="))
+      return PrintCompletion(argv[1] + strlen("--completion="));
     if (!strcmp(argv[1], "write-if-changed") && argc >= 4)
       return WriteIfChanged(argc - 2, argv + 2);
     // Keep `omktr workspace` available as an ordinary Make target. The
     // frontend is selected only by an explicit workspace action or help.
-    if (argc >= 3 && !strcmp(argv[1], "workspace") &&
-        IsWorkspaceAction(argv[2])) {
+    const bool compare = !strcmp(argv[1], "--compare");
+    if (compare || (argc >= 3 && !strcmp(argv[1], "workspace") &&
+                    IsWorkspaceAction(argv[2]))) {
       const std::string executable = GetExecutablePath();
       const std::string directory = executable.substr(0, executable.rfind('/'));
-      std::string helper = directory + "/omktr-workspace";
+      std::string helper =
+          directory + (compare ? "/omktr-compare" : "/omktr-workspace");
       const bool installed_helper = access(helper.c_str(), X_OK) == 0;
       if (!installed_helper)
-        helper = directory + "/tools/omktr_workspace.py";
+        helper = directory + (compare ? "/validation/incremental.py"
+                                      : "/tools/omktr_workspace.py");
       if (access(helper.c_str(), R_OK) != 0)
-        ERROR("workspace frontend is missing beside %s", executable.c_str());
-      setenv("OMKTR_WORKSPACE_TOOL", executable.c_str(), 1);
+        ERROR("%s frontend is missing beside %s",
+              compare ? "comparison" : "workspace", executable.c_str());
+      if (!compare)
+        setenv("OMKTR_WORKSPACE_TOOL", executable.c_str(), 1);
       std::vector<char*> arguments;
       if (!installed_helper)
         arguments.push_back(const_cast<char*>("python3"));
       arguments.push_back(helper.data());
+      if (compare) {
+        arguments.push_back(const_cast<char*>("--omktr"));
+        arguments.push_back(const_cast<char*>(executable.c_str()));
+      }
       arguments.insert(arguments.end(), argv + 2, argv + argc);
       arguments.push_back(nullptr);
       execvp(arguments.front(), arguments.data());
-      PERROR("execute workspace frontend");
+      PERROR("execute auxiliary frontend");
     } else if (!strcmp(argv[1], "--internal-launch-generation") && argc >= 4) {
       auto generation = PinGeneration(
           argv[2], GenerationReader::EmissionValidation::kOwnedLoader);
@@ -2356,7 +2455,12 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
     } else if (!strcmp(argv[1], "--internal-expand-import-environment") &&
                argc == 4) {
       return WriteRuntimeImportEnvironment(argv[2], argv[3]);
-    } else if (!strcmp(argv[1], "build")) {
+    } else if (!strcmp(argv[1], "build") &&
+               // $(MAKE) build names a Make goal. Keep the documented
+               // nested frontend form $(MAKE) build -C subdir [goals].
+               (!getenv("MAKELEVEL") || atoi(getenv("MAKELEVEL")) <= 0 ||
+                (argc > 2 && (HasPrefix(argv[2], "-C") ||
+                              HasPrefix(argv[2], "--directory"))))) {
       return HandleBuild(argc, argv);
     } else if (!strcmp(argv[1], "--dump_stamp_tool")) {
       // Unfortunately, this can easily be confused with --dump_kati_stamp,
@@ -2431,7 +2535,17 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
   // This depends on command line flags.
   if (g_flags.use_find_emulator)
     InitFindEmulator();
+  if (g_flags.json || (g_flags.compdb && !strcmp(g_flags.compdb, "-")))
+    ReserveDiagnosticOutput();
+  const bool report_directory = !g_flags.pinned_recipe_dispatch ||
+                                g_flags.explain || g_flags.list_targets;
+  if (report_directory)
+    PrintDirectory("Entering");
+  ScopedTimeReporter total(g_flags.generate_ninja ? "generator total"
+                                                  : "Direct total");
   int r = Run(argv, orig_args, invocation_dir_buf, std::move(goals));
+  if (report_directory)
+    PrintDirectory("Leaving");
   ReportAllStats(r == 0 ? &route : nullptr);
   return r;
 }

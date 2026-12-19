@@ -10,6 +10,7 @@ import importlib.util
 from pathlib import Path
 import re
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -113,6 +114,43 @@ class ReleasePackagingTest(unittest.TestCase):
             archive.writestr(f'openmktr-{VERSION}/docs/releases/v0.2.0.md', 'Other release')
         self.package()
         self.assertEqual((self.output / 'release-notes.md').read_text(encoding='utf-8'), notes)
+
+    def test_prefix_install_and_existing_command_protection(self):
+        install = Path(__file__).resolve().parents[1] / 'packaging/install.sh'
+        (self.root / 'packaging/install.sh').write_bytes(install.read_bytes())
+        self.write_source()
+        self.package()
+        name = self.output / f'openmktr-{VERSION}-linux-x86_64-musl.tar.gz'
+        with tarfile.open(name) as archive:
+            archive.extractall(self.root / 'extracted', filter='data')
+        source = self.root / 'extracted' / f'openmktr-{VERSION}'
+        prefix = self.root / 'local prefix'
+        command = ['sh', source / 'install.sh', prefix]
+        subprocess.run(command, check=True, capture_output=True)
+        for tool in ('omktr', 'omktr-workspace', 'omktr-compare'):
+            self.assertTrue((prefix / 'bin' / tool).stat().st_mode & 0o111)
+        self.assertTrue((prefix / 'share/openmktr/NOTICE').is_file())
+        (prefix / 'bin/omktr').write_text('existing command')
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+        self.assertEqual((prefix / 'bin/omktr').read_text(), 'existing command')
+
+    def test_static_asset_is_verified_and_checksummed(self):
+        portable = self.root / "omktr-static"
+        portable.write_bytes(elf_binary())
+        with self.assertRaisesRegex(ValueError, 'dynamic loader'):
+            RELEASE.package(VERSION, REVISION, 'owner/repo', self.output, portable)
+        data = bytearray(elf_binary(b''))
+        struct.pack_into('<I', data, 64, 1)
+        portable.write_bytes(data)
+        RELEASE.package(VERSION, REVISION, 'owner/repo', self.output, portable)
+        name = f'openmktr-{VERSION}-linux-x86_64-static.tar.gz'
+        self.assertIn(name, (self.output / 'SHA256SUMS').read_text())
+        with tarfile.open(self.output / name) as archive:
+            root = f'openmktr-{VERSION}'
+            self.assertEqual(archive.extractfile(f'{root}/bin/omktr').read(), data)
+            self.assertIn(b'statically linked', archive.extractfile(f'{root}/README.txt').read())
+            for file in ('install.sh', 'LICENSES/musl-COPYRIGHT.txt', 'bin/omktr-compare'):
+                self.assertTrue(archive.getmember(f'{root}/{file}').isfile())
 
     def test_reject_mismatched_license(self):
         self.write_source(corrupt_license=True)

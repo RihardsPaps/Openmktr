@@ -241,6 +241,16 @@ class ManagerTests(unittest.TestCase):
         plan = self.backend.plan('configure', ['cat/pkg'], {})
         plan['changes']['../outside'] = dict(before='', after='bad')
         with self.assertRaises(RuntimeError): self.backend.apply(plan)
+    def test_storage_report_never_elevates_a_prune_request(self):
+        from unittest import mock
+        with mock.patch.object(m.subprocess, "run") as command:
+            command.return_value = mock.Mock(stdout="{}", returncode=0)
+            self.assertEqual(m.workspace({"action": "storage"}, elevate=False), "{}")
+            self.assertIn("storage", command.call_args.args[0])
+            with self.assertRaises(ValueError):
+                m.workspace({"action": "prune"}, elevate=False)
+            self.assertEqual(command.call_count, 1)
+
     def test_workspace_request_validation(self):
         for request in ({'action':'run'}, {'root':'/etc'}, {'command':'bad'}):
             with self.assertRaises(ValueError): m.workspace(request, elevate=False)

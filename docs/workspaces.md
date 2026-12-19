@@ -205,3 +205,32 @@ The Portage manager can enumerate all retained configurations. The underlying
 `status`, `pack`, and `unpack` accept `--profile ID` to inspect or maintain a retained
 configuration without changing the current build profile. Existing locking and
 cache-owner checks apply. See the Gentoo guide for interactive management.
+
+## Measure retained work and control storage
+
+`omktr workspace status --name PROJECT` reports `last_sync`. It counts copied
+files and bytes, retained input files and bytes, removed entries and the reason
+for starting cold. Retention measures avoided input copies. Compiler work and
+elapsed time depend on the project. `selection.changed` names the configuration
+fields that differed on the last profile switch without exposing their values.
+
+```sh
+omktr workspace storage
+omktr workspace gc --idle-seconds 86400 --compression zstd
+omktr workspace prune --max-bytes 10737418240 --idle-seconds 604800
+```
+
+Use the same `--root` as the builds. The manager also offers a Storage view.
+Storage reports logical regular-file bytes per profile, compressed archive
+bytes and the difference from the original packed file bytes where recorded.
+It skips locked packages and lists them in `busy_packages`. Measurements can
+differ from allocated filesystem blocks and exclude package-level metadata.
+
+`gc` packs idle workspaces. `prune` previews removal from oldest to newest
+until the budget is met or eligible archives run out. Optionally scope
+`storage` or `prune` with `--name PROJECT`. Only idle, packed, noncurrent
+profiles with no active lease or pending synchronization are eligible.
+Add `--apply` to `prune` **only to permanently delete** the selected
+archives and profile metadata. Selection is recalculated and rechecked at
+execution. `within_limit` remains false when protected profiles exceed
+the budget or busy packages prevent a complete inventory.

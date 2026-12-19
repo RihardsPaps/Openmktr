@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share JSON quoting with command-line diagnostics.
 // Count fact outcomes before formatting their public names and reuse counter
 // keys. Skip disabled statistics and keep active counters in the session map.
 // Count checked rule membership within its exact current catalogue.
@@ -27,6 +28,7 @@
 // +build ignore
 
 #include "stats.h"
+#include "json_string.h"
 #include "session.h"
 
 #include <fcntl.h>
@@ -120,20 +122,6 @@ void MarkDiagnosticsIncomplete() noexcept {
     session->MarkDiagnosticsIncomplete();
 }
 
-std::string JsonString(const std::string& value) {
-  std::string result = "\"";
-  for (unsigned char c : value) {
-    if (c == '"' || c == '\\') {
-      result += '\\';
-      result += c;
-    } else if (c < 32) {
-      result += StringPrintf("\\u%04x", c);
-    } else {
-      result += c;
-    }
-  }
-  return result + '"';
-}
 }  // namespace
 
 Stats* SessionStats(const char* name) {

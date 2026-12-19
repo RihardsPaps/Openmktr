@@ -501,6 +501,12 @@ class BuildCorrectness(unittest.TestCase):
                        if not key.startswith("KATI_") and
                        key not in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES")}
         cpus = sorted(os.sched_getaffinity(0))
+        ceiling = len(cpus)
+        quota = Path("/sys/fs/cgroup/cpu.max")
+        if quota.exists():
+            budget, period = quota.read_text().split()
+            if budget != "max":
+                ceiling = min(ceiling, (int(budget) + int(period) - 1) // int(period))
         for count in sorted({1, min(2, len(cpus)), len(cpus)}):
             for mode in ((), ("build",)):
                 with self.subTest(count=count, mode=mode):
@@ -510,7 +516,7 @@ class BuildCorrectness(unittest.TestCase):
                         preexec_fn=lambda: os.sched_setaffinity(0, cpus[:count]))
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((self.directory / "limits").read_text().split(),
-                                     [f"-j{count}", str(count)])
+                                     [f"-j{min(count, ceiling)}", str(min(count, ceiling))])
 
     def test_make_explicit_single_job_is_serial(self):
         self.makefile(".PHONY: all first second\nall: first second\n"
@@ -1069,9 +1075,11 @@ class BuildCorrectness(unittest.TestCase):
             status, output = self.direct("--explain", mode, success=False)
             self.assertNotEqual(status, 0)
             self.assertIn("--explain cannot be combined", output)
-        status, output = self.direct("build", "--explain", success=False)
-        self.assertNotEqual(status, 0)
-        self.assertIn("use omktr --ninja", output)
+        status, output = self.direct("build", "--explain")
+        self.assertEqual(status, 0)
+        self.assertIn("Regeneration: required", output)
+        self.assertIn("Target: all", output)
+        self.assertFalse((self.directory / ".openmktr").exists())
         self.assertFalse((self.directory / "ran").exists())
 
     def setUp(self):

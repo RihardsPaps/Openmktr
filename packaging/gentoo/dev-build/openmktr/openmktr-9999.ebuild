@@ -65,6 +65,7 @@ src_test() {
 	"${PYTHON}" tests/portage_validation.py || die
 	"${PYTHON}" tests/load_limits.py || die
 	"${PYTHON}" tests/correctness.py || die
+	"${PYTHON}" tests/build_tools.py || die
 	"${PYTHON}" tests/workspace.py || die
 	"${PYTHON}" tests/make_compat_regressions.py || die
 	sh testcase/dump/run.sh || die
@@ -74,6 +75,8 @@ src_install() {
 	dobin omktr packaging/gentoo/omktr-portage
 	python_fix_shebang tools/omktr_workspace.py
 	newbin tools/omktr_workspace.py omktr-workspace
+	python_fix_shebang validation/incremental.py
+	newbin validation/incremental.py omktr-compare
 	python_fix_shebang tools/omktr_manager.py
 	newbin tools/omktr_manager.py omktr-manager
 	if use gui; then

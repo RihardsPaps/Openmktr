@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Parse GNU command aliases, inherited switches and CPU quotas.
 // Track individual graph switches independently of default behavior.
 // Default to the available CPUs while preserving inherited job limits.
 // Delay target interning until a Makefile needs evaluation.
@@ -53,10 +54,13 @@
 
 #include "flags.h"
 #include "fileutil.h"
+#include "json_string.h"
 #include "session.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <algorithm>
@@ -457,6 +461,85 @@ std::string Flags::LoadLimitOption() const {
   return load_limit < 0 ? "-l" : StringPrintf("-l%.17g", load_limit);
 }
 
+// The affinity mask includes CPUs sharing a single cgroup budget. Consider
+// visible parent limits too. A cgroup namespace may expose only its own root.
+static int DefaultJobs(int cpus) {
+#ifdef __linux__
+  // These are short kernel-generated records. Avoid allocating stdio
+  // streams and formatted-input buffers on every incremental invocation.
+  auto read_record = [](const char* path, char* buffer, size_t capacity) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      return false;
+    const ssize_t length = HANDLE_EINTR(read(fd, buffer, capacity - 1));
+    close(fd);
+    if (length <= 0)
+      return false;
+    buffer[length] = '\0';
+    return true;
+  };
+  auto limit = [&](const std::string& path, bool unified) {
+    char value[96];
+    if (!read_record(
+            (path + (unified ? "/cpu.max" : "/cpu.cfs_quota_us")).c_str(),
+            value, sizeof(value)) ||
+        value[0] == 'm')
+      return;
+    char* next;
+    long long quota = strtoll(value, &next, 10);
+    if (quota <= 0)
+      return;
+    if (!unified) {
+      if (!read_record((path + "/cpu.cfs_period_us").c_str(), value,
+                       sizeof(value)))
+        return;
+      next = value;
+    }
+    const long long period = strtoll(next, nullptr, 10);
+    if (period > 0)
+      cpus = std::min<long long>(cpus, 1 + (quota - 1) / period);
+  };
+  if (cpus > 1) {
+    char groups[8192];
+    bool found = false;
+    if (read_record("/proc/self/cgroup", groups, sizeof(groups))) {
+      char* cursor = nullptr;
+      for (char* line = strtok_r(groups, "\n", &cursor); line;
+           line = strtok_r(nullptr, "\n", &cursor)) {
+        char* controllers = strchr(line, ':');
+        if (!controllers)
+          continue;
+        char* name = strchr(++controllers, ':');
+        if (!name)
+          continue;
+        *name++ = '\0';
+        bool unified = !*controllers;
+        if (!unified && ("," + std::string(controllers) + ",").find(",cpu,") ==
+                            std::string::npos)
+          continue;
+        found = true;
+        const std::string root = unified ? "/sys/fs/cgroup"
+                                 : access("/sys/fs/cgroup/cpu", F_OK) == 0
+                                     ? "/sys/fs/cgroup/cpu"
+                                     : "/sys/fs/cgroup/cpu,cpuacct";
+        std::string suffix(name);
+        if (suffix.empty() || suffix[0] != '/' ||
+            suffix.find("..") != std::string::npos)
+          suffix.clear();
+        while (suffix.size() > 1 && cpus > 1) {
+          limit(root + suffix, unified);
+          suffix.resize(suffix.rfind('/'));
+        }
+        limit(root, unified);
+      }
+    }
+    if (!found)
+      limit("/sys/fs/cgroup", true);
+  }
+#endif
+  return std::max(1, cpus);
+}
+
 std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   std::vector<std::string_view> goals;
   bool valid_graph_transport = true;
@@ -505,11 +588,14 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   const char* writable_str;
   const char* variable_assignment_trace_filter;
 
+  bool inherited_jobs = false;
   if (const char* kati_jobs = getenv("KATI_JOBS")) {
     char* end = nullptr;
     long value = strtol(kati_jobs, &end, 10);
-    if (end != kati_jobs && *end == '\0' && value > 0)
+    if (end != kati_jobs && *end == '\0' && value > 0 && value <= INT_MAX) {
       num_jobs = value;
+      inherited_jobs = true;
+    }
   }
 
   auto job_count = [](const char* value) {
@@ -521,6 +607,21 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   // Both argv and MAKEFLAGS may cluster these execution options.
   auto execution_mode = [&](char option) {
     switch (option) {
+      case 'i':
+        ignore_errors = true;
+        break;
+      case 'B':
+        always_make = true;
+        break;
+      case 'R':
+        no_builtin_variables = no_builtin_rules = true;
+        break;
+      case 'p':
+        print_database = true;
+        break;
+      case 'w':
+        print_directory = true;
+        break;
       case 'r':
         no_builtin_rules = true;
         break;
@@ -548,7 +649,18 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     return true;
   };
   auto long_mode = [&](std::string_view option) {
-    if (option == "--dry-run" || option == "--just-print")
+    if (option == "--ignore-errors")
+      ignore_errors = true;
+    else if (option == "--always-make")
+      always_make = true;
+    else if (option == "--no-builtin-variables")
+      no_builtin_variables = no_builtin_rules = true;
+    else if (option == "--no-builtin-rules")
+      no_builtin_rules = true;
+    else if (option == "--print-data-base")
+      print_database = true;
+    else if (option == "--dry-run" || option == "--just-print" ||
+             option == "--recon")
       is_dry_run = true;
     else if (option == "--question")
       is_question = true;
@@ -568,7 +680,10 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   };
 
   if (const char* makeflags = getenv("MAKEFLAGS")) {
-    const auto makeflags_tokens = SplitMakeFlags(makeflags);
+    auto makeflags_tokens = SplitMakeFlags(makeflags);
+    if (!makeflags_tokens.empty() && makeflags_tokens[0].front() != '-' &&
+        makeflags_tokens[0].find('=') == std::string::npos)
+      makeflags_tokens[0].insert(0, "-");
     for (size_t i = 0; i < makeflags_tokens.size(); ++i) {
       const std::string& tok = makeflags_tokens[i];
       const char* next = i + 1 < makeflags_tokens.size()
@@ -590,6 +705,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         if (value && isdigit(static_cast<unsigned char>(*value))) {
           if (int jobs = job_count(value)) {
             num_jobs = jobs;
+            inherited_jobs = true;
             if (tok == "--jobs")
               ++i;
           }
@@ -615,8 +731,10 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
               ++i;
             }
             if (*value && isdigit(static_cast<unsigned char>(*value))) {
-              if (int jobs = job_count(value))
+              if (int jobs = job_count(value)) {
                 num_jobs = jobs;
+                inherited_jobs = true;
+              }
             }
             break;
           }
@@ -628,12 +746,16 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
               ++i;
             break;
           }
+          if (tok[j] == 'O') {
+            output_sync = ParseOutputSync(tok.substr(j + 1));
+            break;
+          }
           if (strchr("CfIoW", tok[j]))
             break;
           execution_mode(tok[j]);
         }
-      } else if (tok == "--no-builtin-rules") {
-        no_builtin_rules = true;
+      } else if (HasPrefix(tok, "--output-sync=")) {
+        output_sync = ParseOutputSync(tok.substr(strlen("--output-sync=")));
       } else if (long_mode(tok)) {
         continue;
       }
@@ -664,9 +786,14 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
 
   std::unordered_map<std::string_view, size_t> last_replacement;
   bool explicit_stat_logs = false;
+  bool options = true;
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
-    if (arg[0] != '-') {
+    if (options && !strcmp(arg, "--")) {
+      options = false;
+      continue;
+    }
+    if (!options || arg[0] != '-') {
       if (const char* equal = strchr(arg, '=')) {
         // These transport variables must not become recursive overrides.
         const auto name = CommandLineVariableName(arg);
@@ -681,6 +808,44 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         goals.push_back(TrimLeadingCurdir(arg));
       }
       continue;
+    }
+    if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+      puts(
+          "Usage: omktr [OPTIONS] [NAME=VALUE] [TARGET ...]\n"
+          "       omktr build [OPTIONS] [TARGET ...]   Build with Ninja in "
+          ".openmktr\n"
+          "       omktr -- build                       Select a literal build "
+          "target\n"
+          "  -f, --file FILE       Read a Makefile       -C, --directory DIR\n"
+          "  -j, --jobs N          Parallel jobs         -O[MODE]  Output "
+          "sync\n"
+          "  -n, --dry-run         Print commands        -q  Query freshness "
+          "(Direct)\n"
+          "  -i, --ignore-errors   Run and ignore recipe failures\n"
+          "  -B, --always-make     Force rebuilding      -k  Keep going\n"
+          "  -rR                   Disable built-in rules and variables\n"
+          "  -p, --print-data-base Print target database -s  Silent\n"
+          "  --ninja --regen       Generate a reusable Ninja graph\n"
+          "  --strict-compat       Diagnose known compatibility limits\n"
+          "  --completion=fish|zsh Print shell completion definitions\n"
+          "  --targets [--json]    List declared targets\n"
+          "  --explain [--json]    Explain Make freshness without running "
+          "recipes\n"
+          "  --check-deps          Audit compiler dependency files\n"
+          "  --compdb[=PATH]       Export compile_commands.json\n"
+          "  --compare --help      Compare copies with an external GNU Make "
+          "oracle\n"
+          "  --profile             Report build timings\n"
+          "  -v, --version         Compatibility banner  --version-json  "
+          "Product identity");
+      throw BuildExit{0};
+    }
+    if (!strcmp(arg, "--version-json")) {
+      printf(
+          "{\"name\":\"omktr\",\"revision\":%s,\"make_compatibility\":\"4.2."
+          "1\"}\n",
+          JsonString(kGitVersion).c_str());
+      throw BuildExit{0};
     }
     if (strcmp(arg, "--version") == 0 || strcmp(arg, "-v") == 0) {
       printf("GNU Make 4.2.1\nomktr %s\n", kGitVersion);
@@ -708,14 +873,14 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
           break;
         }
 
-        if (execution_mode(option) || option == 'w' || option == 'd')
+        if (option == 'O') {
+          output_sync = ParseOutputSync(arg + pos + 1);
+          break;
+        }
+        if (execution_mode(option) || option == 'd')
           continue;
         if (option == 'c') {
           is_syntax_check_only = true;
-          continue;
-        }
-        if (option == 'i') {
-          is_dry_run = true;
           continue;
         }
 
@@ -743,7 +908,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
           } else if (option == 'f') {
             makefiles.push_back(value);
           } else {
-            num_jobs = strtol(value, NULL, 10);
+            num_jobs = job_count(value);
             if (num_jobs <= 0)
               ERROR("Invalid -j flag: %s", value);
           }
@@ -777,12 +942,12 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       }
       return true;
     };
-    if (!strcmp(arg, "-f")) {
-      makefiles.push_back(argv[++i]);
+    const char* file;
+    if (option("-f", &file) || option("--file", &file) ||
+        option("--makefile", &file)) {
+      makefiles.push_back(file);
     } else if (!strcmp(arg, "-c")) {
       is_syntax_check_only = true;
-    } else if (!strcmp(arg, "-i")) {
-      is_dry_run = true;
     } else if ((arg[1] && !arg[2] && execution_mode(arg[1])) ||
                long_mode(arg)) {
       continue;
@@ -792,10 +957,9 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
                option("--what-if", &what_if_file) ||
                option("--new-file", &what_if_file)) {
       what_if_files.emplace_back(TrimLeadingCurdir(what_if_file));
-    } else if (!strcmp(arg, "-w") || !strcmp(arg, "--print-directory")) {
-      // Accepted for GNU make command-line compatibility. Directory changes
-      // are already handled by -C and recursive recipes.
-    } else if (!strcmp(arg, "--output-sync")) {
+    } else if (!strcmp(arg, "--print-directory")) {
+      print_directory = true;
+    } else if (!strcmp(arg, "-O") || !strcmp(arg, "--output-sync")) {
       output_sync = OutputSync::kTarget;
     } else if (HasPrefix(arg, "--output-sync=")) {
       output_sync = ParseOutputSync(arg + strlen("--output-sync="));
@@ -911,6 +1075,23 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       regen = true;
     } else if (!strcmp(arg, "--regen_debug")) {
       regen_debug = true;
+    } else if (!strcmp(arg, "--targets") || !strcmp(arg, "--list")) {
+      list_targets = true;
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--json")) {
+      json = true;
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--profile")) {
+      profile = true;
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--compdb") || HasPrefix(arg, "--compdb=")) {
+      compdb = arg[8] ? arg + 9 : "compile_commands.json";
+      if (!*compdb)
+        ERROR("--compdb requires a nonempty path");
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--check-deps")) {
+      check_deps = true;
+      diagnostic_arg_indices.push_back(i);
     } else if (!strcmp(arg, "--explain")) {
       explain = true;
       diagnostic_arg_indices.push_back(i);
@@ -971,7 +1152,8 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--werror_real_no_cmds")) {
       warn_real_no_cmds = true;
       werror_real_no_cmds = true;
-    } else if (option("-C", &working_dir)) {
+    } else if (option("-C", &working_dir) ||
+               option("--directory", &working_dir)) {
       continue;
     } else if (option("-I", &include_dir) ||
                option("--include-dir", &include_dir) ||
@@ -988,7 +1170,12 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
            WordScanner(variable_assignment_trace_filter)) {
         traced_variables_pattern.push_back(Pattern(pat));
       }
-    } else if (!strcmp(arg, "-j")) {
+    } else if (HasPrefix(arg, "--jobs=")) {
+      num_jobs_specified = true;
+      num_jobs = job_count(arg + strlen("--jobs="));
+      if (!num_jobs)
+        ERROR("Invalid -j flag: %s", arg);
+    } else if (!strcmp(arg, "-j") || !strcmp(arg, "--jobs")) {
       num_jobs_specified = true;
       if (i + 1 < argc && isdigit(static_cast<unsigned char>(argv[i + 1][0]))) {
         num_jobs = job_count(argv[++i]);
@@ -1060,6 +1247,18 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         "--variable_assignment_trace_filter is valid only together with "
         "--dump_variable_assignment_trace");
   }
+  if (!num_jobs_specified && !inherited_jobs)
+    num_jobs = num_cpus = DefaultJobs(num_cpus);
+  if (static_cast<int>(list_targets) + check_deps + (compdb != nullptr) +
+          explain >
+      1)
+    ERROR("select one of --targets, --explain, --check-deps or --compdb");
+  if (json && !list_targets && !explain && !check_deps)
+    ERROR("--json requires --targets, --check-deps or --explain");
+  if (check_deps || compdb)
+    explain = true;
+  if (list_targets)
+    is_question = true;
   if (explain) {
     if (is_touch || is_dry_run || is_question || is_syntax_check_only ||
         dump_kati_stamp || generate_empty_ninja || gen_all_targets)

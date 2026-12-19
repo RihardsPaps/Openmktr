@@ -125,6 +125,12 @@ from silently replacing active sources. Known disabled Automake dependency
 tracking is rejected; other Makefiles must provide complete prerequisites.
 Projects with additional versioned build paths need separate qualification.
 
+Use `omktr workspace storage --root /var/cache/openmktr/workspaces` to
+check retained input counts, compressed sizes and reasons for switching a
+profile. Preview a budget with `omktr workspace prune --root
+/var/cache/openmktr/workspaces --max-bytes 10737418240`. Review the selected
+profiles before using `--apply`. See [storage management](../../docs/workspaces.md).
+
 `omktr workspace gc --root /var/cache/openmktr/workspaces --idle-seconds 3600`
 compresses idle profiles; `pack --name CATEGORY/PN:SLOT:CHOST --root ...` packs a
 selected profile immediately. The next prepared build restores it before use.

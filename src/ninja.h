@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose literal compiler argument analysis for developer tools.
 // Use ordered node views for aggregate emission validation.
 // Retire the unreachable tagged-root path and keep aggregate and live roots.
 // Drop the unused provisional mixed-demand interface.
@@ -84,7 +85,15 @@ std::string GetNinjaShellScriptFilename();
 std::string GetEnvScriptFilename();
 std::string GetNinjaStampFilename();
 
-// Exposed only for test.
+// Return the literal argv only when a single compile action is identifiable.
+struct CompileAction {
+  std::vector<std::string> arguments;
+  std::string source;
+  std::string output;
+  std::string depfile;
+};
+bool ParseCompileAction(const std::string& command, CompileAction* action);
+
 bool GetDepfileFromCommand(std::string* cmd,
                            std::string* out,
                            bool relaxed_flags = false,
