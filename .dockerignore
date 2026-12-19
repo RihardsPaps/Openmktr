@@ -1,4 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
+# Exclude local portable release builds.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted build, CI, or repository configuration for the GNU-free fork.
 # Exclude existing user development binaries from refreshed build contexts.
@@ -17,3 +18,6 @@ out
 __pycache__
 *.pyc
 validation/logs
+
+/omktr-static
+/build.static.ninja

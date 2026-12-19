@@ -37,13 +37,14 @@ class CampaignTests(unittest.TestCase):
             campaign = incremental.Campaign(args)
             commands = []
             campaign.run = lambda tree, command, *rest: commands.append(command)
-            for mode in ("make", "direct", "ninja"):
+            for mode in ("make", "direct", "ninja", "build"):
                 campaign.build(Path(temporary), {}, mode, "test")
             option = "--enable_graph_optimization=recursive"
             self.assertNotIn(option, commands[0])
             self.assertIn(option, commands[1])
             self.assertIn(option, commands[2])
             self.assertNotIn(option, commands[3])
+            self.assertEqual(commands[4], ["{omktr}", "build", "-j2", "all", option])
 
     def test_missed_and_unnecessary_are_distinct(self):
         self.assertEqual(incremental.classify({"a", "b"}, {"b", "c"}), {

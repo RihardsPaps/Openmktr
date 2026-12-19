@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Print opt-in wall-clock phase timings with the selected job budget.
 // Avoid reading the phase clock when statistics are disabled.
 // Separate monotonic duration measurements from filesystem wall time.
 // Fork changes are covered by MPL-2.0; see docs/LICENSING.md.
@@ -49,7 +50,9 @@ double GetMonotonicTime() {
 }
 
 ScopedTimeReporter::ScopedTimeReporter(const char* name)
-    : name_(g_flags.enable_stat_logs || g_flags.stats_json ? name : nullptr),
+    : name_(g_flags.enable_stat_logs || g_flags.stats_json || g_flags.profile
+                ? name
+                : nullptr),
       start_(name_ ? GetMonotonicTime() : 0) {}
 
 ScopedTimeReporter::~ScopedTimeReporter() {
@@ -57,5 +60,11 @@ ScopedTimeReporter::~ScopedTimeReporter() {
     return;
   double elapsed = GetMonotonicTime() - start_;
   LOG_STAT("%s: %f", name_, elapsed);
+  if (g_flags.profile)
+    fprintf(stderr, "omktr profile [%s, jobs=%d] %s: %.3f ms\n",
+            g_flags.pinned_recipe_dispatch ? "managed Ninja"
+            : g_flags.generate_ninja       ? "Ninja"
+                                           : "Direct",
+            g_flags.num_jobs, name_, elapsed * 1000);
   RecordPhaseTime(name_, elapsed);
 }

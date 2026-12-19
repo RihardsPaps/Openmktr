@@ -78,7 +78,10 @@ def mutate(root, changes):
         if action == "delete":
             path.unlink()
             continue
-        if action == "write":
+        if action == "touch":
+            if not path.is_file():
+                raise ValueError(f"Expected an existing input: {path}")
+        elif action == "write":
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(change["text"], encoding="utf-8")
         elif action == "replace":
@@ -157,7 +160,9 @@ class Campaign:
         options = ["-j" + str(self.args.jobs)] + args
         if mode != "make":
             options += getattr(self.args, "omktr_option", [])
-        if mode == "ninja":
+        if mode == "build":
+            self.run(tree, ["{omktr}", "build"] + options, label, interrupt)
+        elif mode == "ninja":
             self.run(tree, ["{omktr}", "--ninja", "--regen"] + options,
                      label + "-generate")
             self.run(tree, ["sh", "./ninja.sh", "-j" + str(self.args.jobs)],
@@ -187,7 +192,7 @@ class Campaign:
         baseline_noop = {}
         results = {}
         artifacts = project["artifacts"]
-        for mode in ("make", "direct", "ninja"):
+        for mode in ("make", "direct", "build", "ninja"):
             tree = directory / mode
             shutil.copytree(source, tree)
             trees[mode] = tree
@@ -278,8 +283,11 @@ class Campaign:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", type=Path, default=Path(__file__).with_name(
-        "incremental") / "projects.json")
+    parser.add_argument("--manifest", type=Path, help="Run a differential campaign manifest")
+    parser.add_argument("--source", type=Path, help="Pristine project tree for a migration check")
+    parser.add_argument("--artifact", action="append", help="Deterministic relative output or glob (repeatable)")
+    parser.add_argument("--target", action="append", help="Build goal (default: all)")
+    parser.add_argument("--touch", action="append", help="Input to touch only in disposable copies")
     parser.add_argument("--output", type=Path, required=True,
                         help="New directory; retains trees, logs and report")
     parser.add_argument("--omktr", type=Path, required=True)
@@ -298,7 +306,30 @@ def main():
         parser.error("Requires POSIX, positive --jobs and --timeout")
     if any("=" not in value or not value.split("=", 1)[0] for value in args.env):
         parser.error("--env requires NAME=VALUE")
-    manifest = json.loads(args.manifest.read_text())
+    if args.source:
+        if args.manifest or not args.artifact:
+            parser.error("--source requires --artifact and cannot be combined with --manifest")
+        source = args.source.resolve()
+        for name in (args.touch or []) + args.artifact:
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                parser.error("Use relative input and output paths inside --source")
+        for path in source.rglob("*"):
+            if path.is_symlink() and (path.is_dir() or not path.resolve().is_relative_to(source)):
+                parser.error(f"Directory or external symlink in source: {path}")
+        changes = [dict(action="touch", path=name) for name in args.touch or []]
+        manifest = dict(projects=[dict(name="migration", source=str(source),
+            args=args.target or ["all"], artifacts=args.artifact,
+            cases=[dict(name="touch" if changes else "noop", changes=changes)])])
+        manifest_info = dict(content=manifest)
+        source_base = source
+    else:
+        if args.artifact or args.target or args.touch:
+            parser.error("--artifact, --target and --touch require --source")
+        if not args.manifest:
+            args.manifest = Path(__file__).with_name("incremental") / "projects.json"
+        source_base = args.manifest.resolve().parent
+        manifest = json.loads(args.manifest.read_text())
+        manifest_info = dict(path=str(args.manifest.resolve()), sha256=digest(args.manifest), content=manifest)
     projects = [dict(manifest.get("defaults", {}), **project)
                 for project in manifest["projects"]]
     if args.project:
@@ -306,7 +337,7 @@ def main():
     if not projects:
         parser.error("No selected projects")
     for project in projects:
-        source = (args.manifest.resolve().parent / project["source"]).resolve()
+        source = (source_base / project["source"]).resolve()
         if not source.is_dir() or not any(source.iterdir()):
             parser.error(f"Missing or empty source tree: {source}")
         if args.output.resolve().is_relative_to(source):
@@ -318,8 +349,7 @@ def main():
     campaign = Campaign(args)
     report = {"schema": 1, "projects": [], "runs": [], "errors": [],
               "environment": campaign.env,
-              "manifest": {"path": str(args.manifest.resolve()),
-                           "sha256": digest(args.manifest), "content": manifest},
+              "manifest": manifest_info,
               "selection": {"projects": args.project, "cases": args.case,
                             "jobs": args.jobs, "omktr_options": args.omktr_option}, "tools": {}}
     try:
@@ -329,10 +359,13 @@ def main():
                                               env=campaign.env, text=True)
             report["tools"][name] = dict(path=str(path), sha256=digest(path),
                                            version=version)
-        if not report["tools"]["make"]["version"].startswith("GNU Make "):
+        oracle = report["tools"]["make"]
+        if (not oracle["version"].startswith("GNU Make ") or
+                "\nomktr " in oracle["version"] or
+                oracle["sha256"] == report["tools"]["omktr"]["sha256"]):
             raise RuntimeError("--make must be an external GNU Make oracle")
         for project in projects:
-            source = (args.manifest.resolve().parent / project["source"]).resolve()
+            source = (source_base / project["source"]).resolve()
             project["source"] = source
             pristine = inventory(source)
             report["projects"].append(dict(name=project["name"], source=str(source),
@@ -362,6 +395,17 @@ def main():
     (campaign.root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({key: report[key] for key in (
         "release_blocked", "performance_defects", "errors")}, indent=2))
+    if args.source:
+        for run in report["runs"]:
+            for mode, result in run["results"].items():
+                print(f"{mode}: {len(result['rebuilt'])} rebuilt, "
+                      f"{len(result['stale_or_missing_outputs'])} stale/missing, "
+                      f"{len(result['unnecessary_rebuilds'])} extra, "
+                      f"{len(result['noop_rebuilt'])} on settled no-op")
+                for field in ("missed_rebuilds", "stale_or_missing_outputs", "unnecessary_rebuilds"):
+                    if result[field]:
+                        print(f"  {field}: {', '.join(result[field])}")
+        print(f"Detailed evidence: {campaign.root / 'report.json'}")
     return 2 if report["errors"] else 1 if correctness else 3 if performance else 0
 
 

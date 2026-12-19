@@ -141,13 +141,19 @@ class PortageWrapper(unittest.TestCase):
             '#!/bin/sh\nprintf "%s\\n" "wrong Ninja alternative" >&2\nexit 99\n')
         (alternative / 'ninja').chmod(0o755)
         (self.cwd / 'Makefile').write_text('all:\n\t@printf done > result\n')
-        result = self.invoke('-j2', '-l0.001', OMKTR_PORTAGE_MODE='ninja',
-                             EBUILD_PHASE='compile',
-                             PATH=str(alternative) + os.pathsep + self.env['PATH'])
+        env = dict(OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile',
+                   PATH=str(alternative) + os.pathsep + self.env['PATH'])
+        result = self.invoke('-j2', '-l0.001', **env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.cwd / 'result').read_text(), 'done')
         bundle = (self.cwd / '.openmktr/build.ninja').resolve().parent
         self.assertIn(expected.encode(), (bundle / 'ninja.sh.launch').read_bytes())
+        result = self.invoke('-j2', '-l0.001', '--explain', '--json', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report['regeneration_required'])
+        self.assertIn('ninja explain:', report['ninja'])
+        self.assertNotIn('wrong Ninja alternative', report['ninja'])
 
     def test_invalid_mode_missing_binary_and_failure(self):
         result = self.invoke(OMKTR_PORTAGE_MODE='unknown')

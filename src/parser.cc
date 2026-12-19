@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track literal recipe prefix assignments while reading rules.
 // Store simple continued dependency lists without per-word expression trees.
 // Skip directive lookups for expansions and uppercase assignments.
 // Parse export assignments once and store one conditional frame per endif.
@@ -253,7 +254,7 @@ class Parser {
 
     current_directive_ = AssignDirective::NONE;
 
-    if (line[0] == '\t' && after_rule_) {
+    if (line[0] == recipe_prefix_ && after_rule_) {
       CommandStmt* stmt = new CommandStmt();
       stmt->set_loc(loc_);
       Loc mutable_loc(loc_);
@@ -305,7 +306,7 @@ class Parser {
     if (line.empty())
       return;
 
-    if (orig_line_with_directives_[0] == '\t') {
+    if (orig_line_with_directives_[0] == recipe_prefix_) {
       Error("*** commands commence before first target.");
       return;
     }
@@ -379,6 +380,19 @@ class Parser {
     std::string_view rhs;
     AssignOp op;
     ParseAssignStatement(line, separator_pos, &lhs, &rhs, &op);
+
+    // Parsing precedes evaluation. Never silently select a branch or
+    // expand a computed prefix in the wrong variable environment.
+    if (lhs == ".RECIPEPREFIX") {
+      auto value = StripRuleComment(rhs);
+      if (!if_stack_.empty() ||
+          (op != AssignOp::EQ && op != AssignOp::COLON_EQ) ||
+          (!value.empty() && value.front() == '$')) {
+        Error("*** .RECIPEPREFIX requires an unconditional literal assignment");
+        return;
+      }
+      recipe_prefix_ = value.empty() ? '\t' : value.front();
+    }
 
     // If rhs starts with '$=', this is 'final assignment',
     // e.g., a combination of the assignment and
@@ -703,6 +717,7 @@ class Parser {
   // Represents if we just parsed a rule or an expression.
   // Expressions are included because they can expand into
   // a rule, see testcase/rule_in_var.mk.
+  char recipe_prefix_ = '\t';
   bool after_rule_ = false;
 
   std::vector<Stmt*>* out_stmts_;

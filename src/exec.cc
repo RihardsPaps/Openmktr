@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Apply forced rebuilding after checking for real recipes.
 // Batch durable runtime metadata publication while remaking included files.
 // Preserve order-only work when skipping missing implicit intermediates.
 // Retire obsolete bootstrap receipts after unobserved makefile updates.
@@ -79,6 +80,7 @@
 #include "flags.h"
 #include "freshness.h"
 #include "graph_optimization.h"
+#include "inspection.h"
 #include "jobserver.h"
 #include "log.h"
 #include "process.h"
@@ -178,6 +180,30 @@ class Executor {
       expanded = &commands;
     }
     std::lock_guard<std::mutex> lock(output_mu_);
+    auto outdated = [&](const NamedDepNode& dep) -> const char* {
+      FileStamp timestamp = FileStamp::Read(dep.second->output.c_str());
+      {
+        std::lock_guard<std::mutex> state_lock(state_mu_);
+        const auto completed = done_.find(dep.second->output);
+        if (completed != done_.end())
+          timestamp = completed->second.timestamp;
+      }
+      if (dep.second->is_phony)
+        return "phony";
+      if (IsWhatIf(dep.second->output))
+        return "forced by -W";
+      return timestamp > Resolution(n, output_ts) ? "newer or would be rebuilt"
+                                                  : nullptr;
+    };
+    if (g_flags.json || g_flags.check_deps || g_flags.compdb) {
+      std::vector<std::string> causes;
+      if (!g_flags.compdb && !g_flags.check_deps)
+        for (const auto& dep : n.deps)
+          if (outdated(dep))
+            causes.push_back(dep.first.str());
+      InspectNode(n, reason, *expanded, causes, ce_.evaluator());
+      return;
+    }
     const Loc& source = n.rule_loc.filename ? n.rule_loc : n.loc;
     printf("Target: %s\n  Source: %s:%d\n  Decision: %s\n",
            n.lexical_output.c_str(),
@@ -207,20 +233,8 @@ class Executor {
       }
     }
     for (const auto& dep : n.deps) {
-      FileStamp timestamp = FileStamp::Read(dep.second->output.c_str());
-      {
-        std::lock_guard<std::mutex> state_lock(state_mu_);
-        const auto completed = done_.find(dep.second->output);
-        if (completed != done_.end())
-          timestamp = completed->second.timestamp;
-      }
-      if (dep.second->is_phony || IsWhatIf(dep.second->output) ||
-          timestamp > Resolution(n, output_ts)) {
-        printf("  Outdated prerequisite: %s (%s)\n", dep.first.c_str(),
-               dep.second->is_phony           ? "phony"
-               : IsWhatIf(dep.second->output) ? "forced by -W"
-                                              : "newer or would be rebuilt");
-      }
+      if (const char* why = outdated(dep))
+        printf("  Outdated prerequisite: %s (%s)\n", dep.first.c_str(), why);
     }
     if (!n.cmds.empty()) {
       const Loc& loc = n.loc;
@@ -560,7 +574,9 @@ class Executor {
     if (Cancelled())
       return Complete(visit, NodeOutcome::Failed, output_ts);
 
-    if (!DecideFreshness(Resolution(n, output_ts), latest, n.is_phony)
+    const bool forced = g_flags.always_make && !n.cmds.empty();
+    if (!forced &&
+        !DecideFreshness(Resolution(n, output_ts), latest, n.is_phony)
              .dirty() &&
         !output_is_directory && n.DoubleColon().inputs.empty()) {
       ExplainNode(n, output_ts, "up to date");
@@ -574,7 +590,7 @@ class Executor {
     auto double_colon_group_needs_build = [&](size_t group,
                                               FileStamp target_ts) {
       target_ts = Resolution(n, target_ts);
-      if (target_ts == kNotExist || n.is_phony ||
+      if (forced || target_ts == kNotExist || n.is_phony ||
           !n.DoubleColon().has_prerequisites[group])
         return true;
       for (Symbol input : n.DoubleColon().inputs[group]) {
@@ -684,7 +700,7 @@ class Executor {
     // directory timestamp.  Keep that recursive case live, but do not rerun
     // ordinary directory-creation recipes such as `mkdir ../lib` on every
     // invocation.
-    if (output_is_directory && n.DoubleColon().inputs.empty() &&
+    if (!forced && output_is_directory && n.DoubleColon().inputs.empty() &&
         output_ts != kNotExist && Resolution(n, output_ts) >= latest &&
         !n.is_phony &&
         std::none_of(commands.begin(), commands.end(), [](const Command& c) {
@@ -726,7 +742,8 @@ class Executor {
           logical_ts = FileStamp::Updated();
       }
       const char* reason =
-          n.is_phony || output_ts == kNotExist
+          forced ? "outdated: forced by -B"
+          : n.is_phony || output_ts == kNotExist
               ? DecideFreshness(output_ts, latest, n.is_phony).explanation()
           : !group_needs_build.empty()
               ? (any_group_needs_build

@@ -736,33 +736,58 @@ bool ReadRecipeDescriptorManifest(const std::string& directory,
   return false;
 }
 
+// Path selection is on every regeneration check. Match the fixed bundle
+// entries directly without allocating a complete artifact list for each
+// lookup. Optional, transaction-dependent members still use the live list.
+struct BundleName {
+  std::string_view prefix, extension;
+  bool private_entry = false;
+
+  bool Matches(std::string_view name, std::string_view suffix) const {
+    return name.size() == prefix.size() + suffix.size() + extension.size() &&
+           name.substr(0, prefix.size()) == prefix &&
+           name.substr(prefix.size(), suffix.size()) == suffix &&
+           name.substr(prefix.size() + suffix.size()) == extension;
+  }
+};
+constexpr BundleName kBundleNames[] = {
+    {"build", ".ninja"},
+    {"env", ".sh"},
+    {"ninja", ".sh"},
+    {".kati_stamp", ""},
+    {".kati_stamp", ".includes"},
+    {".kati_intermediate_states", ""},
+    {".kati_contexts-build", ".ninja"},
+    {"ninja", ".sh.launch", true},
+    {"build", ".pinned.ninja", true},
+    {".kati_contexts-build", ".pinned.ninja", true},
+    {".kati_dispatch-build", ".pinned.ninja", true},
+};
 bool PublicArtifact(const std::string& name) {
   // Launch plans are consumed only through a pinned bundle. Avoid introducing
   // a new file in the recipe working directory (and its wildcard results).
-  return !AdviceChunk(name) && name != kEmissionManifest &&
-         name != kRecipeDescriptorManifest &&
-         name != "ninja" + Suffix() + ".sh.launch" &&
-         name != "build" + Suffix() + ".pinned.ninja" &&
-         name != ".kati_contexts-build" + Suffix() + ".pinned.ninja" &&
-         name != ".kati_dispatch-build" + Suffix() + ".pinned.ninja";
+  if (AdviceChunk(name) || name == kEmissionManifest ||
+      name == kRecipeDescriptorManifest)
+    return false;
+  const std::string_view suffix =
+      g_flags.ninja_suffix ? g_flags.ninja_suffix : "";
+  for (const auto& entry : kBundleNames)
+    if (entry.private_entry && entry.Matches(name, suffix))
+      return false;
+  return true;
 }
 std::string Root() {
   return OutputDirectory() + "/.omktr-generations/" + GraphDigest(Suffix());
 }
 std::vector<std::string> Artifacts(bool inline_recipe_authority = false) {
   const auto suffix = Suffix();
-  std::vector<std::string> names = {
-      "build" + suffix + ".ninja",
-      "env" + suffix + ".sh",
-      "ninja" + suffix + ".sh",
-      ".kati_stamp" + suffix,
-      ".kati_stamp" + suffix + ".includes",
-      ".kati_intermediate_states" + suffix,
-      ".kati_contexts-build" + suffix + ".ninja",
-      "ninja" + suffix + ".sh.launch",
-      "build" + suffix + ".pinned.ninja",
-      ".kati_contexts-build" + suffix + ".pinned.ninja",
-      ".kati_dispatch-build" + suffix + ".pinned.ninja"};
+  std::vector<std::string> names;
+  names.reserve(std::size(kBundleNames));
+  for (const auto& entry : kBundleNames) {
+    auto& name = names.emplace_back(entry.prefix);
+    name += suffix;
+    name += entry.extension;
+  }
   if (GenerationAdviceEnabled()) {
     names.push_back(".kati_resolved" + suffix);
     names.push_back(".kati_recipe_preparation");
@@ -2893,6 +2918,11 @@ std::string GenerationPath(const std::string& directory,
   const auto& pinned = SessionService<GenerationState>().directory;
   if (pinned.empty())
     return directory + "/" + name;
+  const std::string_view suffix =
+      g_flags.ninja_suffix ? g_flags.ninja_suffix : "";
+  for (const auto& entry : kBundleNames)
+    if (entry.Matches(name, suffix))
+      return pinned + "/" + name;
   const auto artifacts = Artifacts();
   const bool bundled =
       std::find(artifacts.begin(), artifacts.end(), name) != artifacts.end() ||

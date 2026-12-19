@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep GNU execution switches distinct from inspection modes.
 // Track individual graph switches independently of default behavior.
 // Borrow positional arguments until evaluation needs target symbols.
 // Share reuse modes and diagnostic argument positions.
@@ -80,6 +81,16 @@ struct Flags {
   bool generate_empty_ninja;
   bool no_print_directory;
   bool is_dry_run;
+  bool ignore_errors = false;
+  bool always_make = false;
+  bool no_builtin_variables = false;
+  bool print_directory = false;
+  bool print_database = false;
+  bool list_targets = false;
+  bool json = false;
+  bool profile = false;
+  bool check_deps = false;
+  const char* compdb = nullptr;
   bool is_question;
   bool keep_going;
   bool is_touch;

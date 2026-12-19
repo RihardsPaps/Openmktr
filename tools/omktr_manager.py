@@ -483,7 +483,7 @@ def workspace(request, elevate=True):
     if set(request) - allowed:
         raise ValueError('unknown workspace request field')
     action = request.get('action', 'list')
-    if action not in ('list', 'status', 'pack', 'unpack', 'gc'):
+    if action not in ('list', 'status', 'pack', 'unpack', 'gc', 'storage'):
         raise ValueError('invalid workspace action')
     root = settings({'root': request.get('root', OPTIONS['root'][0])})['root']
     for parent in (Path(root), *Path(root).parents):
@@ -887,7 +887,7 @@ def gui(backend):
         def done(result):
             output.configure(state='normal'); output.delete('1.0', 'end'); output.insert('1.0', result.strip() or ('No workspaces found.' if action == 'list' else 'Operation completed without output.')); output.configure(state='disabled')
         background(lambda: workspace(request), done)
-    for label, action in (('Refresh / List', 'list'), ('Status', 'status'), ('Pack', 'pack'), ('Unpack', 'unpack'), ('Compress idle', 'gc')):
+    for label, action in (('Refresh / List', 'list'), ('Storage', 'storage'), ('Status', 'status'), ('Pack', 'pack'), ('Unpack', 'unpack'), ('Compress idle', 'gc')):
         auxiliary(toolbar, text=label, command=lambda a=action: operation(a)).pack(side='left', padx=(0, 8))
     def tab_changed(event=None):
         if busy and controller.pending:
@@ -998,7 +998,7 @@ def tui(backend):
                     controller.stage(action, sorted(selected), values)
                     message = 'Staged. Press r to review, then s to save.'
                 elif key == ord('x'):
-                    action = ask('Workspace action: list, status, pack, unpack, gc')
+                    action = ask('Workspace action: list, status, storage, pack, unpack, gc')
                     request = dict(action=action)
                     if action in ('status', 'pack', 'unpack'):
                         request['name'] = ask('Workspace name:')
@@ -1042,7 +1042,7 @@ def main():
     parser.add_argument('--search', default='')
     parser.add_argument('--filter', choices=('all', 'installed', 'available', 'configured'), default='all')
     parser.add_argument('--set', action='append', default=[], metavar='OPTION=VALUE')
-    parser.add_argument('--workspace-action', choices=('list', 'status', 'pack', 'unpack', 'gc'), default='list')
+    parser.add_argument('--workspace-action', choices=('list', 'status', 'pack', 'unpack', 'gc', 'storage'), default='list')
     parser.add_argument('--name')
     parser.add_argument('--profile')
     parser.add_argument('--root', default='/var/cache/openmktr/workspaces')

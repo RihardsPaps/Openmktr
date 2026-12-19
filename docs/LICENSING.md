@@ -17,6 +17,7 @@ current fork contributions; existing grants in earlier versions remain intact.
 | Fork modifications and new fork code, tests, build files, configuration, and documentation | MPL 2.0, except where a retained third-party notice applies. |
 | Original Google Kati files and original portions of modified files | Apache License 2.0. |
 | Third-party imports | Their own licenses and notices. |
+| Static musl runtime | The [musl copyright and license notices](../LICENSES/musl-COPYRIGHT.txt) come from the COPYRIGHT file in [musl 1.2.6](https://musl.libc.org/releases/musl-1.2.6.tar.gz). |
 | Historical license declarations and grants | Preserved; existing rights in earlier versions remain in effect. |
 
 Mixed files retain the upstream Apache header for the original material and

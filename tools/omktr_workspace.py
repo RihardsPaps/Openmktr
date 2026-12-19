@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import shlex
@@ -199,6 +200,7 @@ def synchronize(source, destination, state, workspace, force=False):
     # inputs instead of mistaking them for retained generated outputs.
     if not records.keys() <= old.keys():
         atomic_json(manifest_path, records | old)
+    copied = copied_bytes = 0
     same_source = not force and state.get("source") == str(source)
     newest = None
     timestamp_ranks = {}
@@ -263,6 +265,8 @@ def synchronize(source, destination, state, workspace, force=False):
             os.chmod(out.name, item["mode"])
             os.utime(out.name, ns=(stamp, stamp))
             os.replace(out.name, target)
+            copied += 1
+            copied_bytes += item["identity"][3]
     if not has_manifest or force or records != old:
         atomic_json(manifest_path, records)
         state["source_digest"] = hashlib.sha256(encoded({
@@ -270,6 +274,13 @@ def synchronize(source, destination, state, workspace, force=False):
             for k, v in records.items()})).hexdigest()
     state["source"] = str(source)
     state["input_count"] = len(records)
+    files = [item for item in records.values() if item["kind"] == "file"]
+    state["last_sync"] = dict(
+        reason=("recovery" if force else "new profile" if not has_manifest else
+                "symlink change" if old_links != new_links else "incremental"),
+        copied_files=copied, copied_bytes=copied_bytes, retained_files=len(files) - copied,
+        retained_bytes=sum(item["identity"][3] for item in files) - copied_bytes,
+        removed_entries=len(old.keys() - records.keys()))
 
 
 def has_zstd_module():
@@ -368,7 +379,8 @@ def pack(workspace, state, compression=DEFAULT_COMPRESSION):
         archive_path = workspace / ARCHIVES[compression]
         checksum = digest(Path(temporary))
         os.replace(temporary, archive_path)
-        state.update(packed=True, archive_sha256=checksum, archive_format=compression)
+        state.update(packed=True, archive_sha256=checksum, archive_format=compression,
+                     original_bytes=original_bytes)
         atomic_json(workspace / "state.json", state)
         detached = workspace / ".packed-content"
         if detached.exists():
@@ -555,6 +567,18 @@ def select_profile(base, index, context, out_of_tree):
         (workspace / "content/build").mkdir()
     selection = dict(current=key, out_of_tree=out_of_tree, context=context["context"]["user"])
     new_profile = key not in index["profiles"]
+    # Explain the last switch using field names only. Compiler arguments,
+    # environment values and dependency versions can contain private data.
+    if key != index.get("current"):
+        changed = []
+        if index.get("current") in index["profiles"]:
+            _, previous = read_profile(base, index["current"], readonly=True)
+            before = previous["configuration"]
+            changed = [name for name in CONFIG_ENV
+                       if before["environment"].get(name) != context["environment"].get(name)]
+            changed += [name for name in ("compilers", "out_of_tree", "context")
+                        if before.get(name) != context.get(name)]
+        state["selection"] = dict(new_profile=new_profile, changed=changed)
     if new_profile or not selection.items() <= index.items():
         index.update(selection)
         if new_profile:
@@ -602,6 +626,110 @@ def maintain(root, args):
             if listing:
                 raise
     return result if listing else dict(packed_workspaces=count)
+
+
+def profile_bytes(directory):
+    """Logical regular-file bytes inside the profile. Never follow symlinks."""
+    total = 0
+    for parent, _, files in os.walk(directory, onerror=raise_walk_error):
+        for name in files:
+            info = (Path(parent) / name).lstat()
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def storage_row(base, index, key, now, idle):
+    directory, state = read_profile(base, key, readonly=True)
+    size = profile_bytes(directory)
+    packed = state.get("packed", False)
+    archive_bytes = 0
+    idle_archive = False
+    if packed:
+        archive = directory / ARCHIVES[state.get("archive_format", "xz")]
+        if not stat.S_ISREG(archive.lstat().st_mode):
+            raise RuntimeError("invalid workspace archive")
+        archive_bytes = archive.stat().st_size
+        # An interrupted pack or an unexpected user file needs investigation.
+        content = directory / "content"
+        source = content / "source"
+        idle_archive = (set(directory.iterdir()) == {archive, directory / "state.json", content}
+                        and not content.is_symlink() and set(content.iterdir()) == {source}
+                        and not source.is_symlink() and source.is_dir() and not any(source.iterdir()))
+    current = key == index.get("current")
+    eligible = (idle_archive and not current and not state.get("sync_pending") and
+                now - state["last_used"] >= idle and
+                not (state.get("owner") and owner_busy(state["owner"])))
+    return dict(name=index["name"], profile=key, current=current, packed=packed,
+                bytes=size, archive_bytes=archive_bytes, last_used=state["last_used"],
+                saved_bytes=state.get("original_bytes", archive_bytes) - archive_bytes if packed else 0,
+                last_sync=state.get("last_sync"), selection=state.get("selection"),
+                eligible=eligible)
+
+
+def storage(root, args):
+    """Plan by age, then recheck each selected archive under its package lock."""
+    now = time.time()
+    rows, busy = [], []
+    for marker in sorted(root.glob("*/index.json")):
+        base = marker.parent
+        if args.name and base.name != package_key(args.name):
+            continue
+        private_metadata_directory(base, readonly=True)
+        lock = base / ".lock"
+        if not stat.S_ISREG(lock.lstat().st_mode):
+            raise RuntimeError("invalid workspace lock")
+        try:
+            with locked(lock, nonblocking=True):
+                index = read_json(marker)
+                if index.get("schema") != SCHEMA or package_key(index["name"]) != base.name:
+                    raise RuntimeError("workspace identity/schema mismatch")
+                rows.extend(storage_row(base, index, key, now, args.idle_seconds)
+                            for key in index["profiles"])
+        except BlockingIOError:
+            busy.append(base.name)
+    total = sum(row["bytes"] for row in rows)
+    result = dict(profiles=rows, bytes=total, busy_packages=busy,
+                  eligible_bytes=sum(row["bytes"] for row in rows if row["eligible"]))
+    if args.action == "storage":
+        return result
+    selected, skipped = [], []
+    remaining = total
+    for row in sorted(rows, key=lambda item: (item["last_used"], item["profile"])):
+        if remaining <= args.max_bytes:
+            break
+        if not row["eligible"]:
+            continue
+        key = row["profile"]
+        if args.apply:
+            base = root / package_key(row["name"])
+            private_metadata_directory(base, readonly=True)
+            try:
+                with locked(base / ".lock", nonblocking=True):
+                    index = index_for(base, row["name"])
+                    if (key not in index["profiles"] or
+                            storage_row(base, index, key, now, args.idle_seconds) != row):
+                        skipped.append(key)
+                        continue
+                    directory, state = read_profile(base, key, readonly=True)
+                    check_owner(state)
+                    # Unpublish first. A failure cannot leave the index
+                    # referring to an archive that no longer exists.
+                    index["profiles"].remove(key)
+                    atomic_json(base / "index.json", index)
+                    remove_owned(directory, base)
+            except (BlockingIOError, WorkspaceBusy):
+                skipped.append(key)
+                continue
+        selected.append(dict(name=row["name"], profile=key, bytes=row["bytes"]))
+        remaining -= row["bytes"]
+    return dict(apply=args.apply, selected=selected, skipped=skipped, busy_packages=busy,
+                bytes_before=total, bytes_after=remaining, limit_bytes=args.max_bytes,
+                within_limit=remaining <= args.max_bytes and not busy)
 
 
 def paths(workspace, state):
@@ -671,7 +799,7 @@ def main():
         raise RuntimeError("workspace commands require Python 3.14 or newer")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "path", "status", "pack", "unpack", "gc", "list",
-                                           "portage-prepare", "portage-enter"))
+                                           "storage", "prune", "portage-prepare", "portage-enter"))
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("OMKTR_WORKSPACE_ROOT",
                         str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openmktr/workspaces"))))
     parser.add_argument("--name")
@@ -682,6 +810,8 @@ def main():
     layout.add_argument("--out-of-tree", dest="out_of_tree", action="store_true", default=None)
     layout.add_argument("--in-source", dest="out_of_tree", action="store_false")
     parser.add_argument("--configure", help="explicit POSIX shell command; workspace paths are exported")
+    parser.add_argument("--max-bytes", type=int, help="prune budget for logical profile bytes")
+    parser.add_argument("--apply", action="store_true", help="delete the selected idle, packed, noncurrent profiles")
     parser.add_argument("--idle-seconds", type=float, default=3600)
     parser.add_argument("--compression", choices=tuple(ARCHIVES), default=None,
                         help="packing format for pack/gc (default: " + DEFAULT_COMPRESSION + ")")
@@ -692,12 +822,22 @@ def main():
         split = arguments.index("--")
         arguments, command = arguments[:split], arguments[split + 1:]
     args = parser.parse_args(arguments)
+    if not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
+        parser.error("--idle-seconds must be finite and nonnegative")
+    if args.action == "prune":
+        if args.max_bytes is None or args.max_bytes < 0:
+            parser.error("prune requires nonnegative --max-bytes")
+    elif args.apply or args.max_bytes is not None:
+        parser.error("--apply and --max-bytes require prune")
     if args.compression is not None and args.action not in ("pack", "gc"):
         parser.error("--compression applies only to pack and gc")
     args.compression = args.compression or DEFAULT_COMPRESSION
     root = args.root.resolve()
     if args.profile and args.action not in ("status", "pack", "unpack"):
         parser.error("--profile applies only to status, pack and unpack")
+    if args.action in ("storage", "prune") and not root.exists():
+        print(json.dumps(storage(root, args)))
+        return
     if args.action == "list" and not root.exists():
         print("[]")
         return
@@ -715,6 +855,9 @@ def main():
         raise RuntimeError("workspace cache must belong to the current build user")
     if stat.S_IMODE(cache_owner.st_mode) & 0o022:
         raise RuntimeError("workspace cache must not be writable by other users")
+    if args.action in ("storage", "prune"):
+        print(json.dumps(storage(root, args)))
+        return
     if args.action in ("list", "gc"):
         print(json.dumps(maintain(root, args)))
         return
@@ -818,6 +961,7 @@ def main():
                                   active_owner=bool(state.get("owner") and owner_busy(state["owner"])),
                                   synchronization_pending=state.get("sync_pending"),
                                   source=state.get("source"), input_count=state.get("input_count", 0),
+                                  last_sync=state.get("last_sync"), selection=state.get("selection"),
                                   last_used=state["last_used"])))
 
 

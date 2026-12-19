@@ -1,4 +1,5 @@
 > FORK MODIFICATION NOTICE (2026)
+> Documented GNU switch changes, the static archive and build inspection.
 > Documented individual feature switches and adaptive recursive import.
 > Documented automatic CPU parallelism and default linking of available LLVM C++ archives.
 > Documented an optional profile-guided build and its training workload.
@@ -81,11 +82,14 @@ configurations and current limits.
 
 ### Versioned releases
 
-The release workflow publishes versioned source ZIPs, Linux x86_64 musl binary
-archives, and SHA-256 checksums to
+The release workflow packages versioned source ZIPs, Linux x86_64 static and
+musl archives, and SHA-256 checksums for
 [GitHub Releases](https://github.com/RihardsPaps/Openmktr/releases).
 Binary archives include licenses, notices, and a link to their corresponding
-source. They require compatible musl and the listed shared libraries.
+source. Choose the static archive for a standalone executable. The dynamically
+linked archive requires musl and the listed shared libraries. After checking
+the digest, extract the archive and run `sh install.sh "$HOME/.local"` inside it.
+See [installation, editor integration and migration](docs/build-tools.md).
 Consult `README.txt` and `runtime-dependencies.txt` inside the archive.
 Other platforms remain best effort.
 
@@ -302,9 +306,13 @@ working directory used for generation.
 
 ## Everyday usage
 
-Direct execution and `omktr build` default to one job per CPU available to
-the process. Openmktr checks CPU affinity first and falls back to the online
-CPU count. An explicit `-jN` overrides an inherited `MAKEFLAGS` job count,
+**Upgrading from earlier releases** — `-i` now runs recipes and ignores
+failures. Use `-n` for a preview. A recursive `$(MAKE) build` invokes the
+literal `build` goal. To select it from a terminal, run `omktr -- build`.
+
+Direct execution and `omktr build` cap automatic parallelism by the CPU
+affinity mask and visible Linux cgroup CPU quotas, rounding fractional jobs
+up. The online CPU count is the fallback when affinity is unavailable. An explicit `-jN` overrides an inherited `MAKEFLAGS` job count,
 which takes precedence over `KATI_JOBS`. Use `-j1` for serial execution.
 
 Ordinary recipes print their expanded commands. Makefile
@@ -414,6 +422,15 @@ and [LLVM and U-Boot configuration examples](docs/incremental-generators.md).
 | `-jN` | Override the automatic job count. For legacy Ninja builds, pass it to the launcher. |
 | `-lN` | Delay additional recipes while load average is at least N; one recipe can always progress. Zero serializes; bare `-l` clears the limit. |
 | `-k` | Continue independent work after recipe failures. |
+| `-i` or `--ignore-errors` | Execute recipes and ignore recipe failures. |
+| `-B` or `--always-make` | Force recipes even when output files exist. |
+| `-rR` | Disable built-in rules and default compiler variables. |
+| `--targets [--json]` | List explicit and phony targets. |
+| `--check-deps [--json]` | Audit compiler dependency records against normal Make edges. |
+| `--compdb[=PATH]` | Export literal compiler commands for the requested graph. |
+| `--compare --help` | Compare disposable builds against an external GNU Make. |
+| `--profile` | Report phase timings and effective jobs on stderr. |
+| `--version-json` | Print machine-readable product and revision fields. |
 | `-n` | Print ordinary recipes without executing them. Recursive Make commands and recipes marked `+` can still run. |
 | `-q` | Check whether targets need building. |
 | `-t` | Update target timestamps instead of running ordinary recipes. |
@@ -590,21 +607,24 @@ updates, independent double-colon groups, and recursive directory recipes.
 Ordinary recursive calls are labeled as child builds evaluated at runtime; their graphs
 are not flattened into the parent graph.
 
-For conversion diagnostics, repeat the generation command with `--explain`, for
-example `omktr --ninja --regen --explain all`. This also checks recorded
+Use `omktr build --explain all` for the managed graph. For standalone
+conversion repeat the generation command with `--explain`, for example
+`omktr --ninja --regen --explain all`. This also checks recorded
 regeneration inputs, reports the decision and its cause, and leaves the graph,
 launcher, environment script, and regeneration stamp unchanged. Recipe expansion
 uses Ninja's deferred shell expressions in this mode. Freshness describes Make
 semantics at the time of inspection; Ninja can additionally rebuild for command
-changes, dependency logs, or missing depfiles. Use `sh ninja.sh -d explain target`
-to inspect those scheduler decisions in an already generated graph.
+changes, dependency logs, or missing depfiles. The explanation includes a
+Ninja scheduler dry run when the recorded graph is current.
+See [the build tools guide](docs/build-tools.md) for JSON, editor and
+comparison examples.
 
 Explanation runs no recipes, including recursive and `+` recipes. Evaluating
 Makefiles and expanding recipes can still run Make functions such as `$(shell)`
 or `$(file)`; regeneration checks can also repeat recorded evaluations. If a
 generated Makefile needs rebuilding, explanation stops with a diagnostic: run a
 normal build first so the report can use its resulting rules. `--explain`
-cannot be combined with `build`, `-n`, `-q`, or `-t`.
+cannot be combined with `-n`, `-q` or `-t`.
 
 Enable `--strict-compat` to turn known compatibility gaps into source-located
 errors. It currently rejects `.NOTINTERMEDIATE` in both modes, and rejects

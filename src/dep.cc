@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Apply command-line error policy to all resolved rules.
 // Compress unbranched literal prefixes in the implicit rule trie.
 // Check inherited binding coverage once per large target scope revision.
 // Avoid unused direct leaf scopes and literal second-pass work.
@@ -1408,7 +1409,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         extra_prereqs_.insert(extra_prereqs_.end(), rule->inputs.begin(),
                               rule->inputs.end());
     collect(".LOW_RESOLUTION_TIME", &low_resolution_);
-    ignore_all_ = collect(".IGNORE", &ignored_);
+    ignore_all_ = collect(".IGNORE", &ignored_) || g_flags.ignore_errors;
     silent_all_ = collect(".SILENT", &silent_);
   }
 

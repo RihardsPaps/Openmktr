@@ -64,6 +64,66 @@ class Workspace(unittest.TestCase):
     def profile(self):
         return self.directory().parent.parent
 
+    def test_sync_reports_retention_and_why_configuration_switched(self):
+        self.build(self.source)
+        first = json.loads(self.command("status").stdout)["last_sync"]
+        self.assertEqual(first["copied_files"], 4)
+        self.assertEqual(first["retained_files"], 0)
+        (self.source / "a.c").write_text("changed")
+        self.build(self.source)
+        again = json.loads(self.command("status").stdout)["last_sync"]
+        self.assertEqual(again["retained_files"], 3)
+        self.assertEqual(again["copied_files"], 1)
+        self.assertEqual(again["copied_bytes"], len("changed"))
+        self.build(self.source, env=dict(self.env, CFLAGS="-DPRIVATE_VALUE"))
+        result = self.command("storage").stdout
+        self.assertNotIn("PRIVATE_VALUE", result)
+        current, = [p for p in json.loads(result)["profiles"] if p["current"]]
+        self.assertIn("CFLAGS", current["selection"]["changed"])
+
+    def test_storage_budget_is_a_preview_and_protects_current_and_busy_profiles(self):
+        self.assertEqual(json.loads(self.command("storage").stdout)["bytes"], 0)
+        self.assertFalse(self.cache.exists())
+        self.build(self.source)
+        old = self.profile()
+        self.command("pack")
+        self.build(self.source, "--context", "other")
+        current = self.profile()
+        self.command("pack")
+        storage = json.loads(self.command("storage", "--idle-seconds=0").stdout)
+        archived, = [p for p in storage["profiles"] if p["eligible"]]
+        self.assertEqual(archived["profile"], old.name)
+        self.assertGreater(archived["archive_bytes"], 0)
+        args = ("prune", "--idle-seconds=0", "--max-bytes=0")
+        preview = json.loads(self.command(*args).stdout)
+        self.assertEqual([p["profile"] for p in preview["selected"]], [old.name])
+        self.assertTrue(old.exists())
+        with (old.parent / ".lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            busy = json.loads(self.command(*args, "--apply").stdout)
+            self.assertTrue(busy["busy_packages"])
+            self.assertTrue(old.exists())
+        applied = json.loads(self.command(*args, "--apply").stdout)
+        self.assertEqual(applied["selected"], preview["selected"])
+        self.assertFalse(applied["within_limit"])
+        self.assertFalse(old.exists())
+        self.assertTrue(current.exists())
+        self.assertEqual(len(json.loads(self.command("list").stdout)), 1)
+        self.command("unpack")
+        self.assertTrue((self.directory() / "app").is_file())
+
+    def test_prune_rejects_unsafe_options_and_extra_data(self):
+        self.assertNotEqual(self.command("prune", "--apply", success=False).returncode, 0)
+        self.assertNotEqual(self.command("storage", "--apply", success=False).returncode, 0)
+        self.assertNotEqual(self.command("prune", "--max-bytes=-1", success=False).returncode, 0)
+        self.build(self.source)
+        old = self.profile()
+        self.command("pack")
+        (old / "unexpected").touch()
+        self.build(self.source, "--context", "second")
+        self.command("prune", "--apply", "--idle-seconds=0", "--max-bytes=0")
+        self.assertTrue((old / "unexpected").is_file())
+
     def test_profile_enumeration_and_explicit_maintenance(self):
         self.assertEqual(json.loads(self.command("list").stdout), [])
         self.assertFalse(self.cache.exists())

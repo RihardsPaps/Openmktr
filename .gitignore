@@ -1,4 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
+# Exclude local portable release builds.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted build, CI, or repository configuration for the GNU-free fork.
 # Keep root binary ignores from hiding the Gentoo package directory.
@@ -35,3 +36,5 @@ testcase/.kati_stamp
 testcase/build.ninja
 testcase/dump/include_smoke/nop
 validation/logs/
+
+/omktr-static
