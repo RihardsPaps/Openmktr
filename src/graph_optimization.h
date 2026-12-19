@@ -128,6 +128,8 @@ std::string GraphDigest(std::string_view value);
 // The first double is the mutable validation checkpoint. All structural stamp
 // bytes are sealed; refreshes may update only that checkpoint.
 bool SealGraphStamp(FILE* stream);
-FILE* OpenGraphStamp(const std::string& path, bool writable = false);
+FILE* OpenGraphStamp(const std::string& path,
+                     bool writable = false,
+                     struct stat* opened = nullptr);
 
 #endif

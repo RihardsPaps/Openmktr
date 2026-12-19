@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Copy wordlist ranges as one span, preserving internal separators.
+// Index frequently searched word lists by position and literal prefix.
 // Reuse small filter results only after evaluating both arguments normally.
 // Keep diagnostics and usage tracking when borrowing a simple variable.
 // Query the evaluating thread's stack bounds only for stack diagnostics.
@@ -67,6 +69,8 @@ struct UndefinedVariables {
 #include <string.h>
 #include <unistd.h>
 #include <algorithm>
+#include <iterator>
+#include <numeric>
 
 #include "expr.h"
 #include "fact_stats.h"
@@ -238,6 +242,70 @@ void IncludeGraph::MergeTreeNode(const Frame* frame) {
     include_stack_.pop_back();
   }
 }
+
+// Only retain offsets. A borrowed variable can disappear on the next
+// evaluation, even when a later binding reuses its address.
+struct Evaluator::WordIndex {
+  struct Word {
+    uint32_t offset;
+    uint32_t length;
+  };
+
+  std::string_view At(std::string_view text, size_t i) const {
+    return text.substr(words[i].offset, words[i].length);
+  }
+
+  bool Filter(std::string_view text,
+              std::string_view pattern,
+              std::string* out) {
+    if (words.empty())
+      return true;
+    // Sorting is more expensive than splitting. Wait for repeated misses
+    // in the small result cache before paying for it.
+    if (sorted.empty()) {
+      if (++searches < 16)
+        return false;
+      sorted.resize(words.size());
+      std::iota(sorted.begin(), sorted.end(), 0u);
+      std::sort(sorted.begin(), sorted.end(), [&](uint32_t a, uint32_t b) {
+        return At(text, a) < At(text, b);
+      });
+    }
+    const auto percent = pattern.find('%');
+    const auto prefix = pattern.substr(0, percent);
+    auto it = std::lower_bound(
+        sorted.begin(), sorted.end(), prefix,
+        [&](uint32_t i, std::string_view key) { return At(text, i) < key; });
+    // Recover input order for narrow matches. Broad queries are cheaper
+    // to scan directly, so bail out before writing any part of the result.
+    uint32_t matches[64];
+    size_t count = 0;
+    const Pattern pat(pattern);
+    for (; it != sorted.end(); ++it) {
+      const auto word = At(text, *it);
+      if (percent == std::string_view::npos ? word != prefix
+                                            : !HasPrefix(word, prefix))
+        break;
+      if (pat.Match(word)) {
+        if (count == std::size(matches))
+          return false;
+        matches[count++] = *it;
+      }
+    }
+    std::sort(matches, matches + count);
+    WordWriter writer(out);
+    for (size_t i = 0; i < count; ++i)
+      writer.Write(At(text, matches[i]));
+    return true;
+  }
+
+  uint64_t revision = 0;
+  unsigned reads = 0;
+  unsigned searches = 0;
+  bool oversized = false;
+  std::vector<Word> words;
+  std::vector<uint32_t> sorted;
+};
 
 Evaluator::Evaluator()
     : last_rule_(NULL),
@@ -1438,6 +1506,81 @@ std::string_view Evaluator::EvalReference(Symbol name,
   return value;
 }
 
+Evaluator::WordIndex* Evaluator::GetWordIndex(std::string_view text,
+                                              uint64_t revision) {
+  if (!revision || text.size() < 1024 || text.size() > UINT32_MAX)
+    return nullptr;
+  // Bound retained storage even across loops with many temporary bindings.
+  constexpr size_t slots = 4;
+  constexpr size_t max_words = 128 * 1024;
+  if (!word_indexes_)
+    word_indexes_ = std::make_unique<WordIndex[]>(slots);
+  auto& index = word_indexes_[revision % slots];
+  if (index.revision != revision) {
+    index = {};
+    index.revision = revision;
+  }
+  if (index.oversized)
+    return nullptr;
+  constexpr unsigned min_reads = 4;
+  if (index.reads == min_reads)
+    return &index;
+  if (++index.reads < min_reads)
+    return nullptr;
+  for (auto word : WordScanner(text)) {
+    if (index.words.size() == max_words) {
+      index.oversized = true;
+      return nullptr;
+    }
+    index.words.push_back({static_cast<uint32_t>(word.data() - text.data()),
+                           static_cast<uint32_t>(word.size())});
+  }
+  return &index;
+}
+
+void Evaluator::AppendWordRange(std::string_view text,
+                                uint64_t revision,
+                                size_t first,
+                                size_t last,
+                                std::string* out) {
+  if (first > last)
+    return;
+  // A short prefix never needs a full scan.
+  if (last >= 32) {
+    if (const auto* index = GetWordIndex(text, revision)) {
+      last = std::min(last, index->words.size());
+      if (first <= last) {
+        const size_t start = index->words[first - 1].offset;
+        const auto& end = index->words[last - 1];
+        out->append(text.substr(start, end.offset + end.length - start));
+      }
+      return;
+    }
+  }
+  // GNU Make keeps whitespace between the selected words, including tabs.
+  WordScanner words(text);
+  size_t start = 0, end = 0, i = 0;
+  for (auto it = words.begin(); it != words.end(); ++it) {
+    if (++i == first)
+      start = it.s;
+    end = it.i;
+    if (i == last)
+      break;
+  }
+  if (i >= first)
+    out->append(text.substr(start, end - start));
+}
+
+size_t Evaluator::WordCount(std::string_view text, uint64_t revision) {
+  if (const auto* index = GetWordIndex(text, revision))
+    return index->words.size();
+  WordScanner words(text);
+  size_t count = 0;
+  for (auto it = words.begin(); it != words.end(); ++it)
+    ++count;
+  return count;
+}
+
 void Evaluator::FilterSimpleVariable(std::string_view pattern,
                                      std::string_view text,
                                      uint64_t revision,
@@ -1445,7 +1588,8 @@ void Evaluator::FilterSimpleVariable(std::string_view pattern,
   // Repeated lookups in large lists often select only one short word. The
   // revision identifies one immutable spelling, even across scope changes or
   // address reuse. The hash only selects a slot; compare the entire pattern.
-  if (!revision || text.size() < 1024 || pattern.size() > 64) {
+  if (!revision || text.size() < 1024 || pattern.empty() ||
+      pattern.size() > 64) {
     Pattern(pattern).FilterWords(text, out, false);
     return;
   }
@@ -1458,7 +1602,9 @@ void Evaluator::FilterSimpleVariable(std::string_view pattern,
     return;
   }
   const size_t start = out->size();
-  Pattern(pattern).FilterWords(text, out, false);
+  auto* index = pattern.front() == '%' ? nullptr : GetWordIndex(text, revision);
+  if (!index || !index->Filter(text, pattern, out))
+    Pattern(pattern).FilterWords(text, out, false);
   if (out->size() - start <= 256) {
     entry.pattern = pattern;
     entry.result.assign(*out, start);

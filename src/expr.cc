@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Allow immediate consumers to read literal text directly.
 // Borrow simple references once recording stops and report their revision.
 // Borrow direct references for immediate use outside incremental replay.
 // Recognize empty literals and expression lists without expanding references.
@@ -102,6 +103,15 @@ class Literal : public Value {
   virtual void Eval(Evaluator* ev, std::string* s) const override {
     ev->CheckStack();
     s->append(s_.begin(), s_.end());
+  }
+
+  std::string_view EvalImmediate(Evaluator* ev,
+                                 std::string*,
+                                 uint64_t* revision) const override {
+    ev->CheckStack();
+    if (revision)
+      *revision = 0;
+    return s_;
   }
 
   virtual bool IsLiteral() const override { return true; }

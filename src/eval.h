@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share bounded word indexes across repeated reads of simple variables.
 // Bound reusable filter results to one evaluator and exact variable revisions.
 // Allow immediate reads to borrow a simple reference after normal lookup.
 // Skip per-expression stack sampling when statistics are disabled.
@@ -221,6 +222,12 @@ class Evaluator {
                             std::string_view text,
                             uint64_t revision,
                             std::string* out);
+  void AppendWordRange(std::string_view text,
+                       uint64_t revision,
+                       size_t first,
+                       size_t last,
+                       std::string* out);
+  size_t WordCount(std::string_view text, uint64_t revision);
   Var* LookupVar(Symbol name);
   // For target specific variables.
   Var* LookupVarInCurrentScope(Symbol name);
@@ -382,6 +389,9 @@ class Evaluator {
     std::string result;
   };
   std::vector<FilterResult> filter_results_;
+  struct WordIndex;
+  WordIndex* GetWordIndex(std::string_view text, uint64_t revision);
+  std::unique_ptr<WordIndex[]> word_indexes_;
 
   std::shared_ptr<const void> replay_lifetime_ = std::make_shared<const int>(0);
   std::unique_ptr<IncrementalEvaluator> incremental_;

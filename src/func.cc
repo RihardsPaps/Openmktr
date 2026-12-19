@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse storage across nested calls and borrow immediately consumed text.
+// Transfer validated command output into the replay queue.
+// Use set membership for large literal filter and filter-out lists.
+// Borrow word-function inputs and reuse indexed simple-variable reads.
 // Pass exact input revisions to the single-pattern filter.
 // Borrow the last argument of filters and substitutions for immediate use.
 // Allocate explicit call arguments together and keep blank bindings stable.
@@ -62,12 +66,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <forward_list>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "command.h"
 #include "eval.h"
@@ -156,7 +160,8 @@ void PatsubstFunc(const std::vector<Value*>& args,
 }
 
 void StripFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
-  const std::string&& str = args[0]->Eval(ev);
+  std::string scratch;
+  const auto str = args[0]->EvalImmediate(ev, &scratch);
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(str)) {
     ww.Write(tok);
@@ -189,7 +194,8 @@ void FindstringFunc(const std::vector<Value*>& args,
                     Evaluator* ev,
                     std::string* s) {
   const std::string&& find = args[0]->Eval(ev);
-  const std::string&& in = args[1]->Eval(ev);
+  std::string scratch;
+  const auto in = args[1]->EvalImmediate(ev, &scratch);
   if (in.find(find) != std::string::npos)
     s->append(find);
 }
@@ -203,6 +209,8 @@ void FilterFunc(const std::vector<Value*>& args,
   uint64_t revision;
   const auto text = args[1]->EvalImmediate(ev, &scratch, &revision);
   std::vector<Pattern> pats;
+  std::unordered_set<std::string_view> literals;
+  const bool large = pat_buf.size() >= 128 && text.size() >= 128;
   for (auto pat : WordScanner(pat_buf)) {
     if (pat.size() == pat_buf.size()) {
       if (exclude)
@@ -211,11 +219,15 @@ void FilterFunc(const std::vector<Value*>& args,
         ev->FilterSimpleVariable(pat, text, revision, s);
       return;
     }
-    pats.emplace_back(pat);
+    if (large && pat.find('%') == std::string_view::npos)
+      literals.insert(pat);
+    else
+      pats.emplace_back(pat);
   }
   WordWriter ww(s);
   for (auto tok : WordScanner(text)) {
     const bool matched =
+        (!literals.empty() && literals.count(tok)) ||
         std::any_of(pats.begin(), pats.end(),
                     [&](const Pattern& pat) { return pat.Match(tok); });
     if (matched != exclude)
@@ -262,14 +274,10 @@ void WordFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     ev->Error("*** first argument to `word' function must be greater than 0.");
   }
 
-  const std::string&& text = args[1]->Eval(ev);
-  for (std::string_view tok : WordScanner(text)) {
-    n--;
-    if (n == 0) {
-      s->append(tok);
-      break;
-    }
-  }
+  std::string scratch;
+  uint64_t revision;
+  const auto text = args[1]->EvalImmediate(ev, &scratch, &revision);
+  ev->AppendWordRange(text, revision, n, n, s);
 }
 
 void WordlistFunc(const std::vector<Value*>& args,
@@ -296,43 +304,31 @@ void WordlistFunc(const std::vector<Value*>& args,
         e_str.c_str()));
   }
 
-  const std::string&& text = args[2]->Eval(ev);
-  int i = 0;
-  WordWriter ww(s);
-  for (std::string_view tok : WordScanner(text)) {
-    if (++i > ei)
-      break;
-    if (si <= i) {
-      ww.Write(tok);
-    }
-  }
+  std::string scratch;
+  uint64_t revision;
+  const auto text = args[2]->EvalImmediate(ev, &scratch, &revision);
+  ev->AppendWordRange(text, revision, si, ei, s);
 }
 
 void WordsFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
-  WordScanner ws(text);
-  size_t n = 0;
-  for (auto iter = ws.begin(); iter != ws.end(); ++iter)
-    ++n;
-  *s += std::to_string(n);
+  std::string scratch;
+  uint64_t revision;
+  const auto text = args[0]->EvalImmediate(ev, &scratch, &revision);
+  *s += std::to_string(ev->WordCount(text, revision));
 }
 
 void FirstwordFunc(const std::vector<Value*>& args,
                    Evaluator* ev,
                    std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
-  WordScanner ws(text);
-  auto begin = ws.begin();
-  if (begin != ws.end()) {
-    s->append(*begin);
-  }
+  std::string scratch;
+  ev->AppendWordRange(args[0]->EvalImmediate(ev, &scratch), 0, 1, 1, s);
 }
 
 void LastwordFunc(const std::vector<Value*>& args,
                   Evaluator* ev,
                   std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
-  s->append(WordScanner(text).Last());
+  std::string scratch;
+  s->append(WordScanner(args[0]->EvalImmediate(ev, &scratch)).Last());
 }
 
 void JoinFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
@@ -408,7 +404,8 @@ void WildcardFunc(const std::vector<Value*>& args,
 }
 
 void DirFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
+  std::string scratch;
+  const auto text = args[0]->EvalImmediate(ev, &scratch);
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(text)) {
     ww.Write(Dirname(tok));
@@ -419,7 +416,8 @@ void DirFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 void NotdirFunc(const std::vector<Value*>& args,
                 Evaluator* ev,
                 std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
+  std::string scratch;
+  const auto text = args[0]->EvalImmediate(ev, &scratch);
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(text)) {
     if (tok == "/") {
@@ -433,7 +431,8 @@ void NotdirFunc(const std::vector<Value*>& args,
 void SuffixFunc(const std::vector<Value*>& args,
                 Evaluator* ev,
                 std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
+  std::string scratch;
+  const auto text = args[0]->EvalImmediate(ev, &scratch);
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(text)) {
     std::string_view suf = GetExt(tok);
@@ -445,7 +444,8 @@ void SuffixFunc(const std::vector<Value*>& args,
 void BasenameFunc(const std::vector<Value*>& args,
                   Evaluator* ev,
                   std::string* s) {
-  const std::string&& text = args[0]->Eval(ev);
+  std::string scratch;
+  const auto text = args[0]->EvalImmediate(ev, &scratch);
   WordWriter ww(s);
   for (std::string_view tok : WordScanner(text)) {
     ww.Write(StripExt(tok));
@@ -455,7 +455,8 @@ void BasenameFunc(const std::vector<Value*>& args,
 template <bool prefix>
 void AffixFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   const std::string affix = args[0]->Eval(ev);
-  const std::string text = args[1]->Eval(ev);
+  std::string scratch;
+  const auto text = args[1]->EvalImmediate(ev, &scratch);
   WordWriter ww(s);
   for (auto word : WordScanner(text)) {
     ww.Write(prefix ? std::string_view(affix) : word);
@@ -505,8 +506,8 @@ void AbspathFunc(const std::vector<Value*>& args,
 }
 
 void IfFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
-  const std::string&& cond = args[0]->Eval(ev);
-  if (cond.empty()) {
+  std::string scratch;
+  if (args[0]->EvalImmediate(ev, &scratch).empty()) {
     if (args.size() > 2)
       args[2]->Eval(ev, s);
   } else {
@@ -880,8 +881,8 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   }
 
   ev->CheckStack();
-  const std::string&& func_name_buf = args[0]->Eval(ev);
-  Symbol func_sym = Intern(TrimSpace(func_name_buf));
+  std::string scratch;
+  Symbol func_sym = Intern(TrimSpace(args[0]->EvalImmediate(ev, &scratch)));
   Var* func = ev->LookupVar(func_sym);
   func->Used(ev, func_sym);
   if (!func->IsDefined()) {
@@ -889,9 +890,8 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     KATI_WARN_LOC(ev->loc(), "*warning*: undefined user function: %s",
                   func_sym.c_str());
   }
-  // Expand all arguments before installing any binding. Keep the explicit
-  // arguments in one allocation. A nested call can need extra blank slots,
-  // which must not invalidate the addresses already installed.
+  // Keep the arguments with the session's global bindings. End insertion
+  // into a deque preserves installed addresses even across recursive calls.
   struct Argument {
     explicit Argument(std::string text)
         : value(std::move(text), VarOrigin::AUTOMATIC, nullptr, Loc()) {}
@@ -899,10 +899,17 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     std::optional<EvaluationLocalBinding> local;
     std::optional<ScopedGlobalVar> global;
   };
-  std::vector<std::optional<Argument>> arguments(args.size() - 1);
-  std::forward_list<Argument> blanks;
+  struct CallScope {
+    std::deque<Argument>& stack = SessionService<std::deque<Argument>>();
+    const size_t base = stack.size();
+    ~CallScope() {
+      while (stack.size() > base)
+        stack.pop_back();
+    }
+  } scope;
+  // Evaluate every argument in the caller's scope before installing any.
   for (size_t i = 1; i < args.size(); ++i)
-    arguments[i - 1].emplace(args[i]->Eval(ev));
+    scope.stack.emplace_back(args[i]->Eval(ev));
 
   // $(0) names the function being called. Forwarding wrappers use it to
   // select another function, and nested calls must restore the outer name.
@@ -917,9 +924,9 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
       Var* v = ev->LookupVar(name);
       if (!v->IsDefined() || v->Origin() != VarOrigin::AUTOMATIC)
         break;
-      blanks.emplace_front("");
+      scope.stack.emplace_back("");
     }
-    Argument& arg = i < args.size() ? *arguments[i - 1] : blanks.front();
+    Argument& arg = scope.stack[scope.base + i - 1];
     arg.local.emplace(ev, name.str(), &arg.value);
     arg.global.emplace(name, &arg.value);
   }
@@ -1678,13 +1685,13 @@ void RememberValidatedShellResult(const std::string& shell,
                                   const std::string& command,
                                   const std::vector<std::string>& environment,
                                   const std::vector<std::string>& unsets,
-                                  const std::string& result,
+                                  std::string result,
                                   int status,
-                                  const std::string& native_packet) {
+                                  std::string native_packet) {
   auto& cache = SessionService<ValidatedShellResults>();
   cache.effects.push_back(
-      {ShellResultKey(shell, shellflag, command, environment, unsets), result,
-       status, native_packet});
+      {ShellResultKey(shell, shellflag, command, environment, unsets),
+       std::move(result), status, std::move(native_packet)});
 }
 
 void RememberValidatedFileEffect(CommandOp op,

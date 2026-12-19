@@ -447,6 +447,29 @@ else:
                 self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                 self.assertNotEqual((root / "bundle").stat().st_mtime_ns, stamps[1])
 
+    def test_parallel_include_bootstrap_seals_full_and_partial_batches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Each generated include gets a recipe and an input manifest.
+            names = [f"part{i}.mk" for i in range(137)]
+            (root / "seed").write_text("ok")
+            (root / "Makefile").write_text(
+                "parts := " + " ".join(names) + "\n"
+                "-include $(parts)\n"
+                "all: $(parts)\n\t@printf '%s' '$(words $(values))' > count\n"
+                "selected = reader\nreader = $(shell cat seed)\n"
+                "$(parts): seed\n\t@printf 'values += %s\\n' '$(call $(selected))' > $@\n")
+            cmd = [str(BINARY), "build", "-j4", "all"]
+            subprocess.run(cmd, cwd=root, check=True, capture_output=True, timeout=30)
+            self.assertEqual((root / "count").read_text(), str(len(names)))
+            manifests = list((root / ".openmktr").glob(".kati-runtime-inputs-*"))
+            self.assertGreaterEqual(len(manifests), len(names))
+            for manifest in manifests:
+                self.assertEqual(manifest.stat().st_mode & 0o777, 0o400, manifest.name)
+            before = [(root / name).stat().st_mtime_ns for name in names]
+            subprocess.run(cmd, cwd=root, check=True, capture_output=True, timeout=30)
+            self.assertEqual([(root / name).stat().st_mtime_ns for name in names], before)
+
     def test_failed_bootstrap_does_not_publish_observed_inputs(self):
         for profile in ("off", "default", "features"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:

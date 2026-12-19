@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Batch independent literal wildcard probes during graph validation.
 // Share bounded filesystem workers with generation publication.
 // Share the bounded stat identity encoding with generation validation.
 // Expose bounded batches for independent filesystem checks.
@@ -133,6 +134,7 @@ class ScopedFileObservations {
   friend ssize_t ObserveReadlink(const char*, char*, size_t);
   friend void InvalidateFileObservations();
   friend uint64_t ActiveFileObservationToken();
+  friend void PrimeLiteralGlobs(const std::vector<const std::string*>&);
   static thread_local FileObservationState* active_;
 };
 // Nonzero only while the active metadata snapshot is valid and no filesystem
@@ -188,6 +190,10 @@ using GlobMap = std::unordered_map<std::string, std::vector<std::string>>;
 // callers commonly pass a token from WordScanner whose storage is followed by
 // more words in the same string.
 const GlobMap::mapped_type& Glob(std::string_view pat);
+
+// Preload only literal existence checks. The caller must still use Glob to
+// consume results in order, including after any intervening shell effects.
+void PrimeLiteralGlobs(const std::vector<const std::string*>& patterns);
 
 const GlobMap& GetAllGlobCache();
 
