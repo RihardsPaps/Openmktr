@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Real widget checks with a private display and disposable configuration."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -259,6 +260,28 @@ class NativeTk(unittest.TestCase):
                             self.assertEqual(request['name'], 'cat/a:0:host')
                         self.assertEqual('compression' in request, action in ('pack', 'gc'))
                         self.assertEqual('idle_seconds' in request, action == 'gc')
+                    workspace.reset_mock()
+                    workspace.return_value = json.dumps(dict(
+                        limit_bytes=0, bytes_before=25, bytes_after=0, minimum_bytes=0,
+                        within_limit=True, busy_packages=[], selected_allocated_bytes=4096,
+                        selected=[dict(name='cat/a', profile='first')], review_id='b' * 64,
+                        profiles=[dict(name='cat/a', profile='first', bytes=25, protected=[])]))
+                    view['workspace_vars']['max_bytes'].set('0')
+                    view['operation']('prune')
+                    wait(lambda: any('DELETE' in w.get('1.0', 'end') for w in descendants(root)
+                                     if w.winfo_class() == 'Text'))
+                    with mock.patch('tkinter.messagebox.askyesno', return_value=False) as confirm:
+                        view['operation']('apply-prune')
+                        self.assertEqual(confirm.call_count, 1)
+                        self.assertEqual(workspace.call_count, 1)
+                    view['workspace_vars']['max_bytes'].set('999')
+                    view['operation']('apply-prune')
+                    self.assertEqual(workspace.call_count, 1)
+                    view['workspace_vars']['max_bytes'].set('0')
+                    with mock.patch('tkinter.messagebox.askyesno', return_value=True):
+                        view['operation']('apply-prune')
+                        wait(lambda: workspace.call_count == 2)
+                    self.assertEqual(workspace.call_args.args[0]['apply_review'], 'b' * 64)
                 except Exception as exc:
                     failure.append(exc)
                 finally:

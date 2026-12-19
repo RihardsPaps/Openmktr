@@ -251,6 +251,93 @@ class ManagerTests(unittest.TestCase):
                 m.workspace({"action": "prune"}, elevate=False)
             self.assertEqual(command.call_count, 1)
 
+    def test_manager_trial_is_disposable_and_records_phase_work(self):
+        import os
+        import shutil
+        repo = Path(__file__).resolve().parents[1]
+        prefix = self.root / 'prefix/bin'
+        prefix.mkdir(parents=True)
+        tool = Path(os.environ.get('OMKTR_BINARY', repo / 'omktr'))
+        shutil.copy(tool, prefix / 'omktr')
+        adapter = prefix / 'omktr-portage'
+        shutil.copy(repo / 'packaging/gentoo/omktr-portage', adapter)
+        helper = prefix / 'omktr-workspace'
+        shutil.copy(repo / 'tools/omktr_workspace.py', helper)
+        for program in (adapter, helper):
+            program.chmod(0o755)
+        source = self.root / 'prepared'
+        source.mkdir()
+        (source / 'Makefile').write_text(
+            'configure:\n\t@echo 7 > cfg\nall: app\napp: cfg\n\t@cp cfg app\n'
+            'test:\n\t@test -e app\ninstall:\n\t@cp app "$(DESTDIR)/app"\n'
+            'uninstall:\n\t@rm "$(DESTDIR)/app"\n')
+        (self.root / 'bashrc').write_text(m.BEGIN + m.END)
+        phases = ['configure=configure', 'compile=all', 'compile=all', 'test=test',
+                  'install=install', 'remove=uninstall']
+        for mode, workspace in (('direct', False), ('ninja', False), ('ninja', True)):
+            report = m.trial(self.backend, 'cat/pkg', {'mode': mode, 'workspace': workspace},
+                             source, phases, adapter)
+            self.assertEqual([p['mode'] for p in report['phases']], ['direct', mode, mode, 'direct', 'direct', 'direct'])
+            self.assertEqual([p['exit'] for p in report['phases']], [0] * len(phases))
+            self.assertEqual(report['phases'][1]['changed_files'], 1)
+            self.assertEqual(report['phases'][2]['changed_files'], 0)
+            self.assertEqual(report['phases'][4]['staged_files'], 1)
+            self.assertEqual(report['phases'][5]['staged_files'], 0)
+            self.assertIn('+cat/pkg ', report['activation'])
+            self.assertIn('-cat/pkg ', report['rollback'])
+            self.assertEqual(bool(report['profile']), workspace)
+            self.assertFalse(report['applied'])
+            self.assertEqual(list(source.iterdir()), [source / 'Makefile'])
+            self.assertFalse((self.root / 'package.env').exists())
+        with self.assertRaises(ValueError):
+            m.trial(self.backend, 'cat/pkg', {}, source, ['compile=-f'], adapter)
+        (source / '.openmktr').mkdir()
+        with self.assertRaises(ValueError):
+            m.trial(self.backend, 'cat/pkg', {}, source, phases, adapter)
+
+    def test_prune_requires_preview_identity_for_manager_apply(self):
+        from unittest import mock
+        args = dict(action='prune', max_bytes='20', idle_seconds=0, name='cat/pkg')
+        with mock.patch.object(m.subprocess, 'run') as command:
+            command.return_value = mock.Mock(stdout='{}', returncode=0)
+            m.workspace(args, elevate=False)
+            self.assertNotIn('--apply', command.call_args.args[0])
+            m.workspace(dict(args, apply_review='a' * 64), elevate=False)
+            self.assertEqual(command.call_args.args[0][-3:], ['--apply', '--review-id', 'a' * 64])
+            for invalid in (dict(apply=True), dict(apply_review=''), dict(max_bytes=-1)):
+                with self.assertRaises(ValueError):
+                    m.workspace(args | invalid, elevate=False)
+
+    def test_prune_screen_requires_explicit_confirmation(self):
+        import json
+        import types
+        from unittest import mock
+        plan = dict(limit_bytes=0, bytes_before=123, bytes_after=0, selected_allocated_bytes=4096,
+                    minimum_bytes=0, within_limit=True, busy_packages=[], review_id='b' * 64,
+                    selected=[dict(name='some/name', profile='first')],
+                    profiles=[dict(name='some/name', profile='first', protected=[], bytes=123)])
+        self.assertIn('DELETE', m.cleanup_preview(plan))
+        for confirm in (b'', b'DELETE'):
+            keys = iter([ord('x'), 10, *([10] if confirm else []), ord('q')])
+            values = iter([b'prune', b'', b'', b'', b'0', confirm])
+            screen = mock.Mock()
+            screen.getmaxyx.return_value = (30, 120)
+            screen.getch.side_effect = lambda: next(keys)
+            screen.getstr.side_effect = lambda *args: next(values)
+            fake = types.SimpleNamespace(KEY_DOWN=258, KEY_UP=259, echo=lambda: None,
+                                         noecho=lambda: None, wrapper=lambda run: run(screen))
+            requests = []
+            def request(value):
+                requests.append(value.copy())
+                return json.dumps(plan)
+            with mock.patch.dict('sys.modules', curses=fake), mock.patch.object(m, 'workspace', side_effect=request):
+                m.tui(self.backend)
+            self.assertNotIn('apply_review', requests[0])
+            self.assertEqual(len(requests), 2 if confirm else 1)
+            if confirm:
+                self.assertEqual(requests[1]['apply_review'], plan['review_id'])
+
+
     def test_workspace_request_validation(self):
         for request in ({'action':'run'}, {'root':'/etc'}, {'command':'bad'}):
             with self.assertRaises(ValueError): m.workspace(request, elevate=False)

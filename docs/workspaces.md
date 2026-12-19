@@ -52,6 +52,63 @@ inside commands. `OMKTR_WORKSPACE_TOOL` identifies the calling Openmktr executab
 `--configure` is an explicit POSIX shell command; commands after `--` are passed
 as an argument vector. Exit statuses and cancellation are forwarded.
 
+## Check tools and measure a build
+
+```sh
+omktr workspace diagnose --mode managed
+omktr workspace run --name my-project --source /sources/project-1.1 --measure
+omktr workspace status --name my-project
+```
+
+`diagnose` reads the running binary's `--version-json`, compares it with
+`omktr` on `PATH`, reports the helper and Python paths, locates Ninja, and
+checks compiler names and job limits. It can identify common compiler wrappers
+without executing the compilers. Select `direct` (the default), `managed` or
+`standalone` to see whether the selected mode needs Ninja. The diagnostic
+itself needs the workspace helper and Python. A binary-only installation can
+still report its own identity with `omktr --version-json`.
+
+`status` shows `last_sync` with copied and retained source counts,
+`selection` with the names of changed configuration fields, and `last_build`
+with success, profile transition, sync, configure and build timings in
+nanoseconds where available. The latter excludes post-build reporting.
+`--measure` works with the default managed build or `-- omktr build` followed
+by goals and an optional `-jN`. It snapshots file metadata, then checks
+changed outputs in the appended Ninja log against `--compdb=-` and
+`--explain --json`. Use it on trusted trees. Make expressions, including
+`$(shell ...)`, can run again during inspection.
+
+`work` counts changed top-level outputs from recognized compiler, simple link
+and other commands. Multiple outputs can share a command. A command inside
+a submake remains opaque. Unchanged or missing logged outputs contribute to
+`uncertain_outputs`. A rotated log or failed inspection can leave
+`measurement_error`. A zero count by itself cannot establish time saved.
+Compare with a matching build using the same flags and source.
+
+### Optional memory budget
+
+```sh
+omktr workspace run --name my-project --measure \
+  --memory-per-job 536870912 --memory-budget 2147483648
+```
+
+This estimates one 512 MiB slot per job with 2 GiB available. The helper
+uses the smaller of that budget and the visible cgroup v2 memory headroom,
+then accounts for CPU affinity and quota. Supply `--memory-budget` if
+`memory.max` is unlimited or unavailable. An inherited jobserver, explicit
+parallelism or custom build options take precedence. A budget below one slot
+still permits a single job. The estimate only sets `-j` on this managed
+invocation. It cannot enforce a memory ceiling or predict a large linker.
+
+`last_build.job_policy` shows which limits applied. On Linux,
+`peak_child_rss_kib` reports the largest child high-water mark, including
+any configuration and measurement helpers. With `--measure`,
+`estimated_ready_wait_ms` sums time from last known input completion to
+logged start across outputs. This includes scheduler overhead and can
+overstate waiting when dependencies are missing from the inspected graph.
+The [experiment notes](workspace-experiments.md) give measured examples and
+instructions for checking graph size, preserved timestamps and recipe reads.
+
 ## Configuration and dependency correctness
 
 Workspace names exclude versions. Separate profiles isolate compiler executable
@@ -221,16 +278,44 @@ omktr workspace prune --max-bytes 10737418240 --idle-seconds 604800
 ```
 
 Use the same `--root` as the builds. The manager also offers a Storage view.
-Storage reports logical regular-file bytes per profile, compressed archive
-bytes and the difference from the original packed file bytes where recorded.
-It skips locked packages and lists them in `busy_packages`. Measurements can
-differ from allocated filesystem blocks and exclude package-level metadata.
+Storage reports logical regular-file bytes per profile, allocated bytes,
+compressed archive bytes and the difference from the original packed data
+where recorded. Allocation counts hard links once per profile and excludes
+directories and symlinks. `protected` groups profiles by reason and reports
+counts and bytes. Categories can overlap. `packable` identifies expanded,
+idle, noncurrent profiles eligible for separate compression. `minimum_bytes`
+is the logical size after removing all eligible archives. Locked packages
+appear in `busy_packages` with unknown size and make the minimum unknown.
 
 `gc` packs idle workspaces. `prune` previews removal from oldest to newest
 until the budget is met or eligible archives run out. Optionally scope
 `storage` or `prune` with `--name PROJECT`. Only idle, packed, noncurrent
 profiles with no active lease or pending synchronization are eligible.
-Add `--apply` to `prune` **only to permanently delete** the selected
-archives and profile metadata. Selection is recalculated and rechecked at
-execution. `within_limit` remains false when protected profiles exceed
-the budget or busy packages prevent a complete inventory.
+Review the `selected` list and copy the returned `review_id`. Repeat the same
+prune command with `--apply --review-id ID` **only to permanently delete**
+the selected archives and profile metadata. The helper locks packages and
+recomputes the selection. A changed inventory or selection invalidates the
+review ID. The original scripted `--apply` form without an ID uses the current
+selection. `within_limit` remains false when protected profiles exceed the
+budget or busy packages prevent a complete inventory.
+
+## Inspect recipe storage in an ordinary managed tree
+
+```sh
+omktr workspace tree-storage --source /path/to/checkout
+```
+
+This reads `.openmktr` in the selected checkout, independently of the
+persistent workspace cache. The report separates regular-file payload bytes,
+allocation, live recipe descriptors and live packs. Review
+`collection.candidate_descriptors` and `collection.candidate_packs`. To
+permanently remove those entries, repeat the same command with
+`--collect-review ID` using `collection.review_id`. Skip collection if you
+keep private copies of old graphs outside the generation store.
+
+Collection requires exclusive access to both the build and generation writer
+locks and a single ordinary, verified graph layout. It marks references from
+every retained generation, including old launchers with active reader leases.
+It removes unreachable descriptors before their sealed packs. Success records
+and unknown regular files stay intact. After an interruption, request a new
+preview. Unsupported layouts and busy locks yield `collection_unavailable`.
