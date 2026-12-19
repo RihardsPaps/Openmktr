@@ -127,3 +127,87 @@ that the clean oracle catches stale outputs:
 ```sh
 python3 tests/incremental_campaign.py
 ```
+
+## Switch checks and performance policy
+
+The [switching guide](../../docs/switching.md) covers repeatable mutations,
+required and optional artifact patterns, the cumulative timing sequence,
+and the local shareable report. In a manifest use `optional_artifacts` for
+patterns that may have no matches. The exact output set is compared even
+when `deterministic` narrows the files checked byte-for-byte. The first
+baseline, the baseline repeat, the changed build and the settled repeat
+must all match their respective reference. Timing supports no-op and
+ordinary edits. Select a case without priming or interruption.
+
+The three CI workflows call `sh validation/incremental/check.sh openmktr-test`
+with the corresponding tested base image. The external image runs
+`gate.py` for both one and four jobs. The reviewed fixture baseline has
+zero extra work. An exit 3 triggers one fresh repeat of the full workload.
+Matching extra actions on the same output, phase, case and mode block
+the gate. A one-off difference is reported as inconclusive. Any correctness
+or infrastructure failure still blocks. The original reports, repeat,
+gate summary and generated tested-scenario matrix are retained together.
+An installed CLI probe also verifies all four comparison statuses and the
+allowlisted report. The portable `python tests/migration.py` checks invalid
+arguments, artifact coverage, timing calculations and status handling.
+
+To replay a particular schedule, use the following in the oracle image.
+
+```sh
+python validation/incremental/parity.py --make gmake --omktr /workspace/omktr \
+  --jobs 4 --case grouped --seed 42 --output /evidence/replay-42
+```
+
+The runner permutes declared independent ready siblings deterministically.
+It records the seed, declaration order, actual actions, command statuses,
+outputs and hashes by mode. Seed order never crosses `.WAIT` or reorders
+a serialized list. Negative and repaired prerequisites, barriers and
+serial controls run alongside the shuffled peers in the unfiltered gate.
+An intentionally broken consumer must reach its expected failure. A compiler
+or launcher error cannot satisfy this check.
+
+On a dedicated performance machine, add `--baseline /path/to/omktr` to
+`python validation/incremental/gate.py --output /evidence/full`. Build the
+two executables with identical toolchains and flags. This invokes the
+existing paired synthetic benchmark for Direct, managed and standalone,
+with seven pairs per scenario, two warmups, alternating order, absolute
+times and bootstrap intervals. Supported timing regressions trigger a fresh
+full run. Only the same confirmed timing regression blocks this optional
+check. A confidence interval spanning zero or an unconfirmed anomaly is
+inconclusive. This experiment is separate from the stricter
+`benchmark_ninja.py --require-no-regression` acceptance policy.
+
+## Pinned upstream release trials
+
+Supply both archives named by the `make` and `sqlite` entries in
+[dependency-campaign.json](../dependency-campaign.json). Use a native
+Chimera oracle image with Python 3.14, Clang, Ninja and GNU Make. Run
+unprivileged, offline, with a new disposable writable evidence directory.
+
+```sh
+python validation/incremental/releases.py --archives /archives \
+  --omktr /workspace/omktr --output /evidence/releases
+```
+
+The runner verifies archive hashes and works on unmodified copies. GNU
+Make 4.4.1 exercises configured recursive builds, a static archive, an
+edited leaf timestamp and generated configuration header. SQLite 3.54.1
+exercises an amalgamation, a public header and a custom compiler command.
+A common Clang file-prefix map removes the absolute checkout from SQLite's
+`__FILE__` strings. Each variant builds at both job counts, repeats, touches
+one leaf and one header in sequence and checks the resulting changed target
+sets and hashes against clean GNU outputs. A tiny Make recipe and SQLite
+query exercise the built and staged-installed executables. These are smoke
+tests. They do not establish a complete upstream test-suite pass.
+
+## Candidate architectures
+
+Binary publication remains restricted to Linux x86_64. Record a request
+for another platform with its architecture, musl version, example workload
+and available native test hardware. When a native AArch64 runner is
+available, build `omktr`, `omktr-static` and the unit binaries there and run
+`python validation/qualify_aarch64.py`. It requires AArch64, checks capsule
+atom and graph tests, verifies both ELF layouts, checks the installed
+helpers and compares compiler output in all three modes. It does not
+publish anything. Keep the actual native test log and candidate hashes
+with the platform request before proposing distribution support.

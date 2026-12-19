@@ -8,11 +8,13 @@ SPDX-License-Identifier: MPL-2.0
 import hashlib
 import importlib.util
 from pathlib import Path
+import os
 import re
 import struct
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -133,6 +135,99 @@ class ReleasePackagingTest(unittest.TestCase):
         (prefix / 'bin/omktr').write_text('existing command')
         self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
         self.assertEqual((prefix / 'bin/omktr').read_text(), 'existing command')
+        second = self.root / 'existing-data'
+        metadata = second / 'share/openmktr/NOTICE'
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text('preserve')
+        self.assertNotEqual(subprocess.run(
+            ['sh', source / 'install.sh', second], capture_output=True).returncode, 0)
+        self.assertEqual(metadata.read_text(), 'preserve')
+
+    def test_archive_metadata_is_deterministic_across_clock_directory_and_order(self):
+        payload = {'bin/omktr': b'binary', 'docs/help': b'documentation'}
+        a = self.root / 'first.tar.gz'
+        b = self.output / 'second.tar.gz'
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH='123456789'):
+            RELEASE.write_archive(a, 'release', payload)
+            time.sleep(1.01)
+            RELEASE.write_archive(b, 'release', dict(reversed(list(payload.items()))))
+        self.assertEqual(hashlib.sha256(a.read_bytes()).digest(), hashlib.sha256(b.read_bytes()).digest())
+        self.assertEqual(int.from_bytes(a.read_bytes()[4:8], 'little'), 123456789)
+        with tarfile.open(a) as archive:
+            self.assertEqual(archive.getnames(), sorted(archive.getnames()))
+            for item in archive:
+                self.assertEqual((item.mtime, item.uid, item.gid), (123456789, 0, 0))
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH='-1'), self.assertRaises(ValueError):
+            RELEASE.write_archive(a, 'release', payload)
+
+    def test_release_payload_has_no_address_randomization(self):
+        archive = self.output / f'openmktr-{VERSION}-linux-x86_64-musl.tar.gz'
+        self.dependencies = 'libc++.so.1 => /lib/libc++.so.1 (0x746bc1)\n'
+        self.package()
+        first = archive.read_bytes()
+        self.dependencies = self.dependencies.replace('746bc1', '998abc')
+        self.package()
+        self.assertEqual(archive.read_bytes(), first)
+
+    def release(self, version):
+        archive = self.output / f'{version}.tar.gz'
+        package = Path(__file__).resolve().parents[1] / "packaging"
+        files = {'install.sh': (package / 'install.sh').read_bytes(),
+                 'install_version.py': (package / 'install_version.py').read_bytes(),
+                 'LICENSE': b'test', 'NOTICE': b'test',
+                 'README.txt': f'Openmktr {version} for Linux\n'.encode()}
+        for executable in ('omktr', 'omktr-compare', 'omktr-workspace'):
+            files['bin/' + executable] = f'{version}-{executable}'.encode()
+        RELEASE.write_archive(archive, version, files)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(self.output, filter='data')
+        return self.output / version
+
+    def test_versioned_install_switch_and_safe_removal(self):
+        old = self.release('v1.0.0')
+        new = self.release('v1.0.1')
+        prefix = self.root / 'user prefix'
+        def run(source, action, *args, success=True):
+            result = subprocess.run(['sh', source / 'install.sh', action, prefix, *args],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+
+        run(old, '--versioned')
+        run(new, '--versioned')
+        run(old, '--remove', 'v1.0.1', success=False)
+        run(old, '--switch', 'v1.0.0')
+        for exe in ('omktr', 'omktr-compare', 'omktr-workspace'):
+            self.assertEqual((prefix / 'bin' / exe).read_text(), f'v1.0.0-{exe}')
+        self.assertTrue((prefix / 'share/openmktr/NOTICE').exists())
+        stray = prefix / 'lib/openmktr/v1.0.1/unknown'
+        stray.write_text('unmanaged data')
+        run(old, '--remove', 'v1.0.1', success=False)
+        self.assertEqual(stray.read_text(), 'unmanaged data')
+        stray.unlink()
+        run(new, '--remove', 'v1.0.1')
+        run(old, '--remove', 'v1.0.0')
+        self.assertFalse((prefix / 'bin/omktr').is_symlink())
+        (prefix / 'bin/omktr').write_text('user')
+        run(old, '--versioned', success=False)
+        self.assertEqual((prefix / 'bin/omktr').read_text(), 'user')
+
+    def test_versioned_interruption_and_incomplete_release_leave_old_install(self):
+        old = self.release('v1.0.0')
+        new = self.release('v1.0.1')
+        spec = importlib.util.spec_from_file_location(
+            "installer", Path(__file__).resolve().parents[1] / "packaging/install_version.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        prefix = self.root / "prefix"
+        installer.manage(prefix, old, 'versioned', None)
+        with patch.object(os, 'replace', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            installer.manage(prefix, new, 'versioned', None)
+        self.assertEqual((prefix / 'bin/omktr').read_text(), 'v1.0.0-omktr')
+        installer.manage(prefix, new, 'switch', 'v1.0.1')
+        (prefix / 'lib/openmktr/v1.0.0/bin/omktr-compare').unlink()
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            installer.manage(prefix, old, 'switch', 'v1.0.0')
+        self.assertEqual((prefix / 'bin/omktr').read_text(), 'v1.0.1-omktr')
 
     def test_static_asset_is_verified_and_checksummed(self):
         portable = self.root / "omktr-static"
@@ -166,6 +261,19 @@ class ReleasePackagingTest(unittest.TestCase):
         (self.root / 'omktr').write_bytes(elf_binary(b'/lib64/ld-linux-x86-64.so.2\0'))
         with self.assertRaisesRegex(ValueError, 'musl loader'):
             self.package()
+
+    def test_arm_trial_does_not_enable_publication(self):
+        arm = bytearray(elf_binary(b'/lib/ld-musl-aarch64.so.1\0'))
+        struct.pack_into('<H', arm, 18, 183)
+        self.assertEqual(RELEASE.musl_interpreter(arm, architecture='aarch64'),
+                         '/lib/ld-musl-aarch64.so.1')
+        with self.assertRaisesRegex(ValueError, 'x86_64'):
+            RELEASE.musl_interpreter(arm)
+        with self.assertRaisesRegex(ValueError, 'program header'):
+            RELEASE.musl_interpreter(arm[:100], architecture='aarch64')
+        with patch.object(RELEASE.platform, 'machine', return_value='aarch64'):
+            with self.assertRaisesRegex(ValueError, 'x86_64'):
+                self.package()
 
     def test_reject_gnu_runtime(self):
         self.dependencies += 'libgcc_s.so.1\n'
