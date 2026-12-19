@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #ifndef GRAPH_IMPORT_H_
 #define GRAPH_IMPORT_H_
+#include <sys/types.h>
 #include <map>
 #include <string>
 #include <string_view>
@@ -31,6 +32,29 @@ struct KbuildDependencyIndex {
   std::string TreeProof() const;
   bool Decode(std::string_view bytes, const std::string& directory = "");
 };
+// Only independent static children are eligible. The parent still validates
+// and merges their manifests in declaration order after every child exits.
+class StaticImportBatch {
+ public:
+  explicit StaticImportBatch(size_t limit) : limit_(limit) {}
+  ~StaticImportBatch();
+  bool Launch(const Command& command,
+              const std::vector<std::string>& args,
+              const std::string& directory,
+              const std::string& gate);
+  bool Wait();
+  struct Child {
+    pid_t pid;
+    int fd;
+    std::string directory;
+  };
+
+ private:
+  bool Reap();
+  size_t limit_;
+  std::vector<Child> children_;
+};
+
 bool StaticImportSources(std::vector<std::string>* files);
 bool ResolveImportedCommandEnvironment(Command* command);
 bool ParseImportCommand(const Command& command, std::vector<std::string>* argv);

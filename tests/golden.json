@@ -474,22 +474,24 @@
   },
   "colon_ws_in_file.mk:test:direct": {
     "files": [],
-    "output": "Makefile:3: target `test' doesn't match the target pattern\nMakefile:3: target `test' doesn't match the target pattern\nMakefile:3: target `test' doesn't match the target pattern\nMakefile:3: *** multiple target patterns.\n",
-    "status": 1
+    "output": "echo a b\na b\necho a:b\na:b\n",
+    "status": 0
   },
   "colon_ws_in_file.mk:test:ninja": {
-    "files": [],
-    "output": "Makefile:3: target `test' doesn't match the target pattern\nMakefile:3: target `test' doesn't match the target pattern\nMakefile:3: target `test' doesn't match the target pattern\nMakefile:3: *** multiple target patterns.\n",
-    "status": 1
+    "files": [
+      ".ninja_log"
+    ],
+    "output": "[1/2] build 'a b'\na b\n[2/2] build 'a:b'\na:b\n",
+    "status": 0
   },
   "colon_ws_in_target.mk:test:direct": {
     "files": [],
-    "output": "Makefile:6: target `b' doesn't match the target pattern\nMakefile:6: *** target pattern contains no '%'.\n",
+    "output": "*** No rule to make target 'a:b', needed by 'a b'.\nkati: Nothing to be done for `test'.\n",
     "status": 1
   },
   "colon_ws_in_target.mk:test:ninja": {
     "files": [],
-    "output": "Makefile:6: target `b' doesn't match the target pattern\nMakefile:6: *** target pattern contains no '%'.\n",
+    "output": "ninja: error: 'a:b', needed by 'a b', missing and no known rule to make it\n",
     "status": 1
   },
   "command_hash.mk:default:direct": {
@@ -2077,15 +2079,16 @@
     "files": [
       "tmp"
     ],
-    "output": "*** No rule to make target 'tmp/test', needed by 'test1'.\nkati: Nothing to be done for `test1'.\n",
-    "status": 1
+    "output": "touch tmp/test#.ext\necho PASS\nPASS\n",
+    "status": 0
   },
   "hash_in_var.mk:test1:ninja": {
     "files": [
+      ".ninja_log",
       "tmp"
     ],
-    "output": "ninja: error: 'tmp/test', needed by 'test1', missing and no known rule to make it\n",
-    "status": 1
+    "output": "[1/2] build 'tmp/test#.ext'\n[2/2] build test1\nPASS\n",
+    "status": 0
   },
   "if.mk:test:direct": {
     "files": [],
@@ -2647,7 +2650,7 @@
     "files": [
       "foo.mk"
     ],
-    "output": "echo  Makefile\nMakefile\ntouch foo.mk\n",
+    "output": "echo Makefile\nMakefile\ntouch foo.mk\n",
     "status": 0
   },
   "makefile_list.mk:test1:ninja": {
@@ -2662,7 +2665,7 @@
     "files": [
       "bar.mk"
     ],
-    "output": "echo  Makefile\nMakefile\ntouch bar.mk\n",
+    "output": "echo Makefile\nMakefile\ntouch bar.mk\n",
     "status": 0
   },
   "makefile_list.mk:test2:ninja": {
@@ -2675,7 +2678,7 @@
   },
   "makefile_list.mk:test3:direct": {
     "files": [],
-    "output": "echo  Makefile\nMakefile\n",
+    "output": "echo Makefile\nMakefile\n",
     "status": 0
   },
   "makefile_list.mk:test3:ninja": {
@@ -3790,9 +3793,11 @@
     "status": 0
   },
   "recipe_var.mk:default:ninja": {
-    "files": [],
-    "output": "ninja: error: ./build.ninja:14: bad $-escape (literal $ must be written as $$)\n\n",
-    "status": 1
+    "files": [
+      ".ninja_log"
+    ],
+    "output": "[1/1] build '$'\n$\n",
+    "status": 0
   },
   "recursive_command_expansion.mk:test:direct": {
     "files": [],

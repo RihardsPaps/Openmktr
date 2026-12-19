@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose opt-in Perfetto build timeline output.
+// Parse inspection policies and familiar trace and timestamp options.
+// Normalize shell and immediate command-line assignments.
 // Parse GNU command aliases, inherited switches and CPU quotas.
 // Track individual graph switches independently of default behavior.
 // Default to the available CPUs while preserving inherited job limits.
@@ -396,15 +399,25 @@ std::vector<std::string> SplitMakeFlags(std::string_view flags) {
 }
 
 static std::string_view StripAssignmentOperator(std::string_view name) {
-  if (!name.empty() &&
-      (name.back() == ':' || name.back() == '+' || name.back() == '?'))
+  if (!name.empty() && name.back() == ':') {
+    for (int i = 0; i < 3 && !name.empty() && name.back() == ':'; ++i)
+      name.remove_suffix(1);
+  } else if (!name.empty() &&
+             (name.back() == '!' || name.back() == '+' || name.back() == '?')) {
     name.remove_suffix(1);
+  }
   return name;
 }
 
 std::string_view CommandLineVariableName(std::string_view assignment) {
   return TrimSpace(
       StripAssignmentOperator(assignment.substr(0, assignment.find('='))));
+}
+
+void Flags::ChangeDirectories() const {
+  for (const char* directory : working_dirs)
+    if (chdir(directory) != 0)
+      ERROR("*** %s: %s", directory, strerror(errno));
 }
 
 static Flags::OutputSync ParseOutputSync(std::string_view value) {
@@ -538,6 +551,14 @@ static int DefaultJobs(int cpus) {
   }
 #endif
   return std::max(1, cpus);
+}
+
+bool Flags::MatchesFile(Symbol path, const std::vector<std::string>& files) {
+  if (files.empty())
+    return false;
+  std::string name = path.str();
+  NormalizeMakePath(&name);
+  return std::find(files.begin(), files.end(), name) != files.end();
 }
 
 std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
@@ -689,6 +710,10 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       const char* next = i + 1 < makeflags_tokens.size()
                              ? makeflags_tokens[i + 1].c_str()
                              : nullptr;
+      if (HasPrefix(tok, "--eval=")) {
+        eval_options.emplace_back(tok.substr(strlen("--eval=")));
+        continue;
+      }
       if (HasPrefix(tok, "--jobserver-auth=")) {
         ninja_jobserver_fifo.clear();
         if (HasPrefix(tok, "--jobserver-auth=fifo:"))
@@ -747,6 +772,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
             break;
           }
           if (tok[j] == 'O') {
+            explicit_output_sync = true;
             output_sync = ParseOutputSync(tok.substr(j + 1));
             break;
           }
@@ -754,8 +780,12 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
             break;
           execution_mode(tok[j]);
         }
-      } else if (HasPrefix(tok, "--output-sync=")) {
-        output_sync = ParseOutputSync(tok.substr(strlen("--output-sync=")));
+      } else if (tok == "--output-sync" || HasPrefix(tok, "--output-sync=")) {
+        explicit_output_sync = true;
+        output_sync =
+            tok == "--output-sync"
+                ? OutputSync::kTarget
+                : ParseOutputSync(tok.substr(strlen("--output-sync=")));
       } else if (long_mode(tok)) {
         continue;
       }
@@ -835,9 +865,52 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
           "  --compdb[=PATH]       Export compile_commands.json\n"
           "  --compare --help      Compare copies with an external GNU Make "
           "oracle\n"
+          "  --eval=TEXT           Evaluate Make syntax before makefiles\n"
+          "  --jobserver-style=fifo  Select FIFO coordination\n"
+          "  --features-json       Report supported features by mode\n"
+          "  --describe [--public]  Explain targets with ## descriptions\n"
+          "  --fresh-scan          Use Clang to scan supported --check-deps "
+          "actions\n"
+          "  --ninja-missingdeps   Cross-check the current Ninja graph during "
+          "audit\n"
+          "  --strict-coverage     Report uncertain or skipped compiler "
+          "actions as incomplete\n"
+          "  --min-coverage=N      Require N percent compiler coverage "
+          "(0..100)\n"
+          "  --compdb-recursive    Inspect literal submakes in trusted trees\n"
+          "  --response-files      Read bounded literal compiler response "
+          "files\n"
+          "  --allow-empty-compdb  Permit replacing an existing database with "
+          "[]\n"
+          "  --trace, --debug=b    Show target decisions while building\n"
+          "  --track-commands      Direct mode rebuilds on compiler command "
+          "changes\n"
           "  --profile             Report build timings\n"
+          "  --timeline=PATH       Write a Perfetto JSON build timeline\n"
           "  -v, --version         Compatibility banner  --version-json  "
           "Product identity");
+      throw BuildExit{0};
+    }
+    if (!strcmp(arg, "--features-json")) {
+      printf("{\"schema\":1,\"make_features\":[");
+      bool first = true;
+      for (auto feature : WordScanner(kMakeFeatures)) {
+        printf("%s\"%.*s\"", first ? "" : ",", SPF(feature));
+        first = false;
+      }
+      puts(
+          "],\"modes\":{\"direct\":{\"question\":true,\"touch\":true,"
+          "\"command_tracking\":true,\"command_tracking_by_default\":false},"
+          "\"managed\":{\"question\":false,"
+          "\"touch\":false,\"command_tracking\":true},"
+          "\"standalone\":{\"command_tracking\":true}},"
+          "\"jobserver_styles\":[\"fifo\"],\"grouped_double_colon\":false,"
+          "\"compatibility_limits\":{\"version\":1,"
+          "\"both\":[\"grouped_double_colon\",\"grouped_peer_secondary_"
+          "expansion\","
+          "\"grouped_peer_wait\",\"pipe_jobserver\"],"
+          "\"ninja\":[\"recipe_eval\",\"remove_intermediates\",\"question\","
+          "\"touch\"]}}");
       throw BuildExit{0};
     }
     if (!strcmp(arg, "--version-json")) {
@@ -874,6 +947,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         }
 
         if (option == 'O') {
+          explicit_output_sync = true;
           output_sync = ParseOutputSync(arg + pos + 1);
           break;
         }
@@ -905,6 +979,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
 
           if (option == 'C') {
             working_dir = value;
+            working_dirs.push_back(working_dir);
           } else if (option == 'f') {
             makefiles.push_back(value);
           } else {
@@ -951,20 +1026,33 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if ((arg[1] && !arg[2] && execution_mode(arg[1])) ||
                long_mode(arg)) {
       continue;
-    } else if (option("-o", &old_file) || option("--old-file", &old_file)) {
-      old_files.emplace_back(TrimLeadingCurdir(old_file));
+    } else if (option("-o", &old_file) || option("--old-file", &old_file) ||
+               option("--assume-old", &old_file)) {
+      old_files.emplace_back(old_file);
+      NormalizeMakePath(&old_files.back());
     } else if (option("-W", &what_if_file) ||
                option("--what-if", &what_if_file) ||
+               option("--assume-new", &what_if_file) ||
                option("--new-file", &what_if_file)) {
-      what_if_files.emplace_back(TrimLeadingCurdir(what_if_file));
+      what_if_files.emplace_back(what_if_file);
+      NormalizeMakePath(&what_if_files.back());
     } else if (!strcmp(arg, "--print-directory")) {
       print_directory = true;
     } else if (!strcmp(arg, "-O") || !strcmp(arg, "--output-sync")) {
+      explicit_output_sync = true;
       output_sync = OutputSync::kTarget;
     } else if (HasPrefix(arg, "--output-sync=")) {
+      explicit_output_sync = true;
       output_sync = ParseOutputSync(arg + strlen("--output-sync="));
     } else if (!strcmp(arg, "-d")) {
       enable_debug = true;
+    } else if (option("--timeline", &timeline_file)) {
+      if (!*timeline_file)
+        ERROR("--timeline requires a nonempty filename");
+      for (int index = first; index <= i; ++index) {
+        diagnostic_arg_indices.push_back(index);
+        timeline_args.push_back(index);
+      }
     } else if (option("--stats_json", &stats_json)) {
       if (!*stats_json)
         ERROR("--stats_json requires a nonempty filename");
@@ -1075,6 +1163,38 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       regen = true;
     } else if (!strcmp(arg, "--regen_debug")) {
       regen_debug = true;
+    } else if (!strcmp(arg, "--describe") || !strcmp(arg, "--public")) {
+      list_targets = true;
+      describe_targets |= !strcmp(arg, "--describe");
+      public_targets |= !strcmp(arg, "--public");
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--allow-empty-compdb") ||
+               !strcmp(arg, "--compdb-recursive") ||
+               !strcmp(arg, "--response-files") ||
+               !strcmp(arg, "--strict-coverage")) {
+      allow_empty_compdb |= !strcmp(arg, "--allow-empty-compdb");
+      recursive_compdb |= !strcmp(arg, "--compdb-recursive");
+      response_files |= !strcmp(arg, "--response-files");
+      strict_coverage |= !strcmp(arg, "--strict-coverage");
+      diagnostic_arg_indices.push_back(i);
+    } else if (HasPrefix(arg, "--min-coverage=")) {
+      const char* digits = arg + strlen("--min-coverage=");
+      if (!*digits || strlen(digits) > 3 ||
+          strspn(digits, "0123456789") != strlen(digits) || atoi(digits) > 100)
+        ERROR("--min-coverage requires a percentage from 0 through 100");
+      minimum_coverage = atoi(digits);
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--fresh-scan")) {
+      fresh_scan = true;
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--ninja-missingdeps")) {
+      ninja_missingdeps = true;
+      diagnostic_arg_indices.push_back(i);
+    } else if (!strcmp(arg, "--track-commands")) {
+      track_commands = true;
+    } else if (!strcmp(arg, "--trace") || !strcmp(arg, "--debug=b")) {
+      trace_commands = true;
+      diagnostic_arg_indices.push_back(i);
     } else if (!strcmp(arg, "--targets") || !strcmp(arg, "--list")) {
       list_targets = true;
       diagnostic_arg_indices.push_back(i);
@@ -1092,7 +1212,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--check-deps")) {
       check_deps = true;
       diagnostic_arg_indices.push_back(i);
-    } else if (!strcmp(arg, "--explain")) {
+    } else if (!strcmp(arg, "--explain") || !strcmp(arg, "--why")) {
       explain = true;
       diagnostic_arg_indices.push_back(i);
     } else if (!strcmp(arg, "--regen_ignoring_kati_binary")) {
@@ -1154,7 +1274,13 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       werror_real_no_cmds = true;
     } else if (option("-C", &working_dir) ||
                option("--directory", &working_dir)) {
-      continue;
+      working_dirs.push_back(working_dir);
+    } else if (option("--eval", &file) || option("-E", &file)) {
+      eval_options.emplace_back(file);
+    } else if (option("--jobserver-style", &file)) {
+      if (strcmp(file, "fifo"))
+        ERROR("Unsupported jobserver style '%s'. Use --jobserver-style=fifo.",
+              file);
     } else if (option("-I", &include_dir) ||
                option("--include-dir", &include_dir) ||
                option("--include", &include_dir)) {
@@ -1255,6 +1381,18 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     ERROR("select one of --targets, --explain, --check-deps or --compdb");
   if (json && !list_targets && !explain && !check_deps)
     ERROR("--json requires --targets, --check-deps or --explain");
+  if ((recursive_compdb || allow_empty_compdb) && !compdb)
+    ERROR("--compdb-recursive and --allow-empty-compdb require --compdb");
+  if ((strict_coverage || minimum_coverage || response_files) && !check_deps &&
+      !compdb)
+    ERROR(
+        "coverage and response file options require --check-deps or --compdb");
+  if (fresh_scan && !check_deps)
+    ERROR("--fresh-scan requires --check-deps");
+  if (ninja_missingdeps && (!check_deps || !generate_ninja))
+    ERROR(
+        "--ninja-missingdeps requires omktr build --check-deps or --ninja "
+        "--check-deps");
   if (check_deps || compdb)
     explain = true;
   if (list_targets)

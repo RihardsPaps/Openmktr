@@ -13,6 +13,7 @@ int CompleteTargets(const char* filename);
 int PrintCompletion(const char* shell);
 void ReserveDiagnosticOutput();
 void PrintTargets(Evaluator* ev);
+int QuerySubmake(const Command& command);
 void SetRegeneration(bool required);
 void InspectNode(const DepNode& node,
                  const char* reason,

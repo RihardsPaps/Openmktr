@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep private bindings and their export attributes local to one target.
 // Keep visibility and diagnostic text only on annotated variables.
 // Invalidate scope revision before fallible mutation bookkeeping.
 // Restore inherited export metadata through scoped dependency traversal.
@@ -127,7 +128,17 @@ class Var : public Evaluable, public SessionAllocated<Var> {
   // This variable was used (either written or read from)
   virtual void Used(Evaluator* ev, const Symbol& sym) const;
 
+  bool Private() const { return private_; }
+  void SetPrivate(bool value = true) {
+    if (private_ != value) {
+      MarkFingerprintChanged();
+      private_ = value;
+    }
+  }
   AssignOp op() const { return assign_op_; }
+  char BindingOperation() const {
+    return static_cast<char>(assign_op_) | (private_ ? 0x40 : 0);
+  }
   void SetAssignOp(AssignOp op) {
     if (assign_op_ != op) {
       MarkFingerprintChanged();
@@ -160,6 +171,7 @@ class Var : public Evaluable, public SessionAllocated<Var> {
   bool deprecated_ : 1;
   bool obsolete_ : 1;
   bool self_referential_ : 1;
+  bool private_ : 1;
 
   struct Diagnostics {
     std::vector<std::string> prefixes;
@@ -383,12 +395,22 @@ class Vars : public SessionAllocated<Vars> {
   }
   const SymbolSet& exported() const { return exported_; }
   const SymbolSet& unexported() const { return unexported_; }
-  void MergeExportStateFrom(const Vars& other) {
+  void MergeExportStateFrom(const Vars& other, bool inheriting = false) {
+    const auto skip = [&](Symbol name) {
+      if (!inheriting)
+        return false;
+      auto binding = other.find(name);
+      return binding != other.end() && binding->second->Private();
+    };
     for (Symbol name : other.exported_) {
+      if (skip(name))
+        continue;
       exported_.insert(name);
       Changed(name);
     }
     for (Symbol name : other.unexported_) {
+      if (skip(name))
+        continue;
       unexported_.insert(name);
       Changed(name);
     }

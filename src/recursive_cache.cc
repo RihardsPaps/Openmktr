@@ -119,7 +119,8 @@ bool SafeFile(const Makefile& file,
   for (const Stmt* stmt : file.stmts()) {
     if (const auto* assign = dynamic_cast<const AssignStmt*>(stmt)) {
       if (!assign->lhs->IsLiteral() || !assign->rhs->IsLiteral() ||
-          assign->directive != AssignDirective::NONE || assign->is_final)
+          assign->directive != AssignDirective::NONE || assign->is_final ||
+          assign->op == AssignOp::SHELL_EQ)
         return false;
       const auto name = assign->lhs->GetLiteralValueUnsafe();
       // Assigning inherited variables can change the exported recipe state.
@@ -171,7 +172,8 @@ void Publish(const std::string& data) {
 RecursiveCache::RecursiveCache(const std::string& arguments) {
   const char* enabled = getenv("OMKTR_RECURSIVE_CACHE");
   if (!enabled || std::string_view(enabled) != "1" || g_flags.make_level < 1 ||
-      g_flags.generate_ninja || g_flags.is_dry_run || g_flags.is_question ||
+      g_flags.generate_ninja || g_flags.track_commands ||
+      g_flags.trace_commands || g_flags.is_dry_run || g_flags.is_question ||
       g_flags.is_touch || g_flags.is_syntax_check_only ||
       g_flags.dump_include_graph || g_flags.dump_variable_assignment_trace ||
       g_flags.dump_kati_stamp || !g_flags.traced_variables_pattern.empty() ||
@@ -180,7 +182,8 @@ RecursiveCache::RecursiveCache(const std::string& arguments) {
       g_flags.warn_suffix_rules || g_flags.warn_real_to_phony ||
       g_flags.warn_phony_looks_real || g_flags.warn_real_no_cmds_or_deps ||
       g_flags.warn_real_no_cmds || !g_flags.old_files.empty() ||
-      !g_flags.what_if_files.empty() || getenv("MAKEFILES"))
+      !g_flags.what_if_files.empty() || !g_flags.eval_options.empty() ||
+      getenv("MAKEFILES"))
     return;
   for (const char* name : g_flags.makefiles)
     if (std::string_view(name) == "-")

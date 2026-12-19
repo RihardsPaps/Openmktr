@@ -3918,14 +3918,17 @@ std::optional<size_t> ResidentSessionCapacityBound(
 std::optional<size_t> WorkerFlagsCapacityBound(const Flags& flags,
                                                size_t limit) {
   CapacityMeter meter{limit};
-  // Pattern internals have no owned-capacity receipt yet.
+  // Pattern internals, invocation-local observers and borrowed option
+  // strings have no owned-capacity receipt for a resident worker.
   if (flags.import_root || flags.import_gate || flags.dump_include_graph ||
       flags.dump_variable_assignment_trace || flags.stats_json ||
+      flags.timeline_file || flags.timeline || flags.compdb ||
       flags.default_pool || flags.ignore_dirty_pattern ||
       flags.no_ignore_dirty_pattern || flags.ignore_optional_include_pattern ||
       flags.ninja_dir || flags.ninja_suffix || flags.working_dir ||
-      !flags.traced_variables_pattern.empty() || !flags.makefiles.empty() ||
-      !flags.cl_vars.empty() || !meter.Add(1, sizeof(Flags) + 4096) ||
+      !flags.working_dirs.empty() || !flags.traced_variables_pattern.empty() ||
+      !flags.makefiles.empty() || !flags.cl_vars.empty() ||
+      !meter.Add(1, sizeof(Flags) + 4096) ||
       !meter.String(flags.ninja_jobserver_fifo) ||
       !meter.String(flags.executable_path) ||
       !meter.String(flags.evaluation_context) ||
@@ -3934,8 +3937,11 @@ std::optional<size_t> WorkerFlagsCapacityBound(const Flags& flags,
       !meter.Strings(flags.old_files) || !meter.Strings(flags.what_if_files) ||
       !meter.Strings(flags.include_dirs) ||
       !meter.Strings(flags.command_line_include_dirs) ||
-      !meter.Strings(flags.writable) ||
+      !meter.Strings(flags.eval_options) || !meter.Strings(flags.writable) ||
+      !meter.Add(flags.timeline_args.capacity(), sizeof(int)) ||
       !meter.Add(flags.diagnostic_arg_indices.capacity(), sizeof(int)) ||
+      !meter.Add(flags.capsule_admission_arg_indices.capacity(), sizeof(int)) ||
+      !meter.Add(flags.working_dirs.capacity(), sizeof(const char*)) ||
       !meter.Add(flags.makefiles.capacity(), sizeof(const char*)) ||
       !meter.Add(flags.targets.capacity(), sizeof(Symbol)) ||
       !meter.Add(flags.cl_vars.capacity(), sizeof(std::string_view)) ||

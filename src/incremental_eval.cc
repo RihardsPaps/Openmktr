@@ -994,7 +994,7 @@ IncrementalEvaluator::FingerprintRef IncrementalEvaluator::Fingerprint(
   }
   fields.defined = value->IsDefined() ? '1' : '0';
   fields.readonly = value->ReadOnly() ? '1' : '0';
-  fields.operation = static_cast<char>(value->op());
+  fields.operation = value->BindingOperation();
   fields.has_target_append = value->TargetAppend() != nullptr;
   if (value->TargetAppend())
     fields.target_append = value->TargetAppend()->IncrementalIdentity();

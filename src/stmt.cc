@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Trace private, shell and escaped assignments.
 // Log typed statements at dispatch only in custom logging builds.
 // Borrow session-owned expressions and drop unused statement text.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -69,10 +70,16 @@ void UndefineStmt::EvalStatement(Evaluator* ev) const {
 
 void AssignStmt::EvalStatement(Evaluator* ev) const {
 #ifndef NOLOG
-  static constexpr const char* ops[] = {"EQ", "COLON_EQ", "PLUS_EQ",
-                                        "QUESTION_EQ"};
-  static constexpr const char* directives[] = {"", "override", "export",
-                                               "override export"};
+  static constexpr const char* ops[] = {
+      "EQ", "COLON_EQ", "PLUS_EQ", "QUESTION_EQ", "SHELL_EQ", "ESCAPED_EQ"};
+  static constexpr const char* directives[] = {"",
+                                               "override",
+                                               "export",
+                                               "override export",
+                                               "private",
+                                               "override private",
+                                               "export private",
+                                               "override export private"};
   LOG("AssignStmt(lhs=%s rhs=%s (%s) opstr=%s dir=%s loc=%s:%d)",
       Value::DebugString(lhs).c_str(), Value::DebugString(rhs).c_str(),
       NoLineBreak(std::string(orig_rhs)).c_str(), ops[static_cast<int>(op)],

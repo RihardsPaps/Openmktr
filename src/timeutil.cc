@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Feed opt-in build timelines from existing monotonic phase instrumentation.
 // Print opt-in wall-clock phase timings with the selected job budget.
 // Avoid reading the phase clock when statistics are disabled.
 // Separate monotonic duration measurements from filesystem wall time.
@@ -27,6 +28,7 @@
 #include "flags.h"
 #include "log.h"
 #include "stats.h"
+#include "timeline.h"
 
 double GetWallTime() {
 #if defined(__linux__)
@@ -50,7 +52,8 @@ double GetMonotonicTime() {
 }
 
 ScopedTimeReporter::ScopedTimeReporter(const char* name)
-    : name_(g_flags.enable_stat_logs || g_flags.stats_json || g_flags.profile
+    : name_(g_flags.enable_stat_logs || g_flags.stats_json || g_flags.profile ||
+                    g_flags.timeline
                 ? name
                 : nullptr),
       start_(name_ ? GetMonotonicTime() : 0) {}
@@ -66,5 +69,7 @@ ScopedTimeReporter::~ScopedTimeReporter() {
             : g_flags.generate_ninja       ? "Ninja"
                                            : "Direct",
             g_flags.num_jobs, name_, elapsed * 1000);
+  if (g_flags.timeline)
+    g_flags.timeline->Phase(name_, start_, elapsed);
   RecordPhaseTime(name_, elapsed);
 }

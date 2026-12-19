@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Exclude private global values from launcher exports.
+// Preserve grouped output completeness and invocation-local timestamp options.
 // Keep forced builds from reusing cleaned intermediate chains.
 // Force scheduled recipes on request even when outputs exist.
 // Discover static recursive fanout after repeated native Ninja builds.
@@ -141,11 +143,13 @@
 // +build ignore
 
 #include "ninja.h"
+#include <fcntl.h>
 #include "generation.h"
 #include "graph_import.h"
 #include "graph_optimization.h"
 #include "import_observer.h"
 #include "regen.h"
+#include "scoped_fd.h"
 
 #ifndef OMKTR_NINJA_EXECUTABLE
 #define OMKTR_NINJA_EXECUTABLE "ninja"
@@ -290,7 +294,8 @@ static bool ParseCompiler(std::string*,
                           std::string*,
                           bool,
                           bool,
-                          CompileAction*);
+                          CompileAction*,
+                          bool driver_only = false);
 
 bool GetDepfileFromCommand(std::string* cmd,
                            std::string* out,
@@ -304,13 +309,20 @@ bool ParseCompileAction(const std::string& command, CompileAction* action) {
   return ParseCompiler(&copy, nullptr, true, false, action);
 }
 
+bool IsCompilerCommand(const std::string& command) {
+  std::string copy = command;
+  CompileAction action;
+  return ParseCompiler(&copy, nullptr, true, false, &action, true);
+}
+
 // Infer only a literal compiler invocation. Shell syntax, response files and
 // unknown wrappers require explicit .KATI_DEPFILE metadata.
 static bool ParseCompiler(std::string* cmd,
                           std::string* out,
                           bool relaxed_flags,
                           bool copy_for_makefile,
-                          CompileAction* action) {
+                          CompileAction* action,
+                          bool driver_only) {
   std::vector<std::string> owned_words;
   std::vector<std::string_view> words;
   if (relaxed_flags) {
@@ -376,16 +388,47 @@ static bool ParseCompiler(std::string* cmd,
   if (words.empty())
     return false;
   size_t compiler = 0;
-  if (Basename(words[0]) == "ccache" || Basename(words[0]) == "sccache")
+  // Inspection can retain wrapper argv verbatim. Do not expand the set
+  // of commands admitted to automatic Ninja depfile inference.
+  if (action) {
+    while (compiler < words.size()) {
+      auto token = words[compiler];
+      auto tool = Basename(token);
+      auto eq = token.find('=');
+      if (tool == "ccache" || tool == "sccache" || tool == "distcc" ||
+          tool == "env" ||
+          (eq != token.npos && eq &&
+           token.substr(0, eq).find_first_not_of(
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+               "_") == token.npos))
+        ++compiler;
+      else
+        break;
+    }
+  } else if (Basename(words[0]) == "ccache" || Basename(words[0]) == "sccache")
     compiler = 1;
   if (compiler >= words.size())
     return false;
-  const std::string_view name = Basename(words[compiler]);
+  std::string_view name = Basename(words[compiler]);
+  if (action) {
+    size_t version = name.rfind('-');
+    if (version != name.npos && version + 1 < name.size() &&
+        name.find_first_not_of("0123456789.", version + 1) == name.npos)
+      name = name.substr(0, version);
+    for (std::string_view suffix :
+         {"-clang", "-clang++", "-gcc", "-g++", "-cc", "-c++"})
+      if (HasSuffix(name, suffix) && name.size() > suffix.size()) {
+        name.remove_prefix(name.size() - suffix.size() + 1);
+        break;
+      }
+  }
   const bool assembler = name == "nasm" || name == "yasm";
   if (!assembler && name != "clang" && name != "clang++" && name != "cc" &&
       name != "c++" && name != "gcc" && name != "g++")
     return false;
 
+  if (driver_only)
+    return true;
   bool compile = false;
   bool dependencies = false;
   std::string_view output;
@@ -401,6 +444,36 @@ static bool ParseCompiler(std::string* cmd,
       depfile = words[i];
     } else if (word == "-MD" || word == "-MMD") {
       dependencies = true;
+    } else if (action && HasPrefix(word, "@") && g_flags.response_files &&
+               word.size() > 1) {
+      // Expand only one bounded regular response file for analysis. Keep
+      // its original spelling in the database for the actual compiler.
+      std::string filename(word.substr(1));
+      ScopedFd fd(open(filename.c_str(),
+                       O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+      struct stat st;
+      if (fd.get() < 0 || fstat(fd.get(), &st) || !S_ISREG(st.st_mode) ||
+          st.st_size > 65536 || st.st_size <= 0)
+        return false;
+      std::string bytes(st.st_size, '\0');
+      if (HANDLE_EINTR(read(fd.get(), bytes.data(), bytes.size())) !=
+              st.st_size ||
+          bytes.find_first_of("@\0", 0, 2) != std::string::npos)
+        return false;
+      std::replace(bytes.begin(), bytes.end(), '\n', ' ');
+      std::replace(bytes.begin(), bytes.end(), '\r', ' ');
+      std::string flattened;
+      for (size_t k = 0; k < words.size(); ++k) {
+        if (k != i && HasPrefix(words[k], "@"))
+          return false;
+        if (k)
+          flattened += ' ';
+        flattened += k == i ? bytes : ShellQuote(std::string(words[k]));
+      }
+      if (!ParseCompiler(&flattened, nullptr, true, false, action))
+        return false;
+      action->arguments = std::move(owned_words);
+      return true;
     } else if (word == "--" || word == "-E" || word == "-S" || word == "-M" ||
                word == "-MM" || HasPrefix(word, "-X") ||
                HasPrefix(word, "-Wp,") || HasPrefix(word, "@")) {
@@ -421,6 +494,9 @@ static bool ParseCompiler(std::string* cmd,
                word == "-include" || word == "-imacros" || word == "-isystem" ||
                word == "-iquote" || word == "-idirafter" ||
                word == "-isysroot" || word == "-target" || word == "-x" ||
+               (action && (word == "--sysroot" || word == "--target" ||
+                           word == "-B" || word == "-include-pch" ||
+                           word == "-resource-dir" || word == "-arch")) ||
                word == "-MT" || word == "-MQ") {
       // Option operands must never be mistaken for dependency flags.
       if (++i == words.size())
@@ -449,6 +525,8 @@ static bool ParseCompiler(std::string* cmd,
       action->depfile = depfile.empty()
                             ? std::string(StripExt(action->output)) + ".d"
                             : std::string(depfile);
+    if (compiler && words.front().find('=') != std::string_view::npos)
+      owned_words.insert(owned_words.begin(), "env");
     action->arguments = std::move(owned_words);
     return true;
   }
@@ -2559,6 +2637,18 @@ class NinjaGenerator {
     ++emission_counters_["rendered"];
   }
 
+  static bool VirtualFile(Symbol path, const std::vector<std::string>& files) {
+    return !files.empty() && Flags::MatchesFile(path, files);
+  }
+
+  static bool ForceInput(const DepNode* node) {
+    return !g_flags.what_if_files.empty() &&
+           std::any_of(node->deps.begin(), node->deps.end(),
+                       [](const NamedDepNode& dep) {
+                         return VirtualFile(dep.first, g_flags.what_if_files);
+                       });
+  }
+
   void RenderNode(const NinjaNode& nn,
                   std::ostream& out,
                   OutputMetadata& output_metadata,
@@ -2567,6 +2657,12 @@ class NinjaGenerator {
     if (node->is_default_target) {
       std::unique_lock<std::mutex> lock(mu_);
       default_target_ = node;
+    }
+    if (VirtualFile(node->output, g_flags.old_files) ||
+        (VirtualFile(node->output, g_flags.what_if_files) &&
+         node->deps.empty() && node->order_onlys.empty())) {
+      out << "build " << EscapeBuildTarget(node->output) << ": phony\n";
+      return;
     }
     auto proxy = imported_proxy_outputs_.find(node->output);
     if (proxy != imported_proxy_outputs_.end()) {
@@ -2872,7 +2968,8 @@ class NinjaGenerator {
       // let it suppress a scheduled compiler recipe in a managed workspace.
       // Keep commands stable before/after first output creation and restore.
       const bool make_freshness_guard =
-          !g_flags.always_make && (recipe_state.empty() || !has_depfile) &&
+          !g_flags.always_make && !ForceInput(node) &&
+          (recipe_state.empty() || !has_depfile) &&
           std::find(node->DoubleColon().has_prerequisites.begin(),
                     node->DoubleColon().has_prerequisites.end(),
                     false) == node->DoubleColon().has_prerequisites.end();
@@ -2885,11 +2982,16 @@ class NinjaGenerator {
         auto operand = [&](std::string_view value, bool quote = false) {
           condition += ' ';
           if (quote)
-            condition += ShellQuote(value);
+            condition += supervise
+                             ? ShellQuote(value)
+                             : EscapeCommandEnvironment(ShellQuote(value));
           else
             condition += value;
           if (supervise && use_pinned_recipes_)
             AppendGraphString(value, &pinned_guard);
+        };
+        auto ignored = [](const NamedDepNode& dep) {
+          return VirtualFile(dep.first, g_flags.old_files);
         };
         if (node->deps.size() <= 8) {
           // Small lists cost less to pass directly than to publish, validate
@@ -2899,16 +3001,20 @@ class NinjaGenerator {
                       ? "--internal-low-resolution-output-current"
                       : "--internal-low-resolution-up-to-date");
           operand(output.str(), true);
-          operand(std::to_string(node->deps.size()));
+          operand(std::to_string(
+              node->deps.size() -
+              std::count_if(node->deps.begin(), node->deps.end(), ignored)));
           operand("0");
           for (const NamedDepNode& dep : node->deps)
-            operand(dep.first.str(), true);
+            if (!ignored(dep))
+              operand(dep.first.str(), true);
         } else {
           std::string inputs;
           AppendGraphString("ninja-inputs-v1", &inputs);
           AppendGraphString(output.str(), &inputs);
           for (const NamedDepNode& dep : node->deps)
-            AppendGraphString(dep.first.str(), &inputs);
+            if (!ignored(dep))
+              AppendGraphString(dep.first.str(), &inputs);
           if (!input_manifest_dir_ready_) {
             if (!EnsureDirectory(GetFilename(".kati-inputs%s")))
               ERROR("cannot create Ninja input manifest directory");
@@ -3050,19 +3156,28 @@ class NinjaGenerator {
             !recipe_state.empty() && intermediate_proof.empty() &&
             consumer_proof.empty() && command_shell == "/bin/sh" &&
             command_shellflag == "-c";
-        if (supervise) {
+        if (node->grouped) {
+          std::string condition = inputs_current(freshness_output);
+          for (Symbol peer : node->implicit_outputs)
+            condition += " && " + inputs_current(peer);
+          cmd_buf = "if " + recipe_unchanged + condition + "; then :; else " +
+                    cmd_buf + "; fi";
+        } else if (supervise) {
           // Zero normal inputs reduces the native check to output existence.
           inputs_current(freshness_output, true);
         } else if (node->deps.empty()) {
-          cmd_buf = "if " + recipe_unchanged + "[ -e " +
-                    ShellQuote(freshness_output.str()) + " ]; then :; else " +
-                    cmd_buf + "; fi";
+          cmd_buf =
+              "if " + recipe_unchanged + "[ -e " +
+              EscapeCommandEnvironment(ShellQuote(freshness_output.str())) +
+              " ]; then :; else " + cmd_buf + "; fi";
         } else {
           // Missing intermediate consumers may still have a reusable proof.
           const std::string exists =
-              consumer_proof.empty()
-                  ? "[ -e " + ShellQuote(freshness_output.str()) + " ] && "
-                  : "";
+              consumer_proof.empty() ? "[ -e " +
+                                           EscapeCommandEnvironment(ShellQuote(
+                                               freshness_output.str())) +
+                                           " ] && "
+                                     : "";
           const auto check = inputs_current(freshness_output);
           cmd_buf = "if " + recipe_unchanged + exists + check +
                     "; then :; else " + cmd_buf + "; fi";
@@ -3092,7 +3207,25 @@ class NinjaGenerator {
 
       const std::string output = ShellQuote(node->output.str());
 
-      if (node->delete_on_error && !node->precious) {
+      if (node->delete_on_error && !node->precious && node->grouped) {
+        // A failed multi-output generator may leave only some peers changed.
+        std::string before, cleanup;
+        size_t index = 0;
+        auto track = [&](Symbol file) {
+          const std::string var = "omktr_peer_" + std::to_string(index++);
+          const auto name = ShellQuote(file.str());
+          before += var + "=$$(" + quoted_binary_ +
+                    " --internal-output-stamp " + name + ") || exit 1; ";
+          cleanup += quoted_binary_ + " --internal-delete-changed-output " +
+                     name + " \"$$" + var + "\"; ";
+        };
+        track(node->output);
+        for (Symbol peer : node->implicit_outputs)
+          track(peer);
+        cmd_buf = before + "( " + cmd_buf +
+                  " ); kati_status=$$?; if [ $$kati_status -ne 0 ]; then " +
+                  cleanup + "fi; exit $$kati_status";
+      } else if (node->delete_on_error && !node->precious) {
         cmd_buf = "( " + cmd_buf +
                   " ); kati_status=$$?; "
                   "if [ $$kati_status -ne 0 ] && [ -e " +
@@ -3236,6 +3369,19 @@ class NinjaGenerator {
         // Keep the native launcher in the shared rule. The edge retains the
         // opaque quoted script and cleanup arguments, so expansion produces
         // exactly the same command as the ordinary emitter.
+        // Repeated cwd and environment setup can dominate a wide graph.
+        // Factor only an exact byte prefix into the rule, keeping Ninja's
+        // expanded command (including quotes and spaces) identical. Pinned
+        // bindings have a separate replacement and must remain intact.
+        if (!helper_prefix.empty() && pinned_command.empty() &&
+            !graph_capsule::Enabled() && !shared_setup_.empty() &&
+            HasPrefix(edge_command, shared_setup_) &&
+            edge_command.size() > shared_setup_.size() &&
+            edge_command.find_first_not_of(" \t", shared_setup_.size()) ==
+                shared_setup_.size()) {
+          helper_prefix += shared_setup_;
+          edge_command.erase(0, shared_setup_.size());
+        }
         cmd_buf = helper_prefix + "$omktr_command";
         if (has_depfile)
           depfile = "$omktr_depfile";
@@ -3451,7 +3597,9 @@ class NinjaGenerator {
         .first->second;
   }
 
-  bool TryImport(const NinjaNode& nn, std::ostream& out) {
+  bool TryImport(const NinjaNode& nn,
+                 std::ostream& out,
+                 StaticImportBatch* batch = nullptr) {
     COLLECT_STATS("recursive import preflight");
     const DepNode& node = *nn.node;
     if (g_flags.is_dry_run || nn.commands.size() != 1 || g_flags.is_touch ||
@@ -3650,8 +3798,9 @@ class NinjaGenerator {
       return stamp_only ? HasPrefix(validation, expected)
                         : validation == expected;
     };
+    const bool prepared = !batch && prepared_children_.count(directory);
     const bool cache_fresh =
-        access(graph_path.c_str(), R_OK) == 0 &&
+        !prepared && access(graph_path.c_str(), R_OK) == 0 &&
         access((directory + "/env.sh").c_str(), R_OK) == 0 &&
         access((directory + "/ninja.sh").c_str(), R_OK) == 0 &&
         load_manifest(false);
@@ -3712,11 +3861,21 @@ class NinjaGenerator {
     if ((runtime_environment && !prerequisites_ready) ||
         (dynamic_import && !allow_dynamic && !runtime_environment))
       return false;
+    if (batch) {
+      // No graph-wide state is published on the discovery pass. Leave
+      // dynamic and observed commands on the ordinary synchronous path.
+      if (!generated_graph || runtime_environment || dynamic_import ||
+          allow_dynamic)
+        return true;
+      if (!batch->Launch(import_command, arguments, directory, gate))
+        return false;
+      prepared_children_.insert(directory);
+      return true;
+    }
     if (generated_graph) {
-      const int import_status =
+      if (!prepared &&
           GenerateImportedGraph(import_command, arguments, directory, gate,
-                                dynamic_import, allow_dynamic);
-      if (import_status != 0)
+                                dynamic_import, allow_dynamic) != 0)
         return false;
       import_source_identities_.clear();
       if (!load_manifest(true))
@@ -3964,7 +4123,7 @@ class NinjaGenerator {
     return true;
   }
 
-  bool RepeatedStaticFanout() {
+  bool RepeatedStaticFanout(bool forced) {
     // Discovery launches a generator for every child. Reserve that cost for
     // repeated native builds of independent, always-run directory targets.
     constexpr size_t kMinimumChildren = 8;
@@ -3993,7 +4152,7 @@ class NinjaGenerator {
       AppendGraphString(nn.commands.front().display_cmd, &key);
     }
     return children.size() >= kMinimumChildren &&
-           WarmRecursiveFanout(generation_id_, GraphDigest(key));
+           (forced || WarmRecursiveFanout(generation_id_, GraphDigest(key)));
   }
 
   void PrepareImports() {
@@ -4013,8 +4172,26 @@ class NinjaGenerator {
             command->op == CommandOp::WRITE || command->op == CommandOp::APPEND)
           return;
     }
-    if (!forced && !RepeatedStaticFanout())
+    const bool static_fanout = RepeatedStaticFanout(forced);
+    if (!forced && !static_fanout)
       return;
+    if (static_fanout && g_flags.num_jobs > 1 && !g_flags.import_root &&
+        g_flags.ninja_jobserver_fifo.empty() &&
+        !getenv("KATI_JOBSERVER_FIFO") && !kbuild_dependencies_.complete) {
+      ScopedTimeReporter discovery("static recursive discovery");
+      StaticImportBatch batch(std::min(8, g_flags.num_jobs));
+      std::ostringstream unused;
+      for (const auto& nn : nodes_) {
+        if (nn.commands.empty())
+          continue;
+        if (!TryImport(nn, unused, &batch))
+          return;
+      }
+      if (!batch.Wait())
+        return;
+      import_directories_.clear();
+      import_source_identities_.clear();
+    }
     for (const NinjaNode& nn : nodes_) {
       bool recursive = false;
       for (const Command& command : nn.commands)
@@ -4325,7 +4502,8 @@ class NinjaGenerator {
       }
     }
     out << ": " << rule_name;
-    if (node->is_phony || (g_flags.always_make && rule_name != "phony")) {
+    if (node->is_phony || ForceInput(node) ||
+        (g_flags.always_make && rule_name != "phony")) {
       out << ' ' << EscapeBuildTarget(EmissionIntern("_kati_always_build_"));
     }
     // Normal phony prerequisites must continue to invalidate their consumers.
@@ -4492,7 +4670,10 @@ class NinjaGenerator {
     size_t emitted_small_size = 0;
     std::unordered_set<Symbol> emitted_large;
     for (const auto& edge : node->deps) {
-      if (IsCycleEdge(node->output, edge.first) ||
+      if (VirtualFile(edge.first, g_flags.old_files) ||
+          (VirtualFile(edge.first, g_flags.what_if_files) &&
+           !edge.second->has_rule) ||
+          IsCycleEdge(node->output, edge.first) ||
           IsExistingDirectoryAlias(edge.first))
         continue;
       auto group = source_dependency_groups_.find(edge.first);
@@ -4984,7 +5165,7 @@ class NinjaGenerator {
 
       emitted_exports.insert(symbol.str());
 
-      if (is_exported) {
+      if (is_exported && !symbol.PeekGlobalVar()->Private()) {
         if (DeferMakeExport(ev_, symbol))
           continue;
         std::string val = ev_->EvalVar(symbol);
@@ -5063,6 +5244,8 @@ class NinjaGenerator {
     const auto quoted_environment = ShellQuote(environment_path);
     environment_prefix_ = "if [ -r " + quoted_environment + " ]; then . " +
                           quoted_environment + "; fi; ";
+    shared_setup_ = ShellQuote(working_prefix_ + environment_prefix_);
+    shared_setup_.pop_back();  // Closing quote lives in the per-edge suffix.
     MakefileCacheManager::Get().AddGeneratedGraphDep(env_snapshot_);
 
     const std::string launcher_filename = GetNinjaShellScriptFilename();
@@ -5372,7 +5555,7 @@ class NinjaGenerator {
   std::unordered_set<std::string> recipe_state_paths_;
   std::unordered_set<std::string> ninja_depfiles_;
   std::unordered_set<std::string> imported_outputs_;
-  std::unordered_set<std::string> import_directories_;
+  std::unordered_set<std::string> import_directories_, prepared_children_;
   SymbolSet imported_phony_aliases_;
   std::vector<Symbol> recursive_source_inputs_;
   KbuildDependencyIndex kbuild_dependencies_;
@@ -5390,7 +5573,7 @@ class NinjaGenerator {
   std::vector<std::string> import_inputs_;
   std::vector<std::string> import_artifacts_;
   std::string workspace_recipe_dir_;
-  std::string workspace_environment_;
+  std::string workspace_environment_, shared_setup_;
   std::string env_snapshot_, env_bytes_, launch_environment_id_;
   std::string generation_id_;
   std::string pinned_recipes_;

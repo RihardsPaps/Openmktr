@@ -1,13 +1,15 @@
 // FORK MODIFICATION NOTICE (2026)
-// Copy wordlist ranges as one span, preserving internal separators.
-// Index frequently searched word lists by position and literal prefix.
-// Reuse small filter results only after evaluating both arguments normally.
-// Keep diagnostics and usage tracking when borrowing a simple variable.
-// Query the evaluating thread's stack bounds only for stack diagnostics.
-// Reuse prerequisite symbols for matching dependency declarations.
-// Preserve empty append semantics in command-line and target-specific scopes.
-// Intern ordinary rule targets directly from their expanded text.
-// Reuse precedence checks and defer trace work until requested.
+// Choose goals during evaluation and load ordered MAKEFILES before normal
+// files. Recognize explicit grouped target separators. Evaluate shell and
+// escaped assignments and retain their recursive flavor. Copy wordlist ranges
+// as one span, preserving internal separators. Index frequently searched word
+// lists by position and literal prefix. Reuse small filter results only after
+// evaluating both arguments normally. Keep diagnostics and usage tracking when
+// borrowing a simple variable. Query the evaluating thread's stack bounds only
+// for stack diagnostics. Reuse prerequisite symbols for matching dependency
+// declarations. Preserve empty append semantics in command-line and
+// target-specific scopes. Intern ordinary rule targets directly from their
+// expanded text. Reuse precedence checks and defer trace work until requested.
 // Remove unused statement logging and share inherited append construction.
 // Share variable evaluation and preserve the legacy validation slot.
 // Share rule comment scanning and borrow input while parsing.
@@ -77,6 +79,7 @@ struct UndefinedVariables {
 #include "file.h"
 #include "file_cache.h"
 #include "fileutil.h"
+#include "func.h"
 #include "graph_optimization.h"
 #include "observation.h"
 #include "parser.h"
@@ -437,15 +440,40 @@ Var* Evaluator::EvalRHS(Symbol lhs,
   if (*needs_assign) {
     if (op == AssignOp::COLON_EQ)
       result = new SimpleVar(EvalOperand(rhs_v), origin, frame, loc_);
-    else
+    else if (op == AssignOp::SHELL_EQ || op == AssignOp::ESCAPED_EQ) {
+      // Both forms expand immediately but store a recursive variable. Shell
+      // output can contain unexpanded references. The :::= operator quotes
+      // dollars, so its already-expanded value is a literal on future reads.
+      std::string value;
+      if (op == AssignOp::SHELL_EQ) {
+        GetFuncInfo("shell")->func({rhs_v}, this, &value);
+        orig_rhs = Intern(value).str();
+        Loc loc = loc_;
+        rhs_v = ParseExpr(&loc, orig_rhs, ParseExprOpt::ARGV);
+      } else {
+        value = EvalOperand(rhs_v);
+        rhs_v = Value::NewLiteral(Intern(value).str());
+        std::string escaped;
+        for (char c : value) {
+          if (c == '$')
+            escaped.push_back('$');
+          escaped.push_back(c);
+        }
+        orig_rhs = Intern(escaped).str();
+      }
       result = new RecursiveVar(rhs_v, origin, frame, loc_, orig_rhs);
+      result->SetAssignOp(op);
+    } else {
+      result = new RecursiveVar(rhs_v, origin, frame, loc_, orig_rhs);
+    }
   } else if (op == AssignOp::PLUS_EQ) {
     if (prev->ReadOnly())
       Error(StringPrintf("*** cannot assign to readonly variable: %s",
                          lhs.c_str()));
     prev->AppendVar(this, rhs_v);
     // Propagate inherited command-line appends through recursive MAKEFLAGS.
-    if (is_commandline_) {
+    if (is_commandline_ || prev->op() == AssignOp::ESCAPED_EQ ||
+        prev->op() == AssignOp::SHELL_EQ) {
       if (auto* recursive = dynamic_cast<RecursiveVar*>(prev);
           recursive && !orig_rhs.empty()) {
         std::string text(recursive->String());
@@ -454,7 +482,8 @@ Var* Evaluator::EvalRHS(Symbol lhs,
         text.append(orig_rhs);
         recursive->SetOriginal(Intern(text).str());
       }
-      prev->SetOrigin(VarOrigin::COMMAND_LINE);
+      if (is_commandline_)
+        prev->SetOrigin(VarOrigin::COMMAND_LINE);
     }
   }
   prev->Used(this, lhs);
@@ -488,6 +517,10 @@ void Evaluator::EvalUndefine(const UndefineStmt* stmt) {
   }
   incremental_->StateWrite("undefine", "global", sym.str(), "");
   if (!sym.PeekGlobalVar()->IsDefined()) {
+    if (sym.str() == ".DEFAULT_GOAL")
+      seeking_goal_ = true;
+    if (sym.str() == ".RECIPEPREFIX")
+      recipe_prefix_ = '\t';
     exports_.erase(sym);
     cancelled_inherited_exports_.insert(sym);
     incremental_->StateWrite("cancel-inherited-export", "global", sym.str(),
@@ -539,9 +572,24 @@ void Evaluator::EvalAssign(const AssignStmt* stmt) {
     }
     // Assignment precedence can retain an automatic/override binding and
     // discard the proposed value. Observe and annotate the surviving object.
+    Var* assigned = var;
     var = lhs.PeekGlobalVar();
+    if (assigned == var &&
+        (directives & static_cast<int>(AssignDirective::PRIVATE))) {
+      var->SetPrivate();
+      has_private_ = true;
+    }
+  } else if (stmt->op == AssignOp::PLUS_EQ &&
+             (directives & static_cast<int>(AssignDirective::PRIVATE)) &&
+             var->Origin() != VarOrigin::COMMAND_LINE) {
+    var->SetPrivate();
+    has_private_ = true;
   }
 
+  if (lhs.str() == ".DEFAULT_GOAL")
+    seeking_goal_ = var->String().empty();
+  if (lhs.str() == ".RECIPEPREFIX")
+    recipe_prefix_ = var->String().empty() ? '\t' : var->String().front();
   // A recursive VPATH may refer to a variable assigned later in the file.
   // Refresh it after makefile evaluation, before dependency analysis.
 
@@ -560,12 +608,14 @@ static std::string_view ParseRuleTargets(const Loc& loc,
                                          const std::string_view& before_term,
                                          const Rule* previous,
                                          std::vector<Symbol>* targets,
-                                         bool* is_pattern_rule) {
-  size_t pos = before_term.find(':');
+                                         bool* is_pattern_rule,
+                                         bool* grouped) {
+  size_t pos = Rule::RuleColon(before_term);
   if (pos == std::string::npos) {
     ERROR_LOC(loc, "*** missing separator.");
   }
-  std::string_view targets_string = before_term.substr(0, pos);
+  *grouped = pos && before_term[pos - 1] == '&';
+  std::string_view targets_string = before_term.substr(0, pos - *grouped);
   size_t pattern_rule_count = 0;
   std::string scratch;
   // Dependency generators frequently repeat the preceding prerequisite
@@ -573,7 +623,7 @@ static std::string_view ParseRuleTargets(const Loc& loc,
   // Replay needs the original ordered Intern observations.
   const bool reuse = previous && !previous->secondary_expansion &&
                      !g_flags.generate_ninja && !ObservationLog::Active();
-  for (auto const& word : WordScanner(targets_string)) {
+  auto add_target = [&](std::string_view word) {
     const size_t i = targets->size();
     if (reuse && i < previous->inputs.size() &&
         word == previous->inputs[i].str()) {
@@ -584,6 +634,13 @@ static std::string_view ParseRuleTargets(const Loc& loc,
     if (Rule::IsPatternRule(targets->back().str())) {
       ++pattern_rule_count;
     }
+  };
+  if (targets_string.find('\\') != targets_string.npos) {
+    for (const std::string& word : Rule::QuotedPaths(targets_string))
+      add_target(word);
+  } else {
+    for (auto word : WordScanner(targets_string))
+      add_target(word);
   }
   // A target-specific variable assignment may legally mix ordinary targets
   // and pattern targets.  Only classify the rule as a pattern rule when all
@@ -634,7 +691,8 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
   std::string_view rhs_string;
   AssignOp assign_op;
   std::string_view assign_text = after_targets;
-  bool is_override = HasPrefix(TrimLeftSpace(assign_text), "override ");
+  bool is_override = false;
+  bool is_private = false;
 
   ParseAssignStatement(assign_text, separator_pos, &var_name, &rhs_string,
                        &assign_op);
@@ -646,7 +704,13 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
   bool is_export = false;
   bool is_unexport = false;
   for (;;) {
-    if (HasPrefix(var_name, "export ")) {
+    if (HasPrefix(var_name, "private ")) {
+      is_private = true;
+      var_name = TrimSpace(var_name.substr(8));
+    } else if (HasPrefix(var_name, "override ")) {
+      is_override = true;
+      var_name = TrimSpace(var_name.substr(9));
+    } else if (HasPrefix(var_name, "export ")) {
       is_export = true;
       var_name = TrimSpace(var_name.substr(7));
     } else if (HasPrefix(var_name, "unexport ")) {
@@ -745,6 +809,13 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
                              var_name));
         }
       }
+      if (is_private && (needs_assign || assign_op == AssignOp::PLUS_EQ)) {
+        auto local = target_scope->find(var_sym);
+        if (local != target_scope->end()) {
+          local->second->SetPrivate();
+          has_private_ = true;
+        }
+      }
       if (is_final) {
         rhs_var->SetReadOnly();
       }
@@ -796,12 +867,12 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   }
 
   std::vector<Symbol> targets;
-  bool is_pattern_rule;
-  std::string_view after_targets =
-      ParseRuleTargets(loc_, before_term, previous, &targets, &is_pattern_rule);
+  bool is_pattern_rule, grouped;
+  std::string_view after_targets = ParseRuleTargets(
+      loc_, before_term, previous, &targets, &is_pattern_rule, &grouped);
 
-  // An '=' in a comment must not introduce a target-specific assignment.
-  after_targets = StripRuleComment(after_targets);
+  // Comments were removed by the parser. A hash still present here came
+  // from an escaped character or a variable and belongs to the path.
 
   // An empty prerequisite list is valid (for example, "target:"). Reading
   // element zero before checking the view's length is undefined behavior and
@@ -849,6 +920,9 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
 
   Rule* rule = new Rule();
   rule->loc = loc_;
+  if (grouped && is_double_colon)
+    Error("*** grouped double-colon rules (&::) are unsupported");
+  rule->is_grouped = grouped;
   rule->is_double_colon = is_double_colon;
   if (is_pattern_rule) {
     rule->output_patterns.swap(targets);
@@ -899,10 +973,55 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
       break;
   }
 
+  if (!is_bootstrap_ &&
+      (seeking_goal_ ||
+       (!rule->outputs.empty() && rule->outputs[0].str() == ".SUFFIXES")))
+    ConsiderDefaultGoal(*rule);
   rules_.push_back(rule);
   last_rule_ = rule;
   if (incremental_->RecordingStatement())
     incremental_->StateWrite("rule", "global", "", RuleStateRecord(*rule));
+}
+
+// Make exposes the inferred goal while it reads subsequent declarations.
+// Keep it in the ordinary variable table so an explicit reset resumes the
+// search at the next eligible declaration, including one in an included file.
+void Evaluator::ConsiderDefaultGoal(const Rule& rule) {
+  for (Symbol output : rule.outputs) {
+    const std::string_view name(output.str());
+    if (name == ".SUFFIXES") {
+      if (rule.inputs.empty())
+        goal_suffixes_.clear();
+      else
+        goal_suffixes_.insert(goal_suffixes_.end(), rule.inputs.begin(),
+                              rule.inputs.end());
+    }
+    if (preloading_ || !seeking_goal_ || name.empty() ||
+        (name.front() == '.' && name.find('/') == name.npos) ||
+        Rule::IsPatternRule(name))
+      continue;
+    // A user may register suffixes without a leading dot.
+    bool suffix_rule = false;
+    for (Symbol first : goal_suffixes_) {
+      if (!HasPrefix(name, first.str()))
+        continue;
+      auto rest = name.substr(first.str().size());
+      if (rest.empty() ||
+          std::any_of(goal_suffixes_.begin(), goal_suffixes_.end(),
+                      [&](Symbol second) { return rest == second.str(); })) {
+        suffix_rule = true;
+        break;
+      }
+    }
+    if (suffix_rule)
+      continue;
+    const Symbol goal = Intern(".DEFAULT_GOAL");
+    goal.SetGlobalVar(
+        new SimpleVar(output.str(), VarOrigin::FILE, CurrentFrame(), loc_));
+    seeking_goal_ = false;
+    incremental_->StateWriteVar("global", goal.str(), goal.PeekGlobalVar());
+    break;
+  }
 }
 
 void Evaluator::EvalCommand(const CommandStmt* stmt) {
@@ -936,7 +1055,7 @@ void Evaluator::EvalCommand(const CommandStmt* stmt) {
         stmt->expr->IncrementalIdentity());
 }
 
-void Evaluator::EvalIf(const IfStmt* stmt) {
+bool Evaluator::EvalCondition(const IfStmt* stmt) {
   loc_ = stmt->loc();
   Rule* enclosing_rule = last_rule_;
 
@@ -974,9 +1093,20 @@ void Evaluator::EvalIf(const IfStmt* stmt) {
   // last_rule_. Restore the rule before evaluating the selected branch so
   // recipes after the conditional still attach to it.
   last_rule_ = enclosing_rule;
+  return is_true;
+}
 
-  for (Stmt* child : is_true ? stmt->true_stmts : stmt->false_stmts)
+void Evaluator::EvalIf(const IfStmt* stmt) {
+  for (Stmt* child :
+       EvalCondition(stmt) ? stmt->true_stmts : stmt->false_stmts) {
+    if (recipe_prefix_ != '\t' && !stmt->file_text.empty()) {
+      // An include inside this selected arm changed how its remaining
+      // statements are tokenized. Do not evaluate its condition twice.
+      EvalConditionalTail(stmt->file_text, child->loc(), this);
+      return;
+    }
     child->Eval(this);
+  }
 }
 
 void Evaluator::DoInclude(const std::string& fname) {
@@ -995,8 +1125,7 @@ void Evaluator::DoInclude(const std::string& fname) {
   if (incremental_->RecordingStatement())
     incremental_->StateWrite("include", "global", fname,
                              GetFileIdentity(fname));
-  for (Stmt* stmt : mk.stmts())
-    stmt->Eval(this);
+  EvalMakefile(mk, this);
 
   for (auto& mk : profiled_files_) {
     ssr.MarkInteresting(mk);
@@ -1004,12 +1133,34 @@ void Evaluator::DoInclude(const std::string& fname) {
   profiled_files_.clear();
 }
 
+void Evaluator::EvalPreloads() {
+  const Symbol name = Intern("MAKEFILES");
+  Var* value = LookupVar(name);
+  if (!value->IsDefined()) {
+    name.SetGlobalVar(new SimpleVar(VarOrigin::DEFAULT, CurrentFrame(), Loc()));
+    return;
+  }
+  const auto names = value->Eval(this);
+  if (names.empty())
+    return;
+  // Reuse ordinary optional include processing for search directories,
+  // missing-input observations and generated-file restarts. Ignore implicit
+  // default goals throughout the preloaded include tree.
+  IncludeStmt preload;
+  preload.set_loc(Loc("*MAKEFILES*", 0));
+  preload.expr = Value::NewLiteral(Intern(names).str());
+  preload.should_exist = false;
+  preloading_ = true;
+  EvalInclude(&preload);
+  preloading_ = false;
+}
+
 void Evaluator::EvalInclude(const IncludeStmt* stmt) {
   loc_ = stmt->loc();
   last_rule_ = NULL;
 
   const std::string&& pats = EvalOperand(stmt->expr);
-  for (std::string_view pat : WordScanner(pats)) {
+  auto include = [&](std::string_view pat) {
     std::vector<std::string> files = Glob(pat);
     if (files.empty() && !pat.empty() && pat.front() != '/' &&
         pat.find_first_of("?*[\\") == std::string_view::npos) {
@@ -1029,7 +1180,7 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
       // produce the file; it must not suppress the remake itself.  This is
       // required for generated metadata such as FFmpeg's *.version files.
       missing_includes_.push_back({std::string(pat), stmt->loc()});
-      continue;
+      return;
     }
 
     for (const std::string& fname : files) {
@@ -1061,6 +1212,13 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
       active_include_files_.pop_back();
       include_stack_.pop_back();
     }
+  };
+  if (pats.find('\\') != pats.npos) {
+    for (const auto& pattern : Rule::QuotedPaths(pats))
+      include(pattern);
+  } else {
+    for (auto pattern : WordScanner(pats))
+      include(pattern);
   }
 }
 
@@ -1401,15 +1559,15 @@ void Evaluator::SetExport(Symbol sym, bool exported) {
 
 Var* Evaluator::LookupVarGlobal(Symbol name) {
   Var* v = name.GetGlobalVar();
+  if (restarted_ && name.str() == "MAKE_RESTARTS")
+    MakefileCacheManager::Get().RequireEvaluation();
+  if (v->Private() && (current_scope_ || IsEvaluatingCommand()))
+    v = Var::Undefined();
   if (incremental_->RecordingStatement())
     incremental_->StateRead(name.str(), v, 'g', true);
   if (v->IsDefined())
     return v;
-  const bool first_use = !used_undefined_vars_.exists(name);
   used_undefined_vars_.insert(name);
-  if (first_use && g_flags.warn_undefined_variables) {
-    WARN_LOC(loc(), "warning: undefined variable '%s'", name.c_str());
-  }
   return v;
 }
 
@@ -1483,6 +1641,10 @@ std::string_view Evaluator::EvalReference(Symbol name,
                                           std::string* out,
                                           uint64_t* borrowed_revision) {
   Var* var = LookupVar(name);
+  // Internal probes for bootstrap defaults and absent optional inputs are
+  // not Makefile references. Keep their observations for regeneration.
+  if (g_flags.warn_undefined_variables && !is_bootstrap_ && !var->IsDefined())
+    WARN_LOC(loc(), "warning: undefined variable '%s'", name.c_str());
   const size_t index = name.val();
   if (index >= symbols_for_eval_.size())
     symbols_for_eval_.resize(index + 1);
@@ -1656,8 +1818,11 @@ Var* Evaluator::PeekVar(Symbol name) {
   if (recipe_reads_)
     recipe_reads_->insert(name);
   Var* result = current_scope_ ? current_scope_->Peek(name) : nullptr;
-  if (!result || !result->IsDefined())
+  if (!result || !result->IsDefined()) {
     result = name.PeekGlobalVar();
+    if (result->Private() && (current_scope_ || IsEvaluatingCommand()))
+      result = Var::Undefined();
+  }
 
   if (incremental_->RecordingStatement())
     incremental_->StateRead(name.str(), result, 'v', false);

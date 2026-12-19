@@ -1,5 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
-// Apply command-line error policy to all resolved rules.
+// Restore private target bindings before walking prerequisite scopes.
+// Resolve explicit groups, retained intermediates and scoped hidden
+// prerequisites. Apply command-line error policy to all resolved rules.
 // Compress unbranched literal prefixes in the implicit rule trie.
 // Check inherited binding coverage once per large target scope revision.
 // Avoid unused direct leaf scopes and literal second-pass work.
@@ -618,6 +620,7 @@ struct RuleMerger {
     bool secondary = pattern_rule && pattern_rule->secondary_expansion;
     if (const Rule* recipe = primary_rule ? primary_rule : pattern_rule) {
       secondary |= recipe->secondary_expansion;
+      n->grouped = recipe->is_grouped;
       FillDepNodeFromRule(output, recipe, n);
       if (pattern_rule && pattern_rule->output_patterns.size() == 1)
         n->output_pattern = pattern_rule->output_patterns[0];
@@ -1067,11 +1070,25 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     LOG_STAT("%zu suffix rules", suffix_rules_.size());
 
     HandleSpecialTargets();
+    // A hidden edge changes the graph without appearing in actual_inputs.
+    // Do not replay ordinary spans when that projection can differ.
+    const Symbol extra = Intern(".EXTRA_PREREQS");
+    has_extra_prereqs_ =
+        !extra_prereqs_.empty() || ev_->PeekVar(extra)->IsDefined() ||
+        std::any_of(rule_vars_.begin(), rule_vars_.end(),
+                    [&](const auto& pair) {
+                      return pair.second && pair.second->count(extra);
+                    });
     const bool capsule_configured =
         g_flags.GraphOptimizationEnabled("graph_capsules") &&
         g_flags.generate_ninja && !g_flags.explain &&
         !g_flags.is_syntax_check_only && add_parent_directory_edges_ &&
         !g_flags.import_root;
+    // Typed replay checks the same default bit as ordinary resolution, but
+    // can finish without entering Build. Never force a recursive expression
+    // during speculative admission.
+    if (capsule_configured)
+      SelectDefaultGoal(false);
     const bool ordinary_recipe_proof =
         capsule_configured && graph_capsule::Current().ordinary_worker;
     capsule_mode_ = capsule_configured && !ordinary_recipe_proof;
@@ -1086,9 +1103,10 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       // Keep generated-include builds and imports on their established path.
       resolved_allowed_ =
           g_flags.generate_ninja && add_parent_directory_edges_ &&
-          !g_flags.import_root && extra_prereqs_.empty() &&
-          notparallel_targets_.size() == 0 && !g_flags.strict_compat &&
-          !g_flags.enable_debug && !g_flags.dump_include_graph &&
+          !ev_->has_private() && !g_flags.import_root && !has_extra_prereqs_ &&
+          !has_groups_ && notparallel_targets_.size() == 0 &&
+          !g_flags.strict_compat && !g_flags.enable_debug &&
+          !g_flags.dump_include_graph &&
           !g_flags.dump_variable_assignment_trace &&
           !g_flags.warn_real_to_phony && !g_flags.werror_real_to_phony &&
           !g_flags.warn_phony_looks_real && !g_flags.werror_phony_looks_real &&
@@ -1360,12 +1378,6 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       CHECK(!found->second.rules.empty());
       return &found->second;
     };
-    if (g_flags.strict_compat) {
-      if (const auto* rule = lookup(".NOTINTERMEDIATE"))
-        ERROR_LOC(rule->rules.front()->loc,
-                  "--strict-compat: .NOTINTERMEDIATE is not implemented; "
-                  "use explicit .SECONDARY targets instead");
-    }
 
     auto normalize_special_target = [](Symbol target) {
       const std::string_view trimmed = TrimLeadingCurdir(target.str());
@@ -1401,6 +1413,15 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     delete_on_error_ = lookup(".DELETE_ON_ERROR");
     collect(".PRECIOUS", &precious_);
     collect(".INTERMEDIATE", &intermediate_);
+    retain_all_ = collect(".NOTINTERMEDIATE", &retained_);
+    if (const auto* rule = lookup(".NOTINTERMEDIATE")) {
+      for (const Rule* r : rule->rules)
+        for (Symbol target : r->inputs)
+          if (intermediate_.exists(normalize_special_target(target)))
+            ERROR_LOC(r->loc,
+                      ".NOTINTERMEDIATE conflicts with .INTERMEDIATE for '%s'",
+                      target.c_str());
+    }
     secondary_all_ = collect(".SECONDARY", &secondary_);
     oneshell_ = lookup(".ONESHELL");
     export_all_variables_ = lookup(".EXPORT_ALL_VARIABLES");
@@ -1419,19 +1440,32 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         item.second.incoming->ClearBorrowed();
   }
 
+  void SelectDefaultGoal(bool require_default) {
+    Var* default_var = ev_->PeekVar(Intern(".DEFAULT_GOAL"));
+    if (require_default || dynamic_cast<SimpleVar*>(default_var)) {
+      const std::string default_goal = default_var->Eval(ev_);
+      // Inferred goals contain the actual filename. Only split the value
+      // when it does not directly name a declared target.
+      const Symbol declared = Intern(TrimLeadingCurdir(default_goal));
+      if (rules_.count(declared)) {
+        first_rule_ = declared;
+      } else {
+        auto goals = Rule::QuotedPaths(default_goal);
+        if (goals.size() > 1 && require_default)
+          ERROR("*** .DEFAULT_GOAL contains more than one target.");
+        if (goals.size() == 1)
+          first_rule_ = Intern(TrimLeadingCurdir(goals[0]));
+      }
+    }
+  }
+
   void Build(std::vector<Symbol> targets, std::vector<NamedDepNode>* nodes) {
     auto* capsules = UseCapsuleSession() ? &graph_capsule::Current() : nullptr;
     if (capsules)
       capsules->ordinary_demand_complete = false;
-    if (targets.empty() && !g_flags.gen_all_targets) {
-      const std::string default_goal = ev_->EvalVar(Intern(".DEFAULT_GOAL"));
-      std::vector<std::string_view> goals;
-      WordScanner(default_goal).Split(&goals);
-      if (goals.size() > 1)
-        ERROR("*** .DEFAULT_GOAL contains more than one target.");
-      if (!goals.empty())
-        first_rule_ = Intern(TrimLeadingCurdir(goals[0]));
-    }
+    const bool require_default = targets.empty() && !g_flags.gen_all_targets;
+    if (!first_rule_.IsValid())
+      SelectDefaultGoal(require_default);
     if (!first_rule_.IsValid() && targets.empty()) {
       ERROR("*** No targets.");
     }
@@ -1623,6 +1657,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     if (g_flags.generate_ninja) {
       for (const auto& owned_node : *storage_) {
         DepNode* node = owned_node.get();
+        if (node->grouped)
+          continue;
         node->implicit_outputs.erase(
             std::remove_if(
                 node->implicit_outputs.begin(), node->implicit_outputs.end(),
@@ -1921,8 +1957,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         !g_flags.no_builtin_rules || !g_flags.capsule_arena_snapshot ||
         g_flags.capsule_validation != Flags::CapsuleValidation::kScan ||
         (ev_->vpaths().empty() && !rule_vars_.empty()) ||
-        !suffix_rules_.empty() || default_rule_ || !extra_prereqs_.empty() ||
-        export_all_variables_ || ev_->current_scope() ||
+        !suffix_rules_.empty() || default_rule_ || has_extra_prereqs_ ||
+        has_groups_ || export_all_variables_ || ev_->current_scope() ||
         FilesystemEffectsActive())
       return false;
     const bool mapped = !ev_->vpaths().empty();
@@ -2168,7 +2204,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     if (!result || !target.IsValid() || aggregate_globals_.empty() ||
         (!mapped && !ev_->vpaths().empty()) || ev_->current_scope() ||
         (literal_island && !mapped && !ev_->rule_vars().empty()) ||
-        FilesystemEffectsActive() || !extra_prereqs_.empty() ||
+        FilesystemEffectsActive() || has_extra_prereqs_ || has_groups_ ||
         !suffix_rules_.empty() || default_rule_ || !phony_.exists(target) ||
         g_flags.no_builtin_rules != literal_island || g_flags.enable_debug ||
         g_flags.use_ninja_phony_output || g_flags.pinned_recipe_dispatch)
@@ -3723,22 +3759,28 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         rule->inputs.empty() && rule->order_only_inputs.empty() &&
         rule->output_patterns.empty() && dotless_suffixes_.empty();
     for (Symbol output : rule->outputs) {
-      // Built-in suffix rules precede the user's makefile, but must never
-      // become its default goal.  An empty .SUFFIXES declaration can make
-      // IsActiveSuffixRule false for .c.o, so exclude bootstrap rules here.
-      const bool builtin_rule =
-          rule->loc.filename != nullptr &&
-          std::string_view(rule->loc.filename) == "*bootstrap*";
-      if (!first_rule_.IsValid() && !builtin_rule && !IsSpecialTarget(output) &&
-          !IsActiveSuffixRule(output)) {
-        first_rule_ = output;
-      }
       if (empty_declaration && output.get(0) != '.') {
         if (empty_declarations_.exists(output))
           continue;
         empty_declarations_.insert(output);
       }
-      rules_[output].AddRule(output, rule);
+      auto& merger = rules_[output];
+      if (rule->is_grouped) {
+        has_groups_ = true;
+        if (rule->cmds.empty())
+          ERROR_LOC(rule->loc, "*** grouped targets must provide a recipe");
+        if (merger.primary_rule)
+          ERROR_LOC(rule->loc, "*** conflicting grouped recipes for '%s'",
+                    output.c_str());
+        for (Symbol peer : rule->outputs)
+          if (!(peer == output))
+            merger.implicit_outputs.push_back(peer);
+      } else if (merger.primary_rule && merger.primary_rule->is_grouped &&
+                 !rule->cmds.empty()) {
+        ERROR_LOC(rule->loc, "*** conflicting grouped recipes for '%s'",
+                  output.c_str());
+      }
+      merger.AddRule(output, rule);
 
       if (output.str() == ".DEFAULT")
         default_rule_ = std::make_shared<Rule>(*rule);
@@ -4826,6 +4868,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           value = new RecursiveVar(combined, value->Origin(),
                                    value->Definition(), value->Location(),
                                    std::string_view("*pattern append*"));
+          value->SetPrivate(entry.second->Private());
           if (base->TargetAppend()) {
             value->SetAssignOp(AssignOp::PLUS_EQ);
             value->SetTargetAppend(combined);
@@ -5564,10 +5607,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     append("active_suffixes", resolved_active_suffixes_);
     return key->size() <= resolved_graph::kFieldLimit || refuse("key_limit");
   }
-  void BindResolvedScope(DepNode* n,
-                         Vars* vars,
-                         Frame* definition_frame,
-                         std::vector<std::unique_ptr<ScopedVar>>* bindings) {
+  void BindResolvedScope(
+      DepNode* n,
+      Vars* vars,
+      Frame* definition_frame,
+      std::vector<std::unique_ptr<ScopedVar>>* bindings,
+      std::vector<std::unique_ptr<ScopedVar>>* local = nullptr) {
     ResolvedScopeEvent("bind", "begin", n->lexical_output);
     if (vars) {
       for (const auto& p : *vars) {
@@ -5617,8 +5662,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         } else if (name == tags_var_name_) {
           n->tags_var = new_var;
         } else {
-          bindings->emplace_back(
-              new ScopedVar(cur_rule_vars_.get(), name, new_var));
+          if (var->Private()) {
+            CHECK(local);
+            new_var->SetPrivate();
+          }
+          (var->Private() ? local : bindings)
+              ->emplace_back(
+                  new ScopedVar(cur_rule_vars_.get(), name, new_var));
         }
       }
     }
@@ -5647,7 +5697,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
              g_flags.import_root)) ||
            g_flags.explain || !n.cmds.empty() || !n.actual_inputs.empty() ||
            !n.actual_order_only_inputs.empty() ||
-           !n.actual_validations.empty() || !extra_prereqs_.empty();
+           !n.actual_validations.empty() || has_extra_prereqs_;
   }
 
   // Inheritance only fills missing names. Shared prerequisites can already
@@ -5697,7 +5747,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
     bool changed = false;
     for (const auto& item : *parent->rule_vars)
-      if (child->rule_vars->find(item.first) == child->rule_vars->end()) {
+      if (!item.second->Private() &&
+          child->rule_vars->find(item.first) == child->rule_vars->end()) {
         child->rule_vars->Set(item.first, item.second);
         changed = true;
       }
@@ -5710,7 +5761,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                     : child->rule_vars->unexported())
                    .exists(name))
             changed = true;
-    child->rule_vars->MergeExportStateFrom(*parent->rule_vars);
+    child->rule_vars->MergeExportStateFrom(*parent->rule_vars, true);
     // A later parent may add missing bindings/export attributes even though
     // the first traversal owns the producer. The old result no longer covers
     // the final recipe environment; use the full live preparation key.
@@ -5760,7 +5811,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       exported = target->exported();
       unexported = target->unexported();
       scope = target;
-      target->MergeExportStateFrom(*source);
+      target->MergeExportStateFrom(*source, true);
     }
     void Suspend(Vars* target) {
       if (!target->exported().size() && !target->unexported().size())
@@ -5945,6 +5996,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     std::vector<Symbol> raw_normal, raw_order;
     const vpath_graph::Graph::Edge* retained = nullptr;
     bool component = false, reclassify = false;
+    bool local_extra = false;
     size_t reused = 0;
     size_t normal = 0, order = 0, validation = 0;
     DepNode* pending = nullptr;
@@ -8642,6 +8694,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
             ? output
             : Intern(normalized_output);
     DepNode* n = NewPlanNode(output, special_output);
+    // -o suppresses the entire producer walk, even for a missing file.
+    if (!g_flags.old_files.empty() &&
+        Flags::MatchesFile(output, g_flags.old_files)) {
+      n->has_rule = true;
+      n->is_default_target = output == first_rule_;
+      return n;
+    }
 
     // GNU make permits lexical path components such as "dir/../file" in
     // target names. Resolve the graph through one canonical provider while
@@ -8828,6 +8887,10 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         !n->precious && !secondary_all_ &&
         !secondary_.exists(n->lexical_output))
       n->intermediate = true;
+    if (n->intermediate &&
+        (retain_all_ || retained_.exists(special_output) ||
+         (n->output_pattern.IsValid() && retained_.exists(n->output_pattern))))
+      n->intermediate = false;
     if (precious_pattern)
       n->precious = true;
 
@@ -8858,12 +8921,18 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     plan.node = n;
     plan.output = output;
     plan.special = special_output;
+    plan.local_extra =
+        has_extra_prereqs_ && vars && vars->count(Intern(".EXTRA_PREREQS"));
     plan.parent = needed_by;
     plan.implicit = selected_implicit_rule;
     plan.used = implicit_rules_used;
     auto& frame = plan.trace.emplace(
         ev_->Enter(FrameType::DEPENDENCY, n->lexical_output.str(), n->loc));
-    BindResolvedScope(n, vars, frame.Current(), &plan.bindings);
+    // Private values are active for second expansion and this node's recipe
+    // snapshot. Restore the inherited values before descending to children.
+    std::vector<std::unique_ptr<ScopedVar>> local_bindings;
+    BindResolvedScope(n, vars, frame.Current(), &plan.bindings,
+                      &local_bindings);
     if (secondary)
       ExpandSecondary(n, active_merger, pattern_rule.get(), frame.Current());
 
@@ -9021,18 +9090,79 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       // them out of the automatic prerequisite variables.  Keep that semantic
       // boundary here: actual_inputs remains the source for $^/$+/$<, while
       // this separate edge participates only in scheduling and freshness.
-      for (Symbol input : extra_prereqs_) {
-        if (input == n->output)
-          continue;
+      std::vector<Symbol> extras, ordering;
+      if (has_extra_prereqs_) {
+        extras = extra_prereqs_;
+        // The target's private bindings were restored before traversing
+        // normal prerequisites. Use the saved target scope for its own edges.
+        Vars* outer = ev_->current_scope();
+        if (n->rule_vars)
+          ev_->set_current_scope(n->rule_vars);
+        const auto key = Intern(".EXTRA_PREREQS");
+        // The variable remains visible to inherited recipe scopes, but its
+        // hidden graph edge belongs only to the explicit binding's owner.
+        Var* value =
+            plan.local_extra ? ev_->LookupVar(key) : key.GetGlobalVar();
+        if (value->IsDefined()) {
+          const size_t initial = extras.size();
+          bool order = false;
+          for (const auto& file : Rule::QuotedPaths(value->Eval(ev_))) {
+            if (file == "|") {
+              order = true;
+              continue;
+            }
+            Symbol name = CanonicalPrerequisite(Intern(file));
+            if (name == n->output) {
+              // A self reference cancels the whole variable for this target.
+              extras.resize(initial);
+              ordering.clear();
+              break;
+            }
+            (order ? ordering : extras).push_back(name);
+          }
+        }
+        ev_->set_current_scope(outer);
+      }
+      // An explicit group can have additional rules on its peers. Those
+      // inputs order the writer but must not appear in the triggering $^.
+      if (n->grouped) {
+        for (Symbol peer : n->implicit_outputs) {
+          auto it = rules_.find(peer);
+          if (it == rules_.end())
+            continue;
+          for (const Rule* rule : it->second.rules) {
+            if (rule->is_grouped)
+              continue;
+            if (g_flags.strict_compat &&
+                (rule->secondary_expansion || rule->has_wait))
+              ERROR_LOC(rule->loc,
+                        "--strict-compat: both engines require .WAIT and "
+                        "secondary prerequisites on the shared &: rule");
+            extras.insert(extras.end(), rule->inputs.begin(),
+                          rule->inputs.end());
+            ordering.insert(ordering.end(), rule->order_only_inputs.begin(),
+                            rule->order_only_inputs.end());
+          }
+        }
+      }
+      auto add_hidden = [&](Symbol input, auto& edges) {
+        if (input == n->output ||
+            std::find(n->implicit_outputs.begin(), n->implicit_outputs.end(),
+                      input) != n->implicit_outputs.end())
+          return;
         DepNode* c = BuildPlan(input, output);
         Symbol graph_input = CanonicalPrerequisite(input);
         InheritRuleVars(c, n);
-        if (std::find_if(n->deps.begin(), n->deps.end(),
+        if (std::none_of(edges.begin(), edges.end(),
                          [graph_input](const NamedDepNode& dep) {
                            return dep.first == graph_input;
-                         }) == n->deps.end())
-          n->deps.push_back({graph_input, c});
-      }
+                         }))
+          edges.push_back({graph_input, c});
+      };
+      for (Symbol input : extras)
+        add_hidden(input, n->deps);
+      for (Symbol input : ordering)
+        add_hidden(input, n->order_onlys);
 
       // GNU make gives a target-specific .NOTPARALLEL declaration the same
       // ordering effect as inserting .WAIT between that target's prerequisites.
@@ -9074,6 +9204,15 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         return false;
     }
 
+    // A virtually new file with ordinary existing inputs cannot itself
+    // need rebuilding. Its parent still observes the forced timestamp.
+    if (!g_flags.what_if_files.empty() &&
+        Flags::MatchesFile(output, g_flags.what_if_files) && !n->is_phony &&
+        !n->grouped && !n->double_colon &&
+        std::all_of(n->deps.begin(), n->deps.end(), [](const auto& edge) {
+          return !edge.second->is_phony && ::Exists(edge.first.str());
+        }))
+      n->cmds.clear();
     if (add_parent_directory_edges_ && !g_flags.generate_ninja && !n->is_phony)
       AddParentDirectory(n);
 
@@ -9290,7 +9429,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   SymbolSet notparallel_targets_;
   bool delete_on_error_ = false;
   SymbolSet precious_;
-  SymbolSet intermediate_;
+  SymbolSet intermediate_, retained_;
+  bool retain_all_ = false, has_groups_ = false, has_extra_prereqs_ = false;
   SymbolSet explicit_prerequisites_;
   SymbolSet implicit_nodes_;
   SymbolSet secondary_;
@@ -9454,6 +9594,7 @@ bool IsSpecialTarget(Symbol output) {
       ".IGNORE",
       ".INTERMEDIATE",
       ".LOW_RESOLUTION_TIME",
+      ".NOTINTERMEDIATE",
       ".NOTPARALLEL",
       ".ONESHELL",
       ".PHONY",

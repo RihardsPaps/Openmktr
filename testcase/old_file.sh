@@ -1,7 +1,7 @@
 #!/bin/sh
 
-# GNU make old-file mode suppresses the named target's recipe while retaining
-# its real timestamp for dependent comparisons.
+# Openmktr fork (2026) — verify GNU Make 4.4.1 virtual old timestamps.
+# The named dependency cannot trigger its dependent until the next normal run.
 set -u
 
 mk=$(realpath "$1")
@@ -21,14 +21,13 @@ EOF
 (cd "$tmp" && "$mk" -f Makefile all >/dev/null)
 [ "$(cat "$tmp/log")" = depout ] || exit 1
 
-# Make dep newer than out. -o must skip dep's recipe but allow out to see the
-# real newer timestamp and rebuild.
+# Both spellings temporarily hide the newer timestamp.
 sleep 1
 printf changed >"$tmp/dep"
 : >"$tmp/log"
 (cd "$tmp" && "$mk" -o dep -f Makefile all >/dev/null)
-[ "$(cat "$tmp/log")" = out ] || {
-  echo "-o rebuilt or failed to preserve the old target" >&2
+[ ! -s "$tmp/log" ] || {
+  echo "-o propagated the ignored timestamp" >&2
   exit 1
 }
 
@@ -38,3 +37,6 @@ printf changed >"$tmp/dep"
   echo "--old-file did not suppress the named target's dependency rebuild" >&2
   exit 1
 }
+
+(cd "$tmp" && "$mk" -f Makefile all >/dev/null)
+[ "$(cat "$tmp/log")" = out ] || exit 1

@@ -209,7 +209,7 @@ inline bool ScopeIdentity(const Vars* scope,
     std::string value;
     for (const auto& text :
          {item.first, std::to_string(static_cast<int>(var->Origin())),
-          std::to_string(static_cast<int>(var->op())),
+          std::to_string(static_cast<int>(var->BindingOperation())),
           std::string(location && var->Location().filename
                           ? var->Location().filename
                           : ""),
@@ -317,7 +317,7 @@ class EvaluatedScopeCheckpoint {
       std::pmr::string value(storage_.get());
       AppendGraphString(ordered[i].first, &value);
       number(&value, static_cast<int>(var->Origin()));
-      number(&value, static_cast<int>(var->op()));
+      number(&value, static_cast<int>(var->BindingOperation()));
       AppendGraphString(
           var->Location().filename ? var->Location().filename : "", &value);
       number(&value, var->Location().lineno);

@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Record ready, admission, recipe and dependency events for opt-in timelines.
+// Account for all files produced by grouped recipes and virtual timestamps.
 // Rebuild cleaned implicit inputs before their forced consumers.
 // Apply forced rebuilding after checking for real recipes.
 // Batch durable runtime metadata publication while remaking included files.
@@ -84,11 +86,14 @@
 #include "inspection.h"
 #include "jobserver.h"
 #include "log.h"
+#include "ninja.h"
 #include "process.h"
 #include "ready_queue.h"
 #include "stats.h"
 #include "strutil.h"
 #include "symtab.h"
+#include "timeline.h"
+#include "timeutil.h"
 #include "var.h"
 
 bool IsRecursiveKatiCommand(std::string_view command) {
@@ -326,9 +331,23 @@ class Executor {
     bool failed = false;
   };
 
+  static void TraceComplete(const DepNode& node, const char* decision) {
+    std::vector<std::string> dependencies;
+    dependencies.reserve(node.deps.size() + node.order_onlys.size());
+    for (const auto* edges : {&node.deps, &node.order_onlys})
+      for (const auto& edge : *edges)
+        dependencies.push_back(edge.second->output.str());
+    g_flags.timeline->Complete(node.output.str(), decision,
+                               std::move(dependencies));
+  }
+
   NodeState Complete(const Visit& visit,
                      NodeOutcome outcome,
                      FileStamp timestamp) {
+    if (g_flags.timeline)
+      TraceComplete(visit.node, outcome == NodeOutcome::Built    ? "built"
+                                : outcome == NodeOutcome::Failed ? "failed"
+                                                                 : "current");
     std::lock_guard<std::mutex> lock(state_mu_);
     visit.node.execution_updated = timestamp == FileStamp::Updated();
     if (outcome == NodeOutcome::Built && visit.node.intermediate &&
@@ -377,6 +396,18 @@ class Executor {
                                   : FileStamp::Read(n.output.c_str());
     if (output_ts == kNotExist && n.vpath_provider.IsValid())
       output_ts = FileStamp::Read(n.vpath_provider.c_str());
+
+    if ((!g_flags.old_files.empty() &&
+         MatchesFile(n.output, g_flags.old_files)) ||
+        (IsWhatIf(n.output) && n.deps.empty() && n.order_onlys.empty())) {
+      ExplainNode(
+          n, output_ts,
+          IsWhatIf(n.output) ? "assumed new by -W" : "kept unchanged by -o");
+      return Complete(visit, NodeOutcome::Succeeded, output_ts);
+    }
+    if (n.grouped)
+      for (Symbol peer : n.implicit_outputs)
+        output_ts = std::min(output_ts, FileStamp::Read(peer.c_str()));
 
     // GNU make does not regenerate a missing implicit intermediate merely
     // because it cleaned that file after an earlier successful build. If an
@@ -448,7 +479,9 @@ class Executor {
     // phony recursive submake barriers: GNU make does not rebuild a
     // library merely because such a prerequisite ran.
     if (!order_only) {
-      if (d.second->is_phony || IsWhatIf(d.second->output))
+      if (MatchesFile(d.first, g_flags.old_files))
+        return;
+      if (d.second->is_phony || IsWhatIf(d.first))
         latest = FileStamp::Updated();
       else
         latest = std::max(latest, ts);
@@ -539,16 +572,6 @@ class Executor {
       return Complete(visit, NodeOutcome::Failed, output_ts);
     }
 
-    // GNU make's old-file mode prevents the named existing target from being
-    // remade, but its real timestamp still participates in comparisons for
-    // dependents. Missing targets follow the normal path so this mode does
-    // not invent an output file.
-    if (MatchesFile(n.output, g_flags.old_files) && output_ts != kNotExist &&
-        n.has_rule) {
-      ExplainNode(n, output_ts, "kept unchanged by -o");
-      return Complete(visit, NodeOutcome::Succeeded, output_ts);
-    }
-
     // Touch mode skips phony recipes. Real files are touched below, after
     // checking whether their prerequisites actually require an update.
     if (g_flags.is_touch && n.is_phony) {
@@ -579,7 +602,58 @@ class Executor {
     if (Cancelled())
       return Complete(visit, NodeOutcome::Failed, output_ts);
 
-    const bool forced = g_flags.always_make && !n.cmds.empty();
+    bool command_changed = false, expanded = false;
+    std::vector<Command> commands;
+    std::string command_owner, command_record;
+    if (g_flags.track_commands && !runtime_bootstrap_ &&
+        !g_flags.generate_ninja && !n.cmds.empty() && !n.is_phony &&
+        !output_is_directory && n.DoubleColon().inputs.empty() &&
+        !g_flags.is_touch && !g_flags.explain) {
+      // Tracking opts into expansion even on a timestamp hit. Reuse the
+      // expansion for execution so Make functions are never evaluated twice.
+      std::lock_guard<std::mutex> lock(eval_mu_);
+      commands = ce_.Eval(n, output_ts);
+      expanded = true;
+      bool compile = false;
+      std::string identity;
+      AppendGraphString(std::filesystem::current_path().string(), &identity);
+      for (const Command& command : commands) {
+        compile |= IsCompilerCommand(command.cmd);
+        AppendGraphString(command.cmd, &identity);
+        AppendGraphString(command.shell, &identity);
+        for (const auto& value : command.environment)
+          AppendGraphString(value, &identity);
+        for (const auto& name : command.unset_environment)
+          AppendGraphString(name, &identity);
+      }
+      if (compile) {
+        for (const char* key : {"PATH", "CPATH", "C_INCLUDE_PATH",
+                                "CPLUS_INCLUDE_PATH", "SDKROOT"}) {
+          const char* value = getenv(key);
+          AppendGraphString(value ? value : "", &identity);
+        }
+        command_owner =
+            ".openmktr/direct-commands/" + GraphDigest(n.output.str());
+        command_record = "OMKTR_RECIPE1\n" + GraphDigest(identity) + "\n";
+        std::string previous;
+        command_changed =
+            !ReadRecipeOutputReceipt(command_owner, 4096, &previous) ||
+            previous != command_record + GetOutputStamp(n.output.str());
+      }
+    }
+    const bool forced =
+        (command_changed || g_flags.always_make) && !n.cmds.empty();
+    if (g_flags.trace_commands && !n.cmds.empty()) {
+      const auto& loc = n.rule_loc.filename ? n.rule_loc : n.loc;
+      std::lock_guard<std::mutex> lock(output_mu_);
+      fprintf(stderr, "%s:%d: [level %d] %s: %s\n",
+              loc.filename ? loc.filename : "<input>", loc.lineno,
+              g_flags.make_level, n.output.c_str(),
+              command_changed ? "compiler command or output identity changed"
+                              : DecideFreshness(Resolution(n, output_ts),
+                                                latest, n.is_phony, forced)
+                                    .explanation());
+    }
     if (!forced &&
         !DecideFreshness(Resolution(n, output_ts), latest, n.is_phony)
              .dirty() &&
@@ -599,6 +673,8 @@ class Executor {
           !n.DoubleColon().has_prerequisites[group])
         return true;
       for (Symbol input : n.DoubleColon().inputs[group]) {
+        if (MatchesFile(input, g_flags.old_files))
+          continue;
         if (IsWhatIf(input))
           return true;
         for (const auto& dep : n.deps) {
@@ -644,9 +720,8 @@ class Executor {
 
     // Expand only the recipes of groups that were dirty before any recipe
     // runs. Expansion itself can invoke $(shell), $(file), or $(error).
-    std::vector<Command> commands;
     std::string bootstrap_owner, bootstrap_identity;
-    {
+    if (!expanded) {
       std::lock_guard<std::mutex> lock(eval_mu_);
       std::unique_ptr<RuntimeRecipeReadCapture> capture;
       if (runtime_bootstrap_ && !g_flags.is_dry_run && !g_flags.is_question &&
@@ -740,8 +815,24 @@ class Executor {
       const bool any_group_needs_build =
           std::any_of(group_needs_build.begin(), group_needs_build.end(),
                       [](bool needed) { return needed; });
-      if (n.is_phony || (!commands.empty() && (n.DoubleColon().inputs.empty() ||
-                                               any_group_needs_build))) {
+      bool pending = g_flags.explain && n.is_phony;
+      if (n.DoubleColon().inputs.empty() || any_group_needs_build) {
+        for (const auto& command : commands) {
+          if (!g_flags.explain && !g_flags.print_database &&
+              !runtime_bootstrap_ &&
+              IsRecursiveKatiCommand(command.display_cmd)) {
+            int status = QuerySubmake(command);
+            if (status == 2) {
+              failed_.store(true, std::memory_order_relaxed);
+              return Complete(visit, NodeOutcome::Failed, output_ts);
+            }
+            pending |= status == 1;
+          } else {
+            pending = true;
+          }
+        }
+      }
+      if (pending) {
         needs_build_.store(true, std::memory_order_relaxed);
         if (g_flags.explain)
           logical_ts = FileStamp::Updated();
@@ -780,6 +871,10 @@ class Executor {
         !std::all_of(commands.begin(), commands.end(),
                      [&](const Command& c) { return IsNoop(c); }))
       output_stamp = GetOutputStamp(n.output.str());
+    std::vector<std::pair<Symbol, std::string>> peers;
+    if (n.grouped && !output_stamp.empty())
+      for (Symbol peer : n.implicit_outputs)
+        peers.emplace_back(peer, GetOutputStamp(peer.str()));
     for (const Command& command : commands) {
       if (command.double_colon_group != static_cast<size_t>(-1))
         needs_build_.store(true, std::memory_order_relaxed);
@@ -807,6 +902,7 @@ class Executor {
       // A recursive recipe can also do work before or after the submake.
       // Charge the shell once. RunCommand lends its slot to the child, so
       // even a chain of submakes can make progress with just one slot.
+      const double queued = g_flags.timeline ? GetMonotonicTime() : 0;
       std::unique_lock<std::mutex> recursive_lock;
       if (recursive || dry_run)
         recursive_lock = LockRecursiveCommand(n);
@@ -814,7 +910,21 @@ class Executor {
         node_failed = true;
         break;
       }
-      const int result = RunRecipe(command, !dry_run, admitted);
+      int result;
+      if (g_flags.timeline) {
+        double started = 0;
+        result = RunRecipe(command, !dry_run, [&] {
+          started = GetMonotonicTime();
+          if (admitted)
+            admitted();
+        });
+        if (started)
+          g_flags.timeline->Recipe(n.output.str(), queued, started,
+                                   GetMonotonicTime(), recursive,
+                                   CommandExitStatus(result));
+      } else {
+        result = RunRecipe(command, !dry_run, admitted);
+      }
       ran_recipe = !dry_run;
       const bool interrupted =
           !dry_run && (GetBuildSignal() != 0 || WIFSIGNALED(result));
@@ -835,12 +945,30 @@ class Executor {
       }
       node_failed = true;
       failed_.store(true, std::memory_order_relaxed);
-      DeleteFailedOutput(n, output_ts);
+      if (n.grouped) {
+        if (interrupted || n.delete_on_error) {
+          if (!output_stamp.empty())
+            DeleteChangedOutput(n.output.str(), output_stamp);
+          for (const auto& peer : peers)
+            DeleteChangedOutput(peer.first.str(), peer.second);
+        }
+      } else {
+        DeleteFailedOutput(n, output_ts);
+      }
       if (!g_flags.keep_going)
         cancel_requested_.store(true, std::memory_order_relaxed);
       break;
     }
 
+    if (ran_recipe && !node_failed && !dry_run && !command_owner.empty()) {
+      std::error_code error;
+      std::filesystem::create_directories(".openmktr/direct-commands", error);
+      if (error)
+        ERROR("cannot create Direct command directory: %s",
+              error.message().c_str());
+      WriteNinjaRecipeState(command_owner,
+                            command_record + GetOutputStamp(n.output.str()));
+    }
     if (ran_recipe && !node_failed && !bootstrap_owner.empty()) {
       if (bootstrap_identity.empty()) {
         // A previous dynamic recipe can no longer certify this output.
@@ -985,10 +1113,7 @@ class Executor {
 
   static bool MatchesFile(Symbol output,
                           const std::vector<std::string>& files) {
-    if (files.empty())
-      return false;
-    const std::string_view name = TrimLeadingCurdir(output.str());
-    return std::find(files.begin(), files.end(), name) != files.end();
+    return !files.empty() && Flags::MatchesFile(output, files);
   }
 
   void RunRoots(const std::vector<NamedDepNode>& roots) {
@@ -1028,7 +1153,43 @@ class Executor {
       std::vector<unsigned char> colors;
       constexpr size_t completed = static_cast<size_t>(-1);
       auto add = [&](const DepNode* node, const char* parent) {
-        FileStamp timestamp = FileStamp::Read(node->output.c_str());
+        struct stat metadata;
+        const bool present = ObserveFile(node->output.c_str(), &metadata);
+        FileStamp timestamp =
+            present ? FileStamp::FromStat(metadata) : kNotExist;
+        // The ready graph is assembled before any command runs. For a regular
+        // file whose only inputs are already proved terminal we can complete
+        // the ordinary timestamp decision here. Never bypass recursive
+        // ownership, virtual times, or a dependency with scheduled work.
+        if (present && S_ISREG(metadata.st_mode) && !node->cmds.empty() &&
+            !node->deps.empty() && node->deps.size() <= 8 &&
+            !g_flags.always_make && !g_flags.explain &&
+            !g_flags.trace_commands && !g_flags.track_commands &&
+            g_flags.what_if_files.empty() && g_flags.old_files.empty() &&
+            !g_flags.make_level && !node->is_phony && !node->intermediate &&
+            !node->vpath_provider.IsValid() && node->order_onlys.empty() &&
+            node->validations.empty() && node->implicit_outputs.empty() &&
+            node->DoubleColon().inputs.empty() &&
+            std::all_of(
+                node->deps.begin(), node->deps.end(), [&](const auto& edge) {
+                  if (!(edge.first == edge.second->output) ||
+                      edge.second->is_phony)
+                    return false;
+                  const auto it = done_.find(edge.first);
+                  return it != done_.end() &&
+                         it->second.outcome == NodeOutcome::Succeeded &&
+                         it->second.timestamp.exists() &&
+                         !(it->second.timestamp > Resolution(*node, timestamp));
+                })) {
+          if (g_flags.timeline)
+            TraceComplete(*node, "current");
+          node->execution_updated = false;
+          ce_.RememberSource(node->output, timestamp);
+          done_.emplace(node->output,
+                        NodeState{NodeOutcome::Succeeded, timestamp});
+          ids.emplace(node->output, completed);
+          return completed;
+        }
         // Compiler dependency records often give every header an empty
         // rule. Existing inputs need only their observed timestamp. Leave
         // missing inputs to StartNode and FinishNode for errors or logical
@@ -1039,6 +1200,8 @@ class Executor {
             node->implicit_outputs.empty() &&
             node->DoubleColon().inputs.empty() &&
             !node->vpath_provider.IsValid()) {
+          if (g_flags.timeline)
+            TraceComplete(*node, "source");
           node->execution_updated = false;
           ce_.RememberSource(node->output, timestamp);
           done_.emplace(node->output,
@@ -1125,12 +1288,28 @@ class Executor {
     }
     RecordStatCounter("scheduler_nodes", nodes.size());
     done_.reserve(done_.size() + nodes.size());
+    std::vector<double> completed;
+    if (g_flags.timeline)
+      completed.resize(nodes.size());
+    const double began = g_flags.timeline ? GetMonotonicTime() : 0;
     const ReadyQueueStats stats = RunReadyQueue(
         // The caller and lazy workers share ready work. ProcessLease also
         // admits evaluation shells to the same job budget.
         tasks, static_cast<size_t>(job_limit_),
         [&](size_t id, const std::function<void()>& admitted) {
+          if (g_flags.timeline) {
+            // Each dependency publishes its finish before the ready queue
+            // admits this callback. Include scheduler dispatch in queue time.
+            const double dispatched = GetMonotonicTime();
+            double ready = began;
+            for (auto child : tasks[id].dependencies)
+              ready = std::max(ready, completed[child]);
+            g_flags.timeline->Dispatch(nodes[id]->output.str(), ready,
+                                       dispatched);
+          }
           RunReadyNode(*nodes[id], needed_by[id], timestamps[id], admitted);
+          if (g_flags.timeline)
+            completed[id] = GetMonotonicTime();
         },
         [&] {
           cancel_requested_.store(true, std::memory_order_relaxed);

@@ -169,6 +169,78 @@ class BuildTools(unittest.TestCase):
             result = self.invoke(*mode, "--check-deps", "--json", status=1)
             self.assertEqual(json.loads(result.stdout)["checks"][0]["missing"], ["escaped header.h"])
 
+    def test_dependency_coverage_requires_the_compiler_input(self):
+        (self.root / "Makefile").write_text(
+            "out.o: inc.h\n\t@clang -MMD -MF out.d -c actual.c -o out.o\n")
+        for path in ("out.o", "inc.h"):
+            (self.root / path).touch()
+        (self.root / "out.d").write_text("out.o: inc.h\n")
+        for mode in MODES:
+            result = self.invoke(*mode, "--check-deps", "--strict-coverage", "--json", status=2)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["coverage_percent"], 0)
+            self.assertCountEqual(report["checks"][0]["evidence_warnings"],
+                                  ["missing_source", "source_absent_from_record"])
+
+    def test_recursive_coverage_is_aggregated_without_a_shell(self):
+        trap = self.root / "env"
+        trap.write_text("#!/bin/sh\ntouch env-ran\nexit 1\n")
+        trap.chmod(0o755)
+        self.env["PATH"] = str(self.root) + ":" + self.env["PATH"]
+        (self.root / "Makefile").write_text(
+            "all:\n\t@$(MAKE) -C 'sub dir' child\n\t@clang -c parent.c -o parent.o\n")
+        child = self.root / "sub dir"
+        child.mkdir()
+        (child / "Makefile").write_text(
+            "child:\n\t@clang -c child.c -o child.o\n\t@badwrapper cc -c other.c -o other.o\n")
+        for mode in MODES:
+            args = (*mode, "--compdb=-", "--compdb-recursive")
+            result = self.invoke(*args, "--min-coverage=66")
+            self.assertIn("2/3 (66%)", result.stderr)
+            self.assertCountEqual([e["file"] for e in json.loads(result.stdout)],
+                                  ["parent.c", "child.c"])
+            self.assertEqual(self.invoke(*args, "--min-coverage=67", status=2).stdout, "")
+            self.assertFalse((self.root / "env-ran").exists())
+
+    def test_recursive_probe_stops_at_cycles_and_nonliteral_invocations(self):
+        (self.root / "Makefile").write_text(
+            "all:\n\t@$(MAKE) -C . all\n\t@$(MAKE) all && touch ran\n")
+        for mode in MODES:
+            result = self.invoke(*mode, "--compdb=-", "--compdb-recursive",
+                                 "--strict-coverage", status=2)
+            self.assertIn("unresolved submake", result.stderr)
+            self.assertLess(result.stderr.count("unresolved submake"), 5)
+            self.assertFalse((self.root / "ran").exists())
+
+    def test_explain_bounds_cause_paths_and_preserves_shortest(self):
+        (self.root / "Makefile").write_text(
+            "all: t0 short\n\t@touch $@\nshort:\n\t@touch $@\n"
+            + "".join(f"t{i}: t{i+1}\n\t@touch $@\n" for i in range(80))
+            + "t80:\n\t@touch $@\n")
+        for mode in MODES:
+            rows = json.loads(self.invoke(*mode, "--explain", "--json").stdout)["targets"]
+            by_target = {row["target"]: row for row in rows}
+            self.assertEqual(by_target["all"]["cause_path"], ["all", "short"])
+            self.assertFalse(by_target["all"]["cause_path_truncated"])
+            self.assertTrue(by_target["t0"]["cause_path_truncated"])
+            self.assertEqual(by_target["t0"]["cause_path"], [f"t{i}" for i in range(32)])
+
+    def test_completion_avoids_dynamic_definitions_and_unbounded_nesting(self):
+        makefile = self.root / "Makefile"
+        makefile.write_text(
+            "define\tBODY\nfake:\nendef\n.PHONY: clean $(shell touch ran) install\n"
+            "ifeq\t(a,b)\nno:\nelse ifneq (a,b)\nyes:\nelse\nno2:\nendif\n"
+            "ifeq ($(x),x)\nmaybe:\nelse\nalso:\nendif\n"
+            + "ifdef x\n" * 8000 + "ok:\n" + "endif\n" * 8000 + "last:")
+        self.assertCountEqual(self.invoke("--complete").stdout.splitlines(),
+                              ["clean", "yes", "maybe", "also", "ok", "last"])
+        self.assertFalse((self.root / "ran").exists())
+        makefile.write_text("## text\x1b[31m\nsafe:\n")
+        for mode in MODES:
+            self.assertIn(r"text\x1b[31m", self.invoke(*mode, "--describe").stdout)
+            output = self.invoke(*mode, "--describe", "--json").stdout
+            self.assertEqual(json.loads(output)["targets"][0]["description"], "text\x1b[31m")
+
     def test_compdb_skips_shell_and_preserves_argv(self):
         (self.root / "Makefile").write_text(
             "all:\n\t@touch ran && cc -c unsafe.c\n\tccache clang++ -c 'dir/a b.cc' -o 'a b.o'\n")
