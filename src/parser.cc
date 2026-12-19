@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resume a selected branch's rule after switching to prefix-aware parsing.
 // Honor live recipe prefixes across includes and active conditional branches.
 // Recognize private modifiers and GNU shell and immediate assignment forms.
 // Track literal recipe prefix assignments while reading rules.
@@ -209,6 +210,10 @@ class Parser {
              int start_line = 1,
              bool conditional_tail = false) {
     immediate_ = immediate;
+    // A cached conditional may have installed a rule before changing how
+    // the remaining lines are parsed. Its recipe can follow the endif.
+    if (immediate_ && start_line > 1)
+      after_rule_ = immediate_->HasActiveRule();
     for (l_ = 0; l_ < buf_.size();) {
       size_t lf_cnt = 0;
       size_t e = FindEndOfLine(buf_, l_, &lf_cnt);

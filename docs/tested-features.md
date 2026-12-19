@@ -5,7 +5,7 @@ These observations apply to the indicated candidate and cases. The missing-edge
 control passes only if its consumer fails before the producer runs.
 
 Reference GNU Make 4.4.1 and Ninja 1.13.2.
-Openmktr candidate SHA-256 `f99b62392370e83af66a5006edc51a0e6d0505442cd34541c5782bd5c427f9f2`.
+Openmktr candidate SHA-256 `6e24d0321428cb0fe75ea33a59341ee603fd87f6e824e145cd7d630ea9234a58`.
 
 | Probe | Jobs | Seeds | Direct | Managed | Standalone |
 | --- | --- | --- | --- | --- | --- |
@@ -17,6 +17,7 @@ Openmktr candidate SHA-256 `f99b62392370e83af66a5006edc51a0e6d0505442cd34541c578
 | goal-reset | 1 | fixed | pass | pass | pass |
 | shell-assignment | 1 | fixed | pass | pass | pass |
 | immediate | 1 | fixed | pass | pass | pass |
+| private-global-export | 1 | fixed | pass | pass | pass |
 | command-line | 1 | fixed | pass | pass | pass |
 | intermediate | 1 | fixed | pass | pass | pass |
 | escaped-space | 1 | fixed | pass | pass | pass |
@@ -27,6 +28,7 @@ Openmktr candidate SHA-256 `f99b62392370e83af66a5006edc51a0e6d0505442cd34541c578
 | preload | 1 | fixed | pass | pass | pass |
 | nested-c | 1 | fixed | pass | pass | pass |
 | recipe-prefix | 1 | fixed | pass | pass | pass |
+| recipe-after-endif | 1 | fixed | pass | pass | pass |
 | extra | 1 | fixed | pass | pass | pass |
 | what-if | 1 | fixed | pass | pass | pass |
 | assume-old | 1 | fixed | pass | pass | pass |
@@ -44,6 +46,7 @@ Openmktr candidate SHA-256 `f99b62392370e83af66a5006edc51a0e6d0505442cd34541c578
 | goal-reset | 4 | fixed | pass | pass | pass |
 | shell-assignment | 4 | fixed | pass | pass | pass |
 | immediate | 4 | fixed | pass | pass | pass |
+| private-global-export | 4 | fixed | pass | pass | pass |
 | command-line | 4 | fixed | pass | pass | pass |
 | intermediate | 4 | fixed | pass | pass | pass |
 | escaped-space | 4 | fixed | pass | pass | pass |
@@ -54,6 +57,7 @@ Openmktr candidate SHA-256 `f99b62392370e83af66a5006edc51a0e6d0505442cd34541c578
 | preload | 4 | fixed | pass | pass | pass |
 | nested-c | 4 | fixed | pass | pass | pass |
 | recipe-prefix | 4 | fixed | pass | pass | pass |
+| recipe-after-endif | 4 | fixed | pass | pass | pass |
 | extra | 4 | fixed | pass | pass | pass |
 | what-if | 4 | fixed | pass | pass | pass |
 | assume-old | 4 | fixed | pass | pass | pass |

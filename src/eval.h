@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose the active rule when resuming a partially evaluated makefile.
 // Record private scope semantics for graph reuse admission.
 // Share bounded word indexes across repeated reads of simple variables.
 // Bound reusable filter results to one evaluator and exact variable revisions.
@@ -178,6 +179,7 @@ class Evaluator {
   void EvalIf(const IfStmt* stmt);
   bool EvalCondition(const IfStmt* stmt);
   char recipe_prefix() const { return recipe_prefix_; }
+  bool HasActiveRule() const { return last_rule_ != nullptr; }
   void EvalInclude(const IncludeStmt* stmt);
   void EvalPreloads();
   void MarkRestart() { restarted_ = true; }

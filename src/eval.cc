@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// End included rules at the boundary of their own makefile.
 // Choose goals during evaluation and load ordered MAKEFILES before normal
 // files. Recognize explicit grouped target separators. Evaluate shell and
 // escaped assignments and retain their recursive flavor. Copy wordlist ranges
@@ -1208,6 +1209,8 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
       {
         ScopedFrame frame(Enter(FrameType::PARSE, fname, stmt->loc()));
         DoInclude(fname);
+        // A recipe in the caller cannot complete an included file's rule.
+        last_rule_ = nullptr;
       }
       active_include_files_.pop_back();
       include_stack_.pop_back();

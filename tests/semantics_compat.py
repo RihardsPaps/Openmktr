@@ -252,6 +252,26 @@ sys.exit(1 if sys.argv[1] == sys.argv[2] else 0)
             self.invoke("SELECT=yes")
             self.assertEqual((root / "result").read_text(), "ok\n")
 
+    def test_prefix_recipe_continues_selected_rule_across_endif(self):
+        makefile = ("ifeq ($(SELECT),yes)\nifeq (1,1)\ninclude switch.mk\nall:\nendif\n"
+                    "{0}@echo first-$@ > result\nelse\nwrong:\nendif\n"
+                    "{0}@echo second-$@ >> result\n")
+        for root in self.cases(""):
+            for prefix in (">", "!"):
+                (root / "switch.mk").write_text(f".RECIPEPREFIX := {prefix}\n")
+                (root / "Makefile").write_text(makefile.format(prefix))
+                self.invoke("SELECT=yes", "all")
+                self.assertEqual((root / "result").read_text(), "first-all\nsecond-all\n")
+
+    def test_prefix_does_not_resume_an_unrelated_rule(self):
+        for included, tail in (("all:\n", ""), ("", "all:\nX := changed\n")):
+            for root in self.cases(
+                    "ifeq (1,1)\ninclude switch.mk\n" + tail + "endif\n>@touch wrong\n",
+                    {"switch.mk": ".RECIPEPREFIX := >\n" + included}):
+                result = self.invoke("all", fail=True)
+                self.assertIn("commands commence before first target", result.stderr)
+                self.assertFalse((root / "wrong").exists())
+
     def test_prefix_includes_and_conditionals(self):
         for root in self.cases(
                 "ifeq ($(SELECT),ok)\n.RECIPEPREFIX := >\nelse\n.RECIPEPREFIX := !\nendif\n"

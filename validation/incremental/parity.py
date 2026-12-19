@@ -39,6 +39,12 @@ def cases():
     }
     for name, (makefile, expected) in simple.items():
         yield name, dict(files={"Makefile": makefile}, expected=expected)
+    yield "private-global-export", dict(
+        files={"Makefile": "private export LOCAL_ONLY := secret\nresult:\n"
+               "\t@echo '$(LOCAL_ONLY)':\"$$LOCAL_ONLY\" > $@\n"
+               "\t@$(MAKE) -f sub.mk child\n",
+               "sub.mk": "child:\n\t@echo '$(LOCAL_ONLY)':\"$$LOCAL_ONLY\" > $@\n"},
+        expected={"result": ":\n", "child": ":\n"})
     yield "command-line", dict(
         files={"Makefile": "result:\n\t@echo '$(VALUE) $(filter -O%,$(MAKEFLAGS))' > $@\n"},
         args=["--eval=VALUE := cli", "--jobserver-style=fifo", "-Otarget", "result"],
@@ -69,6 +75,10 @@ def cases():
                            expected={"result": "done\n"})
     yield "recipe-prefix", dict(files={"Makefile": "include prefix.mk\nresult:\n>@echo yes > $@\n",
                                        "prefix.mk": ".RECIPEPREFIX := >\n"}, expected={"result": "yes\n"})
+    yield "recipe-after-endif", dict(
+        files={"Makefile": "ifeq (yes,yes)\ninclude prefix.mk\nresult:\nendif\n>@echo $@ > $@\n",
+               "prefix.mk": ".RECIPEPREFIX := >\n"},
+        expected={"result": "result\n"})
     yield "extra", dict(files={"Makefile": "result: input\n\t@cat $^ config > $@\n"
                                "result: .EXTRA_PREREQS := config\n", "input": "a", "config": "b"},
                         expected={"result": "ab"}, edit=("config", "c"), after={"result": "ac"})
