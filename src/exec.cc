@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Check newly visited source leaves before queuing an unchanged consumer.
 // Record ready, admission, recipe and dependency events for opt-in timelines.
 // Account for all files produced by grouped recipes and virtual timestamps.
 // Rebuild cleaned implicit inputs before their forced consumers.
@@ -1152,6 +1153,25 @@ class Executor {
       std::unordered_map<Symbol, size_t> ids;
       std::vector<unsigned char> colors;
       constexpr size_t completed = static_cast<size_t>(-1);
+      // Compiler depfiles often give each header an empty rule. Existing
+      // leaves can enter the immutable input snapshot without a ready task.
+      auto source = [](const DepNode& node) {
+        return !node.is_phony && node.cmds.empty() && node.deps.empty() &&
+               node.order_onlys.empty() && node.validations.empty() &&
+               node.implicit_outputs.empty() &&
+               node.DoubleColon().inputs.empty() &&
+               !node.vpath_provider.IsValid();
+      };
+      auto finish = [&](const DepNode& node, FileStamp stamp,
+                        const char* reason) {
+        if (g_flags.timeline)
+          TraceComplete(node, reason);
+        node.execution_updated = false;
+        ce_.RememberSource(node.output, stamp);
+        done_.emplace(node.output, NodeState{NodeOutcome::Succeeded, stamp});
+        ids.emplace(node.output, completed);
+        return completed;
+      };
       auto add = [&](const DepNode* node, const char* parent) {
         struct stat metadata;
         const bool present = ObserveFile(node->output.c_str(), &metadata);
@@ -1176,39 +1196,28 @@ class Executor {
                       edge.second->is_phony)
                     return false;
                   const auto it = done_.find(edge.first);
-                  return it != done_.end() &&
-                         it->second.outcome == NodeOutcome::Succeeded &&
+                  if (it == done_.end()) {
+                    // Visit a previously unseen leaf exactly as the ordinary
+                    // walk would. Missing files still need its full checks.
+                    if (!source(*edge.second) || ids.count(edge.first))
+                      return false;
+                    struct stat st;
+                    if (!ObserveFile(edge.first.c_str(), &st))
+                      return false;
+                    auto stamp = FileStamp::FromStat(st);
+                    if (!stamp.exists())
+                      return false;
+                    finish(*edge.second, stamp, "source");
+                    return !(stamp > Resolution(*node, timestamp));
+                  }
+                  return it->second.outcome == NodeOutcome::Succeeded &&
                          it->second.timestamp.exists() &&
                          !(it->second.timestamp > Resolution(*node, timestamp));
                 })) {
-          if (g_flags.timeline)
-            TraceComplete(*node, "current");
-          node->execution_updated = false;
-          ce_.RememberSource(node->output, timestamp);
-          done_.emplace(node->output,
-                        NodeState{NodeOutcome::Succeeded, timestamp});
-          ids.emplace(node->output, completed);
-          return completed;
+          return finish(*node, timestamp, "current");
         }
-        // Compiler dependency records often give every header an empty
-        // rule. Existing inputs need only their observed timestamp. Leave
-        // missing inputs to StartNode and FinishNode for errors or logical
-        // updates, and keep producer and alias handling on the normal path.
-        if (!g_flags.explain && timestamp.exists() && !node->is_phony &&
-            node->cmds.empty() && node->deps.empty() &&
-            node->order_onlys.empty() && node->validations.empty() &&
-            node->implicit_outputs.empty() &&
-            node->DoubleColon().inputs.empty() &&
-            !node->vpath_provider.IsValid()) {
-          if (g_flags.timeline)
-            TraceComplete(*node, "source");
-          node->execution_updated = false;
-          ce_.RememberSource(node->output, timestamp);
-          done_.emplace(node->output,
-                        NodeState{NodeOutcome::Succeeded, timestamp});
-          ids.emplace(node->output, completed);
-          return completed;
-        }
+        if (!g_flags.explain && timestamp.exists() && source(*node))
+          return finish(*node, timestamp, "source");
         const size_t id = nodes.size();
         ids.emplace(node->output, id);
         nodes.push_back(node);

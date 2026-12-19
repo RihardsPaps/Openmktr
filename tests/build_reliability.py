@@ -359,6 +359,28 @@ class Reliability(unittest.TestCase):
         self.run_tool(BIN, "--track-commands", "-q", "app", "VALUE=3", status=1)
         self.assertEqual(self.read("log"), "run\nrun\n")
 
+    def test_unique_inputs_skip_current_jobs_without_losing_edits_or_errors(self):
+        count = 64
+        self.fixture(".PHONY: all\nall: " + " ".join(f"o{i}" for i in range(count)) +
+                     "\n" + "".join(f"o{i}: i{i} common\n\t@echo $@ >> actions; cp $< $@\n"
+                                    for i in range(count)))
+        os.utime(self.put("common", ""), (1, 1))
+        for i in range(count):
+            os.utime(self.put(f"i{i}", "old"), (1, 1))
+            os.utime(self.put(f"o{i}", "old"), (2, 2))
+        self.build((), "--stat_logs=off", "--stats_json=report.json", "all")
+        stats = json.loads(self.read("report.json"))
+        self.assertEqual(stats["counters"]["scheduler_nodes"], 1)
+        self.put("i17", "updated")
+        (self.root / "o29").unlink()
+        self.build((), "all")
+        self.assertCountEqual(self.read("actions").splitlines(), ["o17", "o29"])
+        self.assertEqual(self.read("o17"), "updated")
+        self.build((), "all")
+        self.assertEqual(len(self.read("actions").splitlines()), 2)
+        (self.root / "i4").unlink()
+        self.build((), "all", fail=True)
+
     def test_shared_ninja_setup_keeps_quoting_and_exports(self):
         self.fixture("")
         sub = self.root / "source dir's test"

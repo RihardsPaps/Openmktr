@@ -5,7 +5,7 @@ These observations apply to the indicated candidate and cases. The missing-edge
 control passes only if its consumer fails before the producer runs.
 
 Reference GNU Make 4.4.1 and Ninja 1.13.2.
-Openmktr candidate SHA-256 `8b40462f9534a57cc70bf1cde3c1e2abff37d8196ee4e3c58150ae15caac6f64`.
+Openmktr candidate SHA-256 `f99b62392370e83af66a5006edc51a0e6d0505442cd34541c5782bd5c427f9f2`.
 
 | Probe | Jobs | Seeds | Direct | Managed | Standalone |
 | --- | --- | --- | --- | --- | --- |
