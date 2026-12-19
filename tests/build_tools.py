@@ -135,7 +135,12 @@ class BuildTools(unittest.TestCase):
             self.invoke(*mode, "main.o")
             original = obj.read_bytes()
             audit = self.invoke(*mode, "--check-deps", "--json", "main.o", status=1)
-            self.assertEqual(json.loads(audit.stdout)["checks"][0]["missing"], ["config.h"])
+            # Clang can inject additional headers (e.g. Gentoo fortify).
+            # -MP emits an empty rule for every header, excluding main.c.
+            missing = json.loads(audit.stdout)["checks"][0]["missing"]
+            records = (self.root / "main.d").read_text().splitlines()
+            self.assertIn("config.h", missing)
+            self.assertCountEqual(missing, [line[:-1] for line in records if line.endswith(":")])
             self.assertIn("-include main.d",
                           self.invoke(*mode, "--check-deps", "main.o", status=1).stdout)
             makefile.write_text(body + "-include main.d\n")
@@ -184,6 +189,28 @@ class BuildTools(unittest.TestCase):
                 self.assertIn(f"jobs={jobs}", result.stderr)
                 self.assertIn("Ninja execution time" if mode else "Direct total", result.stderr)
                 self.assertIn(f"-j{jobs}", (self.root / "jobs").read_text())
+
+    def test_force_recreates_missing_implicit_intermediate_before_consumer(self):
+        (self.root / "Makefile").write_text(
+            "%.out: %.mid\n\t@cat $< > $@\n\t@echo parent >> $*.log\n"
+            "%.mid: %.src\n\t@cp $< $@\n\t@echo middle >> $*.log\n")
+        for mode in MODES:
+            for jobs in (1, 4):
+                with self.subTest(mode=mode, jobs=jobs):
+                    name = f"chain{len(mode)}-{jobs}"
+                    (self.root / f"{name}.src").write_text("source\n")
+                    mid = self.root / f"{name}.mid"
+                    out = self.root / f"{name}.out"
+                    log = self.root / f"{name}.log"
+                    args = (*mode, f"-j{jobs}", out.name)
+                    self.invoke(*args)
+                    self.assertFalse(mid.exists())
+                    self.invoke(*args)
+                    self.assertEqual(log.read_text(), "middle\nparent\n")
+                    self.invoke(*args, "-B")
+                    self.assertEqual(out.read_text(), "source\n")
+                    self.assertEqual(log.read_text(), "middle\nparent\n" * 2)
+                    self.assertFalse(mid.exists())
 
     def test_forced_include_remake_does_not_restart_forever(self):
         (self.root / "Makefile").write_text(

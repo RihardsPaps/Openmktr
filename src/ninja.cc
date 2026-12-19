@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep forced builds from reusing cleaned intermediate chains.
 // Force scheduled recipes on request even when outputs exist.
 // Discover static recursive fanout after repeated native Ninja builds.
 // Seal optional native timestamp checks alongside pinned recipe commands.
@@ -1326,8 +1327,8 @@ class NinjaGenerator {
         intermediate_consumer_proofs_[root] = path;
       }
     };
-    if (!node->intermediate || intermediate_required_.count(node) ||
-        !g_flags.what_if_files.empty())
+    if (g_flags.always_make || !node->intermediate ||
+        intermediate_required_.count(node) || !g_flags.what_if_files.empty())
       return "";
     std::vector<const DepNode*> pending{node}, roots;
     std::unordered_set<const DepNode*> seen;

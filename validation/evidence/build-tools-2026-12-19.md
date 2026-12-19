@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # Build tools and Make compatibility measurements
 
-On 19 December 2026 we compared the local C++ candidate against commit
+On 19 December 2026 we compared the code in `3d87426` against commit
 `01b0d93c72a694b3e453328b68cb50d10e1de0e0` in the pinned Linux x86_64
 Chimera image. Both used the production Ninja graph, Clang 23.1.7, ThinLTO,
 libc++, musl 1.2.6, Python 3.14.11 and Ninja 1.13.2. The executable version
@@ -9,6 +9,23 @@ labels were the full baseline hash and the short base identifier `01b0d93`
 respectively. File and binary hashes in the [measurement archive](build-tools-2026-12-19.zip)
 identify the tested local changes. A [checksum](build-tools-2026-12-19.zip.sha256)
 covers the archive.
+
+## Follow-up after PR review
+
+The follow-up fixed forced rebuilds of missing implicit intermediates.
+An unchanged second invocation still skips the cleaned intermediate. With
+`-B`, the producer must run before its consumer. The regression reproduced
+on `3d87426` and passed with the fix in Direct and managed Ninja at one and
+four jobs.
+
+We repeated the comparison against the same baseline in Chimera with a
+four-CPU quota. All 12 paired intervals included zero change across 1,045
+new pairs. Median paired changes were -0.37% for Direct no-op, -0.36% for
+managed Ninja no-op, and +0.65% for standalone regeneration. Median paired
+peak RSS differences were -4 KiB on conversion and -98 KiB on regeneration.
+The executable measured 6,822,232 bytes. The archive includes these results
+in `review-bench.json`, `review-pairs.json`, `review-rss.json` and
+`review-sha256.json`. The detailed tables below describe the first commit.
 
 ## What changed
 

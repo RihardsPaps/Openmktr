@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Rebuild cleaned implicit inputs before their forced consumers.
 // Apply forced rebuilding after checking for real recipes.
 // Batch durable runtime metadata publication while remaking included files.
 // Preserve order-only work when skipping missing implicit intermediates.
@@ -255,6 +256,10 @@ class Executor {
   bool DependenciesAreCurrent(const DepNode& root,
                               FileStamp target,
                               const DepNode& skipped) {
+    // Both traversals may skip a missing intermediate only when its
+    // consumer will stay current. A forced recipe needs the input on disk.
+    if (g_flags.always_make)
+      return false;
     struct FreshnessVisit {
       const DepNode* node;
       FileStamp target;
