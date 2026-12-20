@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Initialize private binding state.
 // Insert recursive append separators only between nonempty definitions.
 // Avoid a leading separator when appending to an empty simple variable.
 // Keep visibility and diagnostic text only on annotated variables.
@@ -91,7 +92,8 @@ Var::Var(VarOrigin origin, Frame* definition, Loc loc)
       readonly_(false),
       deprecated_(false),
       obsolete_(false),
-      self_referential_(false) {
+      self_referential_(false),
+      private_(false) {
   MarkFingerprintChanged();
 }
 

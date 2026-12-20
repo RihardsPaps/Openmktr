@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Represent private, escaped immediate and shell variable assignments.
 // Borrow session-owned expressions and drop unused statement text and logging.
 // Own invocation state and publish coherent generations with typed freshness.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -41,12 +42,15 @@ enum struct AssignOp : char {
   COLON_EQ,
   PLUS_EQ,
   QUESTION_EQ,
+  SHELL_EQ,
+  ESCAPED_EQ,
 };
 
 enum struct AssignDirective {
   NONE = 0,
   OVERRIDE = 1,
   EXPORT = 2,
+  PRIVATE = 4,
 };
 
 enum struct CondOp {
@@ -117,6 +121,8 @@ struct CommandStmt : public Stmt {
 };
 
 struct IfStmt : public Stmt {
+  // Borrow the cached file to re-lex a branch after an included prefix change.
+  std::string_view file_text;
   CondOp op;
   Value* lhs;
   Value* rhs;

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Handle escaped spaces and colons in ordinary and deferred path lists.
 // Stream ordinary prerequisites without an intermediate word vector.
 // Intern ordinary prerequisites directly from their expanded text.
 // Skip unused wait groups and allocate deferred expressions on demand.
@@ -43,7 +44,8 @@ namespace {
 
 // Escaped references survive the first expansion as make expressions. Their
 // argument whitespace must not split the expression into file names.
-std::vector<std::string_view> DeferredPrerequisiteWords(std::string_view text) {
+std::vector<std::string_view> DeferredPrerequisiteWords(std::string_view text,
+                                                        bool secondary = true) {
   std::vector<std::string_view> words;
   std::vector<char> closing;
   size_t start = std::string_view::npos;
@@ -57,8 +59,10 @@ std::vector<std::string_view> DeferredPrerequisiteWords(std::string_view text) {
     }
     if (start == std::string_view::npos)
       start = i;
-    if (c == '$' && i + 1 < text.size() &&
-        (text[i + 1] == '(' || text[i + 1] == '{')) {
+    if (closing.empty() && c == '\\' && i + 1 < text.size()) {
+      ++i;
+    } else if (secondary && c == '$' && i + 1 < text.size() &&
+               (text[i + 1] == '(' || text[i + 1] == '{')) {
       closing.push_back(text[++i] == '(' ? ')' : '}');
     } else if (!closing.empty()) {
       if (c == '(' || c == '{')
@@ -73,6 +77,41 @@ std::vector<std::string_view> DeferredPrerequisiteWords(std::string_view text) {
 }
 
 }  // namespace
+
+size_t Rule::RuleColon(std::string_view text) {
+  for (size_t colon = text.find(':'); colon != text.npos;
+       colon = text.find(':', colon + 1)) {
+    size_t start = colon;
+    while (start && text[start - 1] == '\\')
+      --start;
+    if ((colon - start) % 2 == 0)
+      return colon;
+  }
+  return text.npos;
+}
+
+std::vector<std::string> Rule::QuotedPaths(std::string_view text,
+                                           bool secondary) {
+  std::vector<std::string> result;
+  for (auto word : DeferredPrerequisiteWords(text, secondary)) {
+    auto& path = result.emplace_back();
+    path.reserve(word.size());
+    for (size_t i = 0; i < word.size();) {
+      if (word[i] != '\\') {
+        path += word[i++];
+        continue;
+      }
+      const size_t start = i;
+      while (i < word.size() && word[i] == '\\')
+        ++i;
+      const bool quotes_separator =
+          i == word.size() || word[i] == ':' ||
+          isspace(static_cast<unsigned char>(word[i]));
+      path.append((i - start) / (quotes_separator ? 2 : 1), '\\');
+    }
+  }
+  return result;
+}
 
 Rule::Rule()
     : is_double_colon(false),
@@ -96,7 +135,7 @@ void Rule::ParseSecondaryInputs(
   // separator remain identical to ordinary prerequisites.
   Loc secondary_loc = loc;
   std::string_view prerequisites = secondary_prerequisites;
-  const size_t static_pattern_colon = prerequisites.find(':');
+  const size_t static_pattern_colon = RuleColon(prerequisites);
   if (static_pattern_colon != std::string_view::npos)
     prerequisites = prerequisites.substr(static_pattern_colon + 1);
   bool is_order_only = false;
@@ -212,7 +251,10 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
     Symbol input_sym = Intern(trimmed);
     add_input(input_sym);
   };
-  if (secondary_expansion) {
+  if (inputs_str.find('\\') != inputs_str.npos) {
+    for (const auto& word : QuotedPaths(inputs_str, secondary_expansion))
+      parse(word);
+  } else if (secondary_expansion) {
     for (auto word : DeferredPrerequisiteWords(inputs_str))
       parse(word);
   } else {
@@ -249,7 +291,7 @@ void Rule::ParsePrerequisites(const std::string_view& line,
     prereq_string = line.substr(0, separator_pos);
   }
 
-  if ((separator_pos = prereq_string.find(':')) == std::string::npos) {
+  if ((separator_pos = RuleColon(prereq_string)) == std::string::npos) {
     // Simple prerequisites
     ParseInputs(prereq_string);
     return;

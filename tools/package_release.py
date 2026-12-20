@@ -6,8 +6,11 @@ SPDX-License-Identifier: MPL-2.0
 """
 
 import argparse
+import gzip
 import hashlib
 import io
+import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -25,8 +28,15 @@ LICENSE_FILES = (
 )
 SUPPORT_FILES = {'bin/omktr-compare': 'validation/incremental.py',
                  'install.sh': 'packaging/install.sh',
+                 'install_version.py': 'packaging/install_version.py',
                  'LICENSES/musl-COPYRIGHT.txt': 'LICENSES/musl-COPYRIGHT.txt',
                  'docs/build-tools.md': 'docs/build-tools.md',
+                 'docs/make-semantics.md': 'docs/make-semantics.md',
+                 'docs/timeline.md': 'docs/timeline.md',
+                 'docs/workspace-experiments.md': 'docs/workspace-experiments.md',
+                 'docs/workspace-reuse-trial.json': 'docs/workspace-reuse-trial.json',
+                 'docs/switching.md': 'docs/switching.md',
+                 'docs/tested-features.md': 'docs/tested-features.md',
                  'bin/omktr-workspace': 'tools/omktr_workspace.py',
                  'docs/workspaces.md': 'docs/workspaces.md',
                  'docs/dependencies.md': 'docs/dependencies.md',
@@ -35,13 +45,15 @@ SUPPORT_FILES = {'bin/omktr-compare': 'validation/incremental.py',
                  'packaging/gentoo/README.md': 'packaging/gentoo/README.md'}
 
 
-def musl_interpreter(data, *, static=False):
-    """Read PT_INTERP from an ELF64 little-endian x86_64 executable."""
-    if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', data, 18)[0] != 62:
-        raise ValueError('Expected an ELF64 x86_64 executable')
+def musl_interpreter(data, *, static=False, architecture="x86_64"):
+    """Inspect an ELF64 little-endian candidate. Publication remains x86_64 only."""
+    machine = {"x86_64": 62, "aarch64": 183}.get(architecture)
+    if (not machine or len(data) < 64 or data[:6] != b'\x7fELF\x02\x01'
+            or struct.unpack_from('<H', data, 18)[0] != machine):
+        raise ValueError(f'Expected an ELF64 {architecture} executable')
     offset = struct.unpack_from('<Q', data, 32)[0]
     size, count = struct.unpack_from('<HH', data, 54)
-    if size < 56:
+    if size < 56 or offset + size * count > len(data):
         raise ValueError('Invalid ELF program header size')
     for index in range(count):
         header = offset + index * size
@@ -52,8 +64,8 @@ def musl_interpreter(data, *, static=False):
             start = struct.unpack_from('<Q', data, header + 8)[0]
             length = struct.unpack_from('<Q', data, header + 32)[0]
             interpreter = data[start:start + length]
-            if interpreter != b'/lib/ld-musl-x86_64.so.1\0':
-                raise ValueError('Binary must use the x86_64 musl loader')
+            if interpreter != f'/lib/ld-musl-{architecture}.so.1\0'.encode():
+                raise ValueError(f'Binary must use the {architecture} musl loader')
             return interpreter[:-1].decode()
     if static:
         if not any(struct.unpack_from('<I', data, offset + i * size)[0] == 1
@@ -95,6 +107,9 @@ def package(version, revision, repository, output, portable=None):
         raise ValueError('Binary revision does not match release source')
     interpreter = musl_interpreter(files['bin/omktr'])
     dependencies = subprocess.check_output(['ldd', str(binary)], text=True)
+    # musl ldd prints randomized load addresses. Keep the actual sonames and
+    # loader paths, which are what users need to diagnose missing libraries.
+    dependencies = re.sub(r' \(0x[0-9a-fA-F]+\)(?=\s*$)', '', dependencies, flags=re.M)
     if any(name in dependencies for name in ('libstdc++', 'libgcc_s', 'libc.so.6')):
         raise ValueError('Binary has an unwanted GNU runtime dependency')
     source_url = f'https://github.com/{repository}/releases/download/{version}/{source.name}'
@@ -107,8 +122,10 @@ reference image digest are included in tools/dependencies.json and
 tools/chimera-packages.lock; see docs/dependencies.md for the upgrade policy.
 
 For an optional local installation, run sh install.sh "$HOME/.local" from
-the extracted directory. See docs/build-tools.md for editor integration,
-dependency checks, profiles and optional comparison with external GNU Make.
+the extracted directory. To keep versions side by side, choose
+sh install.sh --versioned "$HOME/.local" from the first install onward.
+See docs/switching.md for switching and removal, docs/build-tools.md for
+editor integration, profiles and optional comparison with external GNU Make.
 Extract this archive, then run ./{prefix}/bin/omktr --version. Keep the accompanying
 LICENSE, NOTICE, LICENSES/, and docs/LICENSING.md when redistributing it.
 Fork contributions use MPL 2.0; upstream material retains Apache 2.0 terms.
@@ -167,10 +184,20 @@ graphs; recipes use the shell and tools supplied by your Makefile.
 
 
 def write_archive(binary_archive, prefix, files):
-    with tarfile.open(binary_archive, 'w:gz') as archive:
-        for name, data in files.items():
+    epoch = int(os.environ.get('SOURCE_DATE_EPOCH', '0'))
+    if not 0 <= epoch <= 0xffffffff:
+        raise ValueError('SOURCE_DATE_EPOCH is outside the gzip timestamp range')
+    index = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    files = {**files, 'files.json': (json.dumps(index, sort_keys=True) + '\n').encode()}
+    # Suppress the destination filename in the gzip header as well as its
+    # wall-clock timestamp. Do not mutate the caller's reusable payload map.
+    with binary_archive.open('wb') as output, \
+            gzip.GzipFile(filename='', mode='wb', fileobj=output, mtime=epoch, compresslevel=9) as stream, \
+            tarfile.open(fileobj=stream, mode='w') as archive:
+        for name, data in sorted(files.items()):
             info = tarfile.TarInfo(f'{prefix}/{name}')
             info.size = len(data)
+            info.mtime = epoch
             info.mode = 0o755 if name.startswith('bin/') else 0o644
             archive.addfile(info, io.BytesIO(data))
 

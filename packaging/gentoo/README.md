@@ -180,7 +180,8 @@ Tkinter, and authentication on Save. Installation activates no packages.
 `omktr-manager gui` and `omktr-manager tui` browse packages as the current user.
 System changes authenticate through `pkexec`; the graphical process stays
 unprivileged. Without polkit, preview changes and run the equivalent CLI as an
-administrator. Private workspace inspection also authenticates.
+administrator. Workspace inspection as the cache owner runs locally.
+Access to another user's private cache requires authentication.
 
 ```sh
 omktr-manager packages --filter installed --search sys-libs --json
@@ -194,6 +195,7 @@ omktr-manager setup-workspaces
 omktr-manager configure category/package --set mode=ninja --set workspace=true
 omktr-manager workspaces --workspace-action list
 omktr-manager workspaces --workspace-action pack --name CATEGORY/PN:SLOT:CHOST --profile PROFILE --compression xz
+omktr-manager workspaces --workspace-action prune --max-bytes 10737418240
 ```
 
 Core settings are `mode`, `jobs`, `load`, `graph`, `recursive_cache`, `strict`,
@@ -225,7 +227,51 @@ invalidates the preview. Authentication failures retain pending changes.
 The Workspace manager provides inline fields for workspace/profile selection,
 compression and idle age. Refresh / List discovers retained workspace names;
 Status, Pack, Unpack and Compress idle use the entered selectors. Compress idle
-retains data. The TUI keeps its existing keyboard and text-input workflow.
+retains data.
+
+### Review cleanup
+
+The CLI, GUI and TUI all show the same package and profile selection, reasons
+for keeping profiles, packing candidates, projected logical size and selected
+allocation. Review rows marked `DELETE` before permanently deleting archives.
+The manager always submits the reviewed ID and the backend checks the plan
+again under lock.
+
+- In the GUI enter the budget in bytes, select **Preview cleanup**, review the
+  list and choose **Apply reviewed cleanup** to open the confirmation dialog.
+- In the TUI press `x` and choose `prune`. Enter the idle age, root, optional
+  workspace name and budget. Enter `DELETE` only to confirm removal.
+- For scripts, use `--json` on the preview command above to get `review_id`.
+  Repeat it with the same scope and `--apply-review ID` to confirm.
+
+### Try one package
+
+Use an unprivileged account and a trusted, freshly prepared Makefile tree
+without symlinks. This runs real commands in a temporary copy using the
+installed phase adapter. It sets `DESTDIR` and `D` for staged installation.
+Recipes can ignore those settings or access the host. Use an isolated
+environment when testing install and uninstall targets.
+
+```sh
+omktr-manager trial category/package --source /path/to/prepared \
+  --set mode=ninja --phase configure=configure \
+  --phase compile=all --phase compile=all --phase test=test \
+  --phase install=install --phase remove=uninstall > trial.json
+```
+
+Choose actual Make goals for the package. Omitting `--phase` runs
+`compile=all` twice. Only compilation uses the selected Ninja mode. Other
+phases use Direct. The JSON report includes the source digest, optional
+temporary workspace profile, effective mode, changed regular file count,
+staged files, elapsed time and exit status per phase. A failed phase stops
+the trial. The report also contains proposed activation and rollback diffs.
+The manager leaves package configuration untouched.
+
+`--set workspace=true` requires Ninja mode and configured workspace hooks.
+This trial uses a private standalone workspace. It exercises the adapter
+against prepared Make goals and cannot establish full ebuild, sandbox, Gentoo
+Prefix or merge compatibility. Normal Portage workspace restrictions still
+apply. See [workspace storage](../../docs/workspaces.md) for cache maintenance.
 
 ### GUI screenshots
 

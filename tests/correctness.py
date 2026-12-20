@@ -1014,12 +1014,12 @@ class BuildCorrectness(unittest.TestCase):
         self.assertFalse((self.directory / "ran").exists())
 
     def test_strict_compat_rejects_known_gaps_with_source(self):
-        self.makefile(".NOTINTERMEDIATE: out\nall:\n\t@:\n")
+        self.makefile(".NOTINTERMEDIATE: out\n.INTERMEDIATE: out\nall:\n\t@:\n")
         for mode in ((), ("--ninja",)):
             status, output = self.direct(*mode, "--strict-compat", success=False)
             self.assertNotEqual(status, 0)
             self.assertIn("Makefile:1:", output)
-            self.assertIn("--strict-compat: .NOTINTERMEDIATE", output)
+            self.assertIn(".NOTINTERMEDIATE conflicts with .INTERMEDIATE", output)
         self.makefile("all: temp\n.INTERMEDIATE: temp\ntemp:\n\t@touch $@\n")
         self.direct("--strict-compat", "all")
         self.assertFalse((self.directory / "temp").exists())
@@ -1056,7 +1056,7 @@ class BuildCorrectness(unittest.TestCase):
     def test_strict_compat_propagates_to_recursive_children(self):
         self.makefile("all:\n\t@$(MAKE) -f child.mk child\n")
         (self.directory / "child.mk").write_text(
-            ".NOTINTERMEDIATE: child\nchild:\n\t@touch ran\n")
+            ".NOTINTERMEDIATE: child\n.INTERMEDIATE: child\nchild:\n\t@touch ran\n")
         for mode in ("direct", "ninja"):
             if mode == "direct":
                 status, output = self.direct("--strict-compat", success=False)
@@ -1066,7 +1066,7 @@ class BuildCorrectness(unittest.TestCase):
                                                   success=False)
             self.assertNotEqual(status, 0)
             self.assertIn("child.mk:1:", output)
-            self.assertIn("--strict-compat: .NOTINTERMEDIATE", output)
+            self.assertIn(".NOTINTERMEDIATE conflicts with .INTERMEDIATE", output)
             self.assertFalse((self.directory / "ran").exists())
 
     def test_explain_rejects_conflicting_execution_modes(self):

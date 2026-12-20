@@ -437,6 +437,92 @@ def save(backend, plan):
         raise RuntimeError(result.stderr or 'Authentication cancelled or unavailable; pending edits retained. Use the privileged CLI to apply.')
 
 
+def trial_files(tree):
+    """Only regular files in the disposable build directory are measured."""
+    records = {}
+    for folder, dirs, names in os.walk(tree):
+        dirs[:] = [item for item in dirs if item != '.openmktr']
+        for name in names:
+            path = Path(folder) / name
+            if not path.is_symlink() and path.is_file() and name != '.openmktr.lock':
+                info = path.stat()
+                records[str(path.relative_to(tree))] = [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return records
+
+
+def trial(backend, package, values, source, phases, adapter=None):
+    """Run the installed phase adapter in a private tree, never an ebuild or a merge."""
+    import shutil
+    import time
+    phases = phases or ['compile=all', 'compile=all']
+    steps = []
+    for item in phases:
+        phase, _, target = item.partition('=')
+        if phase not in ('configure', 'compile', 'test', 'install', 'remove') or not re.fullmatch(r'[A-Za-z0-9_./+][A-Za-z0-9_./+-]*', target):
+            raise ValueError('use configure, compile, test, install or remove followed by =TARGET')
+        steps.append((phase, target))
+    if not source.is_dir() or not (source / 'Makefile').is_file():
+        raise ValueError('provide a trusted prepared Makefile directory')
+    if (source / '.openmktr').exists() or any(path.is_symlink() for path in source.rglob('*')):
+        raise ValueError('trial requires a source tree without symlinks or previous managed graphs')
+    plan = backend.plan('configure', [package], values)
+    actual = settings({**(backend.show(package)['settings'] or {}), **values})
+    reverse = {'changes': {path: dict(before=change['after'], after=change['before'])
+                           for path, change in plan['changes'].items()}}
+    adapter = Path(adapter) if adapter else Path(__file__).resolve().with_name('omktr-portage')
+    binary = adapter.with_name('omktr')
+    if not adapter.is_file() or not binary.is_file():
+        raise RuntimeError('install the adapter and omktr in the same directory')
+    record = dict(schema=1, package=package, adapter=str(adapter), activation=diff(plan),
+                  rollback=diff(reverse), persistent_workspace=actual['workspace'],
+                  ccache_in_path=bool(shutil.which('ccache')), phases=[], applied=False)
+    with tempfile.TemporaryDirectory(prefix='omktr-trial-') as directory:
+        temporary = Path(directory)
+        if temporary.is_relative_to(source.resolve()):
+            raise RuntimeError('trial source and temporary directory must not overlap')
+        tree, stage = temporary / 'source', temporary / 'stage'
+        stage.mkdir()
+        shutil.copytree(source, tree)
+        fingerprint = hashlib.sha256()
+        for name in sorted(trial_files(tree)):
+            with (tree / name).open('rb') as stream:
+                fingerprint.update(os.fsencode(name) + b'\0' + hashlib.file_digest(stream, 'sha256').digest())
+        record['source_sha256'] = fingerprint.hexdigest()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('OMKTR_PORTAGE_', 'OMKTR_WORKSPACE_'))}
+        for line in environment(actual).splitlines():
+            if line.startswith('export OMKTR_PORTAGE_'):
+                key, value = shlex.split(line)[1].split('=', 1)
+                env[key] = value
+        env.update(DESTDIR=str(stage), D=str(stage), MAKE=str(adapter))
+        if actual['workspace']:
+            prefix = [binary, 'workspace', 'run', '--name', package, '--root', temporary / 'cache']
+            subprocess.run([*prefix, '--source', tree, '--', '/bin/true'], env=env,
+                           cwd=temporary, check=True, stdout=sys.stderr)
+            tree = Path(subprocess.check_output([binary, 'workspace', 'path', '--name', package,
+                                                '--root', temporary / 'cache'], env=env, text=True).strip())
+            record['profile'] = tree.parent.parent.name
+        else:
+            record['profile'] = None
+        options = [flag + actual[key] for key, flag in [('jobs', '-j'), ('load', '-l')] if actual[key]]
+        for phase, target in steps:
+            before = trial_files(tree)
+            args = [adapter, *options, target, 'DESTDIR=' + str(stage)]
+            if actual['workspace']:
+                args = [*prefix, '--', *args]
+            start = time.monotonic_ns()
+            outcome = subprocess.run(args, cwd=tree, env=env | {'EBUILD_PHASE': phase}, stdout=sys.stderr)
+            elapsed = time.monotonic_ns() - start
+            after = trial_files(tree)
+            record['phases'].append(dict(phase=phase, target=target, exit=outcome.returncode,
+                                         mode=actual['mode'] if phase == 'compile' else 'direct',
+                                         elapsed_ns=elapsed, staged_files=len(trial_files(stage)),
+                                         changed_files=sum(before.get(k) != after.get(k) for k in before.keys() | after.keys())))
+            if outcome.returncode:
+                break
+    return record
+
+
+
 def visible_packages(information, query, scope):
     query = query.lower()
     return [p for p, row in information.items() if query in p.lower() and
@@ -479,17 +565,30 @@ class Controller:
 
 
 def workspace(request, elevate=True):
-    allowed = {'action', 'root', 'name', 'profile', 'compression', 'idle_seconds'}
+    allowed = {'action', 'root', 'name', 'profile', 'compression', 'idle_seconds',
+               'max_bytes', 'apply_review'}
     if set(request) - allowed:
         raise ValueError('unknown workspace request field')
     action = request.get('action', 'list')
-    if action not in ('list', 'status', 'pack', 'unpack', 'gc', 'storage'):
+    if action not in ('list', 'status', 'pack', 'unpack', 'gc', 'storage', 'prune'):
         raise ValueError('invalid workspace action')
+    review = request.get('apply_review')
+    if action == 'prune':
+        if not re.fullmatch(r'[0-9]+', str(request.get('max_bytes'))):
+            raise ValueError('enter a nonnegative budget in bytes')
+        if review is not None and not re.fullmatch(r'[a-f0-9]{64}', str(review)):
+            raise ValueError('review the cleanup plan before applying')
+    elif review is not None or request.get('max_bytes') is not None:
+        raise ValueError('budget and review require the prune action')
     root = settings({'root': request.get('root', OPTIONS['root'][0])})['root']
     for parent in (Path(root), *Path(root).parents):
         if parent.is_symlink():
             raise ValueError('workspace root must not traverse symlinks')
-    if elevate and os.geteuid() != 0:
+    try:
+        owned = Path(root).stat().st_uid == os.geteuid()
+    except (FileNotFoundError, PermissionError):
+        owned = False
+    if elevate and not owned and os.geteuid() != 0:
         result = subprocess.run(['pkexec', '/usr/bin/omktr-manager', '_workspace'],
                                 input=json.dumps(request), text=True, capture_output=True)
     else:
@@ -504,14 +603,42 @@ def workspace(request, elevate=True):
             compression = request.get('compression', 'xz')
             if compression not in ('xz', 'zstd'): raise ValueError('invalid compression')
             command += ['--compression', compression]
-        if action == 'gc':
+        if action in ('gc', 'prune', 'storage'):
             idle = float(request.get('idle_seconds', 3600))
             if not math.isfinite(idle) or idle < 0: raise ValueError('invalid idle age')
             command += ['--idle-seconds', str(idle)]
+        if action == 'prune':
+            command += ['--max-bytes', str(request['max_bytes'])]
+            if review is not None:
+                command += ['--apply', '--review-id', str(review)]
         result = subprocess.run(command, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(result.stderr or 'Workspace operation cancelled or failed')
     return result.stdout
+
+
+def cleanup_preview(plan):
+    """Render the helper's exact selection. Never make a second local choice."""
+    lines = [f"Budget {plan['limit_bytes']:,} bytes",
+             f"Logical bytes {plan['bytes_before']:,} → {plan['bytes_after']:,}",
+             f"Selected allocation {plan['selected_allocated_bytes']:,} bytes",
+             f"Minimum after pruning {plan['minimum_bytes'] if plan['minimum_bytes'] is not None else 'unknown'}"]
+    if not plan['within_limit']:
+        lines.append("Protected or busy profiles prevent meeting this budget.")
+    deleting = {(row['name'], row['profile']) for row in plan['selected']}
+    for item in plan['profiles']:
+        if (item['name'], item['profile']) in deleting:
+            label = 'DELETE'
+        elif item['packable']:
+            label = 'Can pack first'
+        else:
+            label = 'Keep'
+        explanation = ', '.join(item['protected']) or 'idle archive'
+        name = json.dumps(item['name'], ensure_ascii=True)[1:-1]
+        lines.append(f"{label}   {name}   {item['profile']}   {item['bytes']:,} bytes   {explanation}")
+    for name in plan['busy_packages']:
+        lines.append(f"Locked package {name}, size unknown")
+    return '\n'.join(lines)
 
 
 class SettingsDraft:
@@ -867,28 +994,56 @@ def gui(backend):
     ttk.Label(workspace_page, text='Private operations may require authentication. Compress idle retains all data.').pack(anchor='w', pady=12)
     form = ttk.Frame(workspace_page); form.pack(fill='x')
     workspace_vars = {}
-    for row, (key, label, default) in enumerate((('root', 'Cache root', OPTIONS['root'][0]), ('name', 'Workspace name (from List)', ''), ('profile', 'Profile (empty selects current)', ''), ('compression', 'Compression', 'xz'), ('idle_seconds', 'Idle age in seconds', '3600'))):
+    for row, (key, label, default) in enumerate((('root', 'Cache root', OPTIONS['root'][0]), ('name', 'Workspace name (from List)', ''), ('profile', 'Profile (empty selects current)', ''), ('compression', 'Compression', 'xz'), ('idle_seconds', 'Idle age in seconds', '3600'), ('max_bytes', 'Cleanup budget in bytes', ''))):
         ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 16), pady=6)
         workspace_vars[key] = tk.StringVar(app, value=default)
         field = ttk.Combobox(form, textvariable=workspace_vars[key], values=('xz', 'zstd'), state='readonly') if key == 'compression' else ttk.Entry(form, textvariable=workspace_vars[key])
         field.grid(row=row, column=1, sticky='ew')
     form.columnconfigure(1, weight=1)
     toolbar = ttk.Frame(workspace_page); toolbar.pack(fill='x', pady=14)
+    cleanup_bar = ttk.Frame(workspace_page); cleanup_bar.pack(fill='x', pady=(0, 8))
     output = tk.Text(workspace_page, wrap='word', height=15, state='disabled'); output.pack(fill='both', expand=True)
+    cleanup_plan = None
     def operation(action):
+        nonlocal cleanup_plan
+        if busy: return
+        apply = action == 'apply-prune'
+        if apply: action = 'prune'
         keys = ['root']
         if action in ('status', 'pack', 'unpack'): keys += ['name', 'profile']
         if action in ('pack', 'gc'): keys.append('compression')
         if action == 'gc': keys.append('idle_seconds')
+        if action == 'prune': keys += ['max_bytes', 'idle_seconds', 'name']
         request = {key: workspace_vars[key].get() for key in keys}
         request['action'] = action
+        if apply:
+            if not cleanup_plan or cleanup_plan[0] != request:
+                status.set('Preview this cleanup before applying.')
+                return
+            plan = cleanup_plan[1]
+            if not plan['selected']:
+                status.set('No eligible profiles selected.')
+                return
+            if not messagebox.askyesno('Confirm permanent deletion',
+                                       f"Delete the {len(plan['selected'])} archived profiles marked DELETE?"):
+                status.set('Cleanup cancelled.')
+                return
+            request['apply_review'] = plan['review_id']
+        cleanup_plan = None
         if action in ('status', 'pack', 'unpack') and not request['name']:
             status.set('Enter a workspace name from Refresh / List.'); return
         def done(result):
+            nonlocal cleanup_plan
+            if action == 'prune' and not apply:
+                plan = json.loads(result)
+                cleanup_plan = request, plan
+                result = cleanup_preview(plan)
             output.configure(state='normal'); output.delete('1.0', 'end'); output.insert('1.0', result.strip() or ('No workspaces found.' if action == 'list' else 'Operation completed without output.')); output.configure(state='disabled')
         background(lambda: workspace(request), done)
     for label, action in (('Refresh / List', 'list'), ('Storage', 'storage'), ('Status', 'status'), ('Pack', 'pack'), ('Unpack', 'unpack'), ('Compress idle', 'gc')):
         auxiliary(toolbar, text=label, command=lambda a=action: operation(a)).pack(side='left', padx=(0, 8))
+    for label, action in (('Preview cleanup', 'prune'), ('Apply reviewed cleanup', 'apply-prune')):
+        auxiliary(cleanup_bar, text=label, command=lambda a=action: operation(a)).pack(side='left', padx=(0, 8))
     def tab_changed(event=None):
         if busy and controller.pending:
             tabs.select(review)
@@ -998,13 +1153,22 @@ def tui(backend):
                     controller.stage(action, sorted(selected), values)
                     message = 'Staged. Press r to review, then s to save.'
                 elif key == ord('x'):
-                    action = ask('Workspace action: list, status, storage, pack, unpack, gc')
+                    action = ask('Workspace action: list, status, storage, pack, unpack, gc, prune')
                     request = dict(action=action)
                     if action in ('status', 'pack', 'unpack'):
                         request['name'] = ask('Workspace name:')
                         request['profile'] = ask('Profile (empty = current):')
                     if action in ('pack', 'gc'): request['compression'] = ask('Compression: xz or zstd') or 'xz'
-                    if action == 'gc': request['idle_seconds'] = ask('Idle seconds (default 3600):') or 3600
+                    if action in ('gc', 'prune'): request['idle_seconds'] = ask('Idle seconds (default 3600):') or 3600
+                    if action == 'prune':
+                        request['root'] = ask('Cache root (Enter for default)') or OPTIONS['root'][0]
+                        request['name'] = ask('Workspace name (Enter for all)')
+                        request['max_bytes'] = ask('Cleanup budget in bytes')
+                        plan = json.loads(work(lambda: workspace(request)))
+                        pager(cleanup_preview(plan))
+                        if not plan['selected'] or ask('Type DELETE to remove the reviewed archives permanently') != 'DELETE':
+                            continue
+                        request['apply_review'] = plan['review_id']
                     pager(work(lambda: workspace(request)) or 'Operation completed without output.')
                 elif key == ord('r'):
                     pager(diff(controller.pending) if controller.pending else 'No pending edits.')
@@ -1035,20 +1199,30 @@ def tui(backend):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('packages', 'show', 'configure', 'disable', 'adopt', 'setup-workspaces', 'workspaces', 'tui', 'gui', 'recover', '_apply', '_workspace'))
+    parser.add_argument('action', choices=('packages', 'show', 'trial', 'configure', 'disable', 'adopt', 'setup-workspaces', 'workspaces', 'tui', 'gui', 'recover', '_apply', '_workspace'))
     parser.add_argument('packages', nargs='*')
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--source', type=Path, help='trusted prepared source directory for trial')
+    parser.add_argument('--phase', action='append', metavar='PHASE=TARGET', help='trial adapter invocation, repeatable')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--search', default='')
     parser.add_argument('--filter', choices=('all', 'installed', 'available', 'configured'), default='all')
     parser.add_argument('--set', action='append', default=[], metavar='OPTION=VALUE')
-    parser.add_argument('--workspace-action', choices=('list', 'status', 'pack', 'unpack', 'gc', 'storage'), default='list')
+    parser.add_argument('--workspace-action', choices=('list', 'status', 'pack', 'unpack', 'gc', 'storage', 'prune'), default='list')
+    parser.add_argument('--max-bytes', type=int)
+    parser.add_argument('--apply-review', help='delete only the archived profiles from this reviewed cleanup ID')
     parser.add_argument('--name')
     parser.add_argument('--profile')
     parser.add_argument('--root', default='/var/cache/openmktr/workspaces')
     parser.add_argument('--compression', choices=('xz', 'zstd'), default='xz')
     parser.add_argument('--idle-seconds', type=float, default=3600)
     args = parser.parse_args()
+    if args.action == 'trial' and (not args.source or len(args.packages) != 1 or args.dry_run):
+        parser.error('trial requires one package and --source, and runs builds on a disposable copy')
+    if args.action != 'trial' and (args.source or args.phase):
+        parser.error('--source and --phase require trial')
+    if args.apply_review is not None and (args.action != 'workspaces' or args.workspace_action != 'prune' or args.dry_run):
+        parser.error('--apply-review requires workspaces --workspace-action prune without --dry-run')
     backend = None if args.action in ('workspaces', '_workspace') else Backend()
     if args.action == '_workspace':
         if os.geteuid() != 0: raise RuntimeError('workspace helper requires root')
@@ -1067,7 +1241,15 @@ def main():
     elif args.action in ('gui', 'tui'):
         (gui if args.action == 'gui' else tui)(backend)
     elif args.action == 'workspaces':
-        print(workspace(dict(action=args.workspace_action, root=args.root, name=args.name, profile=args.profile, compression=args.compression, idle_seconds=args.idle_seconds)), end='')
+        result = workspace(dict(action=args.workspace_action, root=args.root, name=args.name,
+                                profile=args.profile, compression=args.compression, idle_seconds=args.idle_seconds,
+                                max_bytes=args.max_bytes, apply_review=args.apply_review))
+        if args.workspace_action == 'prune' and not args.json and not args.apply_review:
+            plan = json.loads(result)
+            print(cleanup_preview(plan))
+            print('Review ID', plan['review_id'])
+        else:
+            print(result, end='')
     elif args.action in ('packages', 'show'):
         snapshot = backend.snapshot()
         if args.action == 'show':
@@ -1091,6 +1273,12 @@ def main():
                 if value not in ('true', 'false'): raise ValueError('boolean must be true or false')
                 value = value == 'true'
             values[name] = value
+        if args.action == 'trial':
+            result = trial(backend, args.packages[0], values, args.source, args.phase)
+            print(json.dumps(result, indent=2))
+            if result['phases'][-1]['exit']:
+                raise SystemExit(1)
+            return
         if args.action != 'setup-workspaces' and not args.packages:
             parser.error('select at least one package')
         plan = backend.setup({'root': args.root}) if args.action == 'setup-workspaces' else backend.plan(args.action, args.packages, values)
@@ -1101,6 +1289,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (ValueError, RuntimeError, OSError, KeyError) as error:
+    except (ValueError, RuntimeError, OSError, KeyError, subprocess.SubprocessError) as error:
         print('omktr-manager: ' + str(error), file=sys.stderr)
         sys.exit(1)

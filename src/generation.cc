@@ -32,6 +32,7 @@
 #include "scoped_fd.h"
 #include "session.h"
 #include "stats.h"
+#include "timeutil.h"
 
 namespace fs = std::filesystem;
 namespace {
@@ -3301,6 +3302,7 @@ void GenerationTransaction::SetRequiredRecipeDescriptors(
   recipe_descriptor_draft_ = std::move(draft);
 }
 void GenerationTransaction::Commit() {
+  ScopedTimeReporter profile("generation publication time");
   ReuseAttribution attribution("reuse.cost.final_publication");
   SyncObjects();
   const auto& streamed = SessionService<AdviceState>().streamed;
@@ -3542,6 +3544,8 @@ void GenerationTransaction::Commit() {
                     &manifest);
   const auto artifacts = Artifacts(inline_recipe_authority_);
   constexpr size_t required = 4;
+  std::vector<size_t> sync;
+  sync.reserve(std::size(kBundleNames));
   for (size_t i = 0; i < artifacts.size(); ++i) {
     const auto path = directory_ + "/" + artifacts[i];
     if (!fs::exists(path)) {
@@ -3559,19 +3563,25 @@ void GenerationTransaction::Commit() {
       AppendGraphString(artifacts[i], &manifest);
       AppendGraphString(identity, &manifest);
     }
-    if (i >= required)
+    // Stop at the first failing advice chunk. A failed optional cache must
+    // not keep issuing writes to the same unavailable filesystem.
+    if (i >= std::size(kBundleNames))
       SyncFile(path);
+    else
+      sync.push_back(i);
   }
-  // The graph, environment, launcher and stamp are independent private files.
-  // Join all four syncs before publishing their manifest or touching aliases.
-  int errors[required] = {};
-  VisitFileBatches(required, 1, std::clamp(g_flags.num_jobs, 1, int(required)),
+  // Include the native launcher metadata and optional bundle files in the
+  // graph's bounded sync pass. A serial fsync before this batch stalls every
+  // fresh conversion. Keep the manifest and publication barriers after it.
+  int errors[std::size(kBundleNames)] = {};
+  VisitFileBatches(sync.size(), 1,
+                   std::clamp(g_flags.num_jobs, 1, int(required)),
                    [&](size_t begin, size_t end) {
                      for (size_t i = begin; i < end; ++i)
-                       errors[i] =
-                           SyncFileError(directory_ + "/" + artifacts[i]);
+                       errors[sync[i]] =
+                           SyncFileError(directory_ + "/" + artifacts[sync[i]]);
                    });
-  for (size_t i = 0; i < required; ++i) {
+  for (size_t i : sync) {
     if (errors[i]) {
       errno = errors[i];
       PERROR("sync generation artifact %s/%s", directory_.c_str(),

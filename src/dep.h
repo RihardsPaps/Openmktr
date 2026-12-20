@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep the complete output set for explicit grouped actions.
 // Move rebuilt plans as a unit while retaining published node identity.
 // Drop the unused dependency debug declaration.
 // Use the production ordered trace visitor for aggregate checks.
@@ -124,6 +125,7 @@ struct DepPlan {
   std::vector<NamedDepNode> validations;
   bool has_rule;
   bool is_default_target;
+  bool grouped = false;
   bool is_notparallel;
   bool is_phony;
   bool is_restat;

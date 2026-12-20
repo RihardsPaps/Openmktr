@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resume a selected branch's rule after switching to prefix-aware parsing.
+// Honor live recipe prefixes across includes and active conditional branches.
+// Recognize private modifiers and GNU shell and immediate assignment forms.
 // Track literal recipe prefix assignments while reading rules.
 // Store simple continued dependency lists without per-word expression trees.
 // Skip directive lookups for expansions and uppercase assignments.
@@ -37,6 +40,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "eval.h"
 #include "expr.h"
 #include "file.h"
 #include "fileutil.h"
@@ -180,6 +184,8 @@ class Parser {
   struct IfState {
     std::vector<Stmt*>* parent;
     std::vector<Stmt*>* pending_else;
+    bool parent_active = false;
+    bool taken = false;
   };
 
   typedef void (Parser::*DirectiveHandler)(std::string_view line,
@@ -200,7 +206,14 @@ class Parser {
         fixed_lineno_(true),
         argv_assignment_(argv_assignment) {}
 
-  void Parse() {
+  void Parse(Evaluator* immediate = nullptr,
+             int start_line = 1,
+             bool conditional_tail = false) {
+    immediate_ = immediate;
+    // A cached conditional may have installed a rule before changing how
+    // the remaining lines are parsed. Its recipe can follow the endif.
+    if (immediate_ && start_line > 1)
+      after_rule_ = immediate_->HasActiveRule();
     for (l_ = 0; l_ < buf_.size();) {
       size_t lf_cnt = 0;
       size_t e = FindEndOfLine(buf_, l_, &lf_cnt);
@@ -211,7 +224,24 @@ class Parser {
       if (!line.empty() && line.back() == '\r')
         line.remove_suffix(1);
       orig_line_with_directives_ = line;
-      ParseLine(line);
+      if (!immediate_) {
+        ParseLine(line);
+      } else if (loc_.lineno >= start_line) {
+        // Only prefix-sensitive inputs take this path. Each active assignment
+        // or include may change the prefix used to lex the following line.
+        recipe_prefix_ = immediate_->recipe_prefix();
+        if (conditional_tail && if_stack_.empty() && define_name_.empty() &&
+            !(after_rule_ && !line.empty() && line.front() == recipe_prefix_)) {
+          const auto keyword = GetDirective(TrimLeftSpace(line));
+          if (keyword == "else" || keyword == "endif")
+            break;
+        }
+        ParseLine(line);
+        if (active_)
+          for (Stmt* statement : *out_stmts_)
+            statement->Eval(immediate_);
+        out_stmts_->clear();
+      }
       if (!fixed_lineno_)
         loc_.lineno += lf_cnt - 1;
       if (e == buf_.size())
@@ -270,18 +300,33 @@ class Parser {
     if (line.empty() || line[0] == '#')
       return;
 
+    if (!active_) {
+      const auto keyword = GetDirective(line);
+      if (keyword != "ifdef" && keyword != "ifndef" && keyword != "ifeq" &&
+          keyword != "ifneq" && keyword != "else" && keyword != "endif")
+        return;
+    }
     if (!HandleDirective(line))
       ParseRuleOrAssign(line);
+  }
+
+  // Recognize :=, ::= and :::= before treating a colon as a rule separator.
+  static size_t AssignmentEquals(std::string_view line, size_t pos) {
+    if (pos == std::string_view::npos)
+      return pos;
+    size_t end = pos;
+    while (end < line.size() && line[end] == ':' && end - pos < 3)
+      ++end;
+    return end < line.size() && line[end] == '=' ? end : std::string_view::npos;
   }
 
   void ParseRuleOrAssign(std::string_view line) {
     size_t sep = FindThreeOutsideParen(line, ':', '=', ';');
     if (sep == std::string::npos || line[sep] == ';') {
       ParseRule(line, std::string::npos);
-    } else if (line[sep] == '=') {
-      ParseAssign(line, sep);
-    } else if (sep + 1 < line.size() && line[sep + 1] == '=') {
-      ParseAssign(line, sep + 1);
+    } else if (const size_t equals = AssignmentEquals(line, sep);
+               equals != std::string_view::npos) {
+      ParseAssign(line, equals);
     } else if (line[sep] == ':') {
       ParseRule(line, sep);
     } else {
@@ -381,16 +426,10 @@ class Parser {
     AssignOp op;
     ParseAssignStatement(line, separator_pos, &lhs, &rhs, &op);
 
-    // Parsing precedes evaluation. Never silently select a branch or
-    // expand a computed prefix in the wrong variable environment.
-    if (lhs == ".RECIPEPREFIX") {
-      auto value = StripRuleComment(rhs);
-      if (!if_stack_.empty() ||
-          (op != AssignOp::EQ && op != AssignOp::COLON_EQ) ||
-          (!value.empty() && value.front() == '$')) {
-        Error("*** .RECIPEPREFIX requires an unconditional literal assignment");
-        return;
-      }
+    // Keep the ordinary lexical path for parsed eval snippets. File
+    // evaluation rechecks the live binding after each selected statement.
+    if (!immediate_ && lhs == ".RECIPEPREFIX" && if_stack_.empty()) {
+      const auto value = StripRuleComment(rhs);
       recipe_prefix_ = value.empty() ? '\t' : value.front();
     }
 
@@ -477,13 +516,7 @@ class Parser {
     }
     const size_t separator = FindThreeOutsideParen(line, ':', '=', ';');
     define_op_ = AssignOp::EQ;
-    const size_t equals =
-        separator != std::string_view::npos && line[separator] == '='
-            ? separator
-        : separator != std::string_view::npos && separator + 1 < line.size() &&
-                line[separator + 1] == '='
-            ? separator + 1
-            : std::string_view::npos;
+    const size_t equals = AssignmentEquals(line, separator);
     if (equals != std::string_view::npos) {
       std::string_view rhs;
       ParseAssignStatement(line, equals, &define_name_, &rhs, &define_op_);
@@ -549,6 +582,8 @@ class Parser {
                       bool chained) {
     auto* stmt = new IfStmt();
     stmt->set_loc(loc_);
+    if (!fixed_lineno_ && !immediate_)
+      stmt->file_text = buf_;
     const bool negate = directive[2] == 'n';
     if (directive == "ifdef" || directive == "ifndef") {
       stmt->op = negate ? CondOp::IFNDEF : CondOp::IFDEF;
@@ -561,6 +596,16 @@ class Parser {
         Error("*** invalid syntax in conditional.");
         return;
       }
+    }
+    if (immediate_) {
+      if (!chained)
+        if_stack_.push({out_stmts_, &stmt->false_stmts, active_, false});
+      auto& frame = if_stack_.top();
+      frame.pending_else = &stmt->false_stmts;
+      active_ = frame.parent_active && !frame.taken &&
+                immediate_->EvalCondition(stmt);
+      frame.taken |= active_;
+      return;
     }
     out_stmts_->push_back(stmt);
     // An else-if is a nested AST node but shares its parent's endif.
@@ -623,7 +668,10 @@ class Parser {
       Error("*** only one `else' per conditional.");
       return;
     }
-    out_stmts_ = st.pending_else;
+    if (immediate_)
+      active_ = st.parent_active && !st.taken;
+    else
+      out_stmts_ = st.pending_else;
     st.pending_else = nullptr;
     line = TrimLeftSpace(line);
     if (line.empty())
@@ -644,6 +692,8 @@ class Parser {
       return;
     }
     out_stmts_ = if_stack_.top().parent;
+    if (immediate_)
+      active_ = if_stack_.top().parent_active;
     if_stack_.pop();
   }
 
@@ -657,8 +707,9 @@ class Parser {
   }
 
   void ParseModifier(std::string_view line, std::string_view directive) {
-    const auto modifier = directive == "export" ? AssignDirective::EXPORT
-                                                : AssignDirective::OVERRIDE;
+    const auto modifier = directive == "export"    ? AssignDirective::EXPORT
+                          : directive == "private" ? AssignDirective::PRIVATE
+                                                   : AssignDirective::OVERRIDE;
     current_directive_ = static_cast<AssignDirective>(
         static_cast<int>(current_directive_) | static_cast<int>(modifier));
     if (!HandleDirective(line))
@@ -736,6 +787,8 @@ class Parser {
   Loc loc_;
   bool fixed_lineno_;
   bool argv_assignment_ = false;
+  Evaluator* immediate_ = nullptr;
+  bool active_ = true;
 
   const static DirectiveMap make_directives_;
 };
@@ -744,6 +797,31 @@ void Parse(Makefile* mk) {
   COLLECT_STATS("parse file time");
   Parser parser(mk->buf(), mk->filename().c_str(), mk->mutable_stmts());
   parser.Parse();
+}
+
+void EvalMakefile(const Makefile& mk, Evaluator* ev) {
+  int start = 1;
+  // Ordinary files reuse the cached AST. Never reuse a recipe parsed with
+  // the wrong incoming prefix, including a change made by a nested include.
+  if (mk.buf().find(".RECIPEPREFIX") == std::string::npos) {
+    auto stmt = mk.stmts().begin();
+    for (; stmt != mk.stmts().end() && ev->recipe_prefix() == '\t'; ++stmt)
+      (*stmt)->Eval(ev);
+    if (stmt == mk.stmts().end())
+      return;
+    start = (*stmt)->loc().lineno;
+  }
+  std::vector<Stmt*> line;
+  Parser parser(mk.buf(), mk.filename().c_str(), &line);
+  parser.Parse(ev, start);
+}
+
+void EvalConditionalTail(std::string_view file,
+                         const Loc& start,
+                         Evaluator* ev) {
+  std::vector<Stmt*> line;
+  Parser parser(file, start.filename, &line);
+  parser.Parse(ev, start.lineno, true);
 }
 
 void Parse(std::string_view buf,
@@ -775,7 +853,8 @@ const Parser::DirectiveMap Parser::make_directives_ = {
     {"ifndef", &Parser::ParseIf},         {"ifeq", &Parser::ParseIf},
     {"ifneq", &Parser::ParseIf},          {"else", &Parser::ParseElse},
     {"endif", &Parser::ParseEndif},       {"override", &Parser::ParseModifier},
-    {"export", &Parser::ParseModifier},   {"unexport", &Parser::ParseUnexport}};
+    {"private", &Parser::ParseModifier},  {"export", &Parser::ParseModifier},
+    {"unexport", &Parser::ParseUnexport}};
 
 void ParseAssignStatement(std::string_view line,
                           size_t sep,
@@ -787,8 +866,13 @@ void ParseAssignStatement(std::string_view line,
   size_t lhs_end = sep;
   switch (line[sep - 1]) {
     case ':':
-      lhs_end--;
-      *op = AssignOp::COLON_EQ;
+      while (lhs_end > 0 && line[lhs_end - 1] == ':' && sep - lhs_end < 3)
+        --lhs_end;
+      *op = sep - lhs_end == 3 ? AssignOp::ESCAPED_EQ : AssignOp::COLON_EQ;
+      break;
+    case '!':
+      --lhs_end;
+      *op = AssignOp::SHELL_EQ;
       break;
     case '+':
       lhs_end--;
@@ -800,21 +884,6 @@ void ParseAssignStatement(std::string_view line,
       break;
   }
   *lhs = TrimSpace(line.substr(0, lhs_end));
-
-  // GNU Make allows modifiers on target-specific and pattern-specific
-  // assignments.  They are part of the rule syntax, not the variable name.
-  // Keep stripping them here so forms such as
-  //   target: override CXXFLAGS += -mavx
-  // store the assignment under CXXFLAGS.
-  for (;;) {
-    if (HasPrefix(*lhs, "private ")) {
-      *lhs = TrimSpace(lhs->substr(8));
-    } else if (HasPrefix(*lhs, "override ")) {
-      *lhs = TrimSpace(lhs->substr(9));
-    } else {
-      break;
-    }
-  }
 
   *rhs = TrimLeftSpace(line.substr(std::min(sep + 1, line.size())));
 }

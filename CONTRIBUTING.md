@@ -50,6 +50,12 @@ ninja -f build.ninja -j4 omktr tests
 out/ready_queue_test && out/timeutil_test && out/find_test && out/ninja_test && out/strutil_test && out/load_limit_test && out/capsule_sequence_test && out/capsule_graph_test
 python tests/version_generator.py
 python tests/correctness.py
+python tests/build_tools.py
+python tests/build_reliability.py
+python tests/semantics_compat.py
+python tests/timeline.py
+python tests/workspace_lab.py
+python tests/migration.py
 python tests/generated_recipe_reads.py
 python tests/recipe_exports.py
 python tests/shell_export_regeneration.py
@@ -163,6 +169,10 @@ ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/p
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/load_limits.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/architecture.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/correctness.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/build_tools.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/build_reliability.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/semantics_compat.py
+ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/timeline.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/generated_recipe_reads.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/recipe_exports.py
 ASAN_OPTIONS=detect_leaks=0 OMKTR_BINARY="$(pwd)/omktr-sanitized" python tests/shell_export_regeneration.py
@@ -191,6 +201,9 @@ so children that drop UID can still report. After the command group ends,
 the gate seals that directory and archives regular reports with private
 permissions; special entries are rejected without following or opening them.
 
+The [build verification index](docs/build-verification.md) maps the Make
+compatibility, tooling, release and workspace cases to focused checks.
+
 ## Measure performance
 
 See [core runtime refactor](docs/core-refactor.md) for the ready scheduler,
@@ -201,13 +214,21 @@ Build baseline and candidate binaries with the same toolchain. On Linux, run:
 ```sh
 python tests/bench.py ./omktr
 python tests/bench.py ./omktr --baseline /path/to/baseline/omktr
+python tests/bench_builds.py ./omktr --baseline /path/to/baseline/omktr --repeats 7
 ```
 
 Replace `/path/to/baseline/omktr` with the baseline executable. The benchmark
 measures conversion, no-op regeneration, flat and nested parallel execution,
 incremental no-op builds, peak memory, and binary size.
 
-It also reports paired phase samples and complete wall times under `end_to_end`
+The separate `bench_builds.py` alternates both binaries in fresh trees. It checks
+10,000 current files, a single missing output, an edit, Clang with 32 objects
+and `-MP`, and a sequence of ten recursive builds. The JSON includes wall
+times, build profiles, graph sizes and Ninja's dry-run statistics. Output
+checks, file edits and profiling run outside the timed sections. Repeat
+measurements on an idle host before drawing conclusions about small differences.
+
+The original `bench.py` also reports paired phase samples and complete wall times under `end_to_end`
 for a synthetic 32-output copy workload: configuration plus generation and
 execution for a clean build; regeneration checking plus execution for no-op,
 single-source-change, and included-configuration-change builds. Incremental

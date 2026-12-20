@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track optional build timing independently of graph identity.
+// Control developer reports, completeness policy and command tracking.
+// Keep ordered directory and evaluation options and share feature reporting.
 // Keep GNU execution switches distinct from inspection modes.
 // Track individual graph switches independently of default behavior.
 // Borrow positional arguments until evaluation needs target symbols.
@@ -50,6 +53,14 @@
 #include "strutil.h"
 #include "symtab.h"
 
+// Names shared by the Makefile feature probe and the CLI mode report.
+// Advertise a common subset only when both execution paths are covered.
+inline constexpr char kMakeFeatures[] =
+    "target-specific order-only second-expansion else-if undefine oneshell "
+    "output-sync grouped-target extra-prereqs";
+
+class BuildTimeline;
+
 struct Flags {
   enum class GraphOptimizations { kOff, kDefault };
   GraphOptimizations graph_optimizations = GraphOptimizations::kDefault;
@@ -74,6 +85,9 @@ struct Flags {
   bool enable_kati_warnings;
   bool enable_stat_logs;
   const char* stats_json = nullptr;
+  const char* timeline_file = nullptr;
+  BuildTimeline* timeline = nullptr;
+  std::vector<int> timeline_args;
   std::vector<int> diagnostic_arg_indices;
   bool gen_all_targets;
   bool generate_ninja;
@@ -90,11 +104,23 @@ struct Flags {
   bool json = false;
   bool profile = false;
   bool check_deps = false;
+  bool describe_targets = false;
+  bool public_targets = false;
+  bool allow_empty_compdb = false;
+  bool recursive_compdb = false;
+  bool response_files = false;
+  bool trace_commands = false;
+  bool track_commands = false;
+  int minimum_coverage = 0;
+  bool strict_coverage = false;
+  bool fresh_scan = false;
+  bool ninja_missingdeps = false;
   const char* compdb = nullptr;
   bool is_question;
   bool keep_going;
   bool is_touch;
   OutputSync output_sync = OutputSync::kNone;
+  bool explicit_output_sync = false;
   bool is_silent_mode;
   bool is_syntax_check_only;
   bool regen;
@@ -159,7 +185,11 @@ struct Flags {
   std::vector<const char*> makefiles;
   const char* ninja_dir;
   const char* ninja_suffix;
-  const char* working_dir;  // -C <dir>
+  const char*
+      working_dir;  // Last -C, also tested by the fixed-workspace guard.
+  std::vector<const char*> working_dirs;
+  std::vector<std::string> eval_options;
+  void ChangeDirectories() const;
   int num_cpus;
   int num_jobs;
   bool num_jobs_specified = false;
@@ -169,6 +199,7 @@ struct Flags {
   int make_level = 0;
   int remote_num_jobs;
   std::string executable_path;
+  static bool MatchesFile(Symbol path, const std::vector<std::string>& files);
   std::vector<std::string> old_files;
   std::vector<std::string> what_if_files;
   std::vector<std::string> include_dirs;

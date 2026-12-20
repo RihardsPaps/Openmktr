@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share literal driver recognition with opt-in Direct command tracking.
 // Expose literal compiler argument analysis for developer tools.
 // Use ordered node views for aggregate emission validation.
 // Retire the unreachable tagged-root path and keep aggregate and live roots.
@@ -93,6 +94,7 @@ struct CompileAction {
   std::string depfile;
 };
 bool ParseCompileAction(const std::string& command, CompileAction* action);
+bool IsCompilerCommand(const std::string& command);
 
 bool GetDepfileFromCommand(std::string* cmd,
                            std::string* out,

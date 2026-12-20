@@ -64,6 +64,219 @@ class Workspace(unittest.TestCase):
     def profile(self):
         return self.directory().parent.parent
 
+    def auxiliary(self, action, *args, success=True, env=None):
+        result = subprocess.run([os.sys.executable, HELPER, action, *map(str, args)],
+                                env=dict(env or self.env, OMKTR_WORKSPACE_TOOL=str(TOOL)),
+                                text=True, capture_output=True, timeout=30)
+        if not success:
+            self.assertNotEqual(result.returncode, 0)
+            return result
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_diagnose_checks_paths_without_invoking_the_compiler(self):
+        shadow = self.root / "bin"
+        shadow.mkdir()
+        for name in ("clang", "omktr"):
+            command = shadow / name
+            command.write_text("#!/bin/sh\nexit 5\n")
+            command.chmod(0o755)
+        env = dict(self.env, PATH=str(shadow), CC="clang", CXX="custom-tool", MAKEFLAGS="-j3")
+        data = self.auxiliary("diagnose", env=env)
+        self.assertTrue(data["shadowed"])
+        self.assertEqual(data["binary"], str(TOOL))
+        self.assertEqual(data["version"]["name"], "omktr")
+        self.assertEqual(data["jobs"]["requested"], 3)
+        self.assertIsNone(data["ninja"])
+        self.assertFalse(data["ninja_required"])
+        self.assertTrue(data["compilers"]["CC"]["recognized"])
+        self.assertFalse(data["compilers"]["CXX"]["recognized"])
+        self.assertTrue(self.auxiliary("diagnose", "--mode=managed", env=env)["ninja_required"])
+        self.assertFalse(self.cache.exists())
+
+    def test_graph_shape_counts_order_only_edges_and_deep_chains(self):
+        m = self.source / "Makefile"
+        m.write_text("all: left right | stamp\nleft right: common\nstamp common:\n")
+        stats = self.auxiliary("graph", "--source", self.source, "--", "all")
+        self.assertEqual((stats["nodes"], stats["edges"], stats["depth"], stats["width"]), (5, 5, 3, 2))
+        self.assertGreater(stats["serialized_json_bytes"], 0)
+        self.assertFalse((self.source / ".openmktr").exists())
+        m.write_text("".join(f"n{i}: n{i+1}\n" for i in range(1500)) + "n1500:\n")
+        stats = self.auxiliary("graph", "--source", self.source)
+        self.assertEqual((stats["depth"], stats["width"]), (1501, 1))
+        names = " ".join(f"leaf{i}" for i in range(1500))
+        m.write_text(f"all: {names}\n{names}:\n")
+        stats = self.auxiliary("graph", "--source", self.source)
+        self.assertEqual((stats["depth"], stats["width"], stats["edges"]), (2, 1500, 1500))
+        self.auxiliary("graph", "--source", self.source, "--", "-t", success=False)
+
+    def test_measure_distinguishes_compiles_links_sync_and_profile_switches(self):
+        (self.source / "Makefile").write_text(
+            "all: app\napp: app.o\n\t@clang $< -o $@\napp.o: a.c\n\t@clang -c $< -o $@\n")
+        (self.source / "a.c").write_text("int main(void) { return 0; }\n")
+        def measured(count, changed, flags="-O0"):
+            self.build(self.source, "--measure", env=dict(self.env, CFLAGS=flags))
+            result = json.loads(self.command("status").stdout)
+            stats = result["last_build"]
+            self.assertEqual(stats["work"], {"compile": count, "link": count, "other": 0})
+            self.assertEqual(stats["switched"], changed)
+            self.assertGreater(stats["elapsed_ns"], 0)
+            self.assertGreater(stats["synchronization_ns"], 0)
+            self.assertGreaterEqual(stats["estimated_ready_wait_ms"], 0)
+            self.assertTrue(stats["succeeded"])
+        measured(1, True)
+        measured(0, False)
+        (self.source / "a.c").write_text("int main(void) { return 1; }\n")
+        measured(1, False)
+        measured(1, True, "-O2")
+        measured(0, True)
+        self.command("run", "--measure", "--", "/bin/true", env=dict(self.env, CFLAGS="-O0"), success=False)
+        self.assertFalse(json.loads(self.command("status").stdout)["last_build"]["succeeded"])
+
+    def test_memory_policy_limits_plain_builds_and_preserves_explicit_parallelism(self):
+        args = ("--memory-per-job=1048576", "--memory-budget=1048576")
+        self.command("run", "--source", self.source, *args)
+        report = json.loads(self.command("status").stdout)["last_build"]
+        self.assertEqual(report["job_policy"]["jobs"], 1)
+        self.assertTrue(report["job_policy"]["applied"])
+        self.assertIn("peak_child_rss_kib", report)
+        self.build(self.source, *args)
+        self.assertFalse(json.loads(self.command("status").stdout)["last_build"]["job_policy"]["applied"])
+        self.command("run", "--memory-budget=0", success=False)
+        self.command("run", "--memory-per-job=-1", success=False)
+        helper = importlib.util.spec_from_file_location("workspace_test", HELPER)
+        mod = importlib.util.module_from_spec(helper)
+        helper.loader.exec_module(mod)
+        for flags in ("--jobserver-auth=fifo:/parent", "--jobs 2", "sj4", "-j"):
+            with mock.patch.dict(os.environ, OMKTR_WORKSPACE_TOOL=str(TOOL), MAKEFLAGS=flags):
+                command = [str(TOOL), "build"]
+                actual, detail = mod.limit_jobs(command, 1, 2)
+                self.assertEqual(actual, command)
+                if "jobserver" in flags:
+                    self.assertEqual(detail["reason"], "inherited jobserver")
+
+    def test_inherited_single_token_survives_nested_failure_and_recovery(self):
+        fifo = self.root / "token"
+        os.mkfifo(fifo)
+        fd = os.open(fifo, os.O_NONBLOCK | os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        env = dict(self.env, KATI_JOBSERVER_FIFO=str(fifo), KATI_JOBSERVER_RESERVED="0", KATI_JOBS="2")
+        (self.source / "Makefile").write_text("all:\n\t@$(MAKE) -f Child child\n")
+        args = ("run", "--source", self.source, "--memory-per-job=100", "--memory-budget=200")
+        for success in (False, True):
+            (self.source / "Child").write_text("child:\n\t@" + ("echo ok > done" if success else "false") + "\n")
+            os.write(fd, b"x")
+            result = self.command(*args, env=env, success=success)
+            self.assertEqual(result.returncode == 0, success)
+            self.assertEqual(os.read(fd, 8), b"x")
+            stats = json.loads(self.command("status").stdout)["last_build"]
+            self.assertEqual(stats["job_policy"]["reason"], "inherited jobserver")
+            self.assertEqual(stats["succeeded"], success)
+        self.assertEqual((self.directory() / "done").read_text(), "ok\n")
+
+    def test_budget_plan_explains_protection_and_refuses_a_stale_review(self):
+        self.build(self.source)
+        first = self.profile()
+        self.build(self.source, "--context", "two")
+        args = ("prune", "--max-bytes=0", "--idle-seconds=0")
+        initial = json.loads(self.command(*args).stdout)
+        self.assertEqual(initial["protected"]["expanded"]["count"], 2)
+        self.assertEqual(initial["protected"]["current"]["count"], 1)
+        self.assertEqual(initial["minimum_bytes"], initial["bytes_before"])
+        offer, = [row for row in initial["profiles"] if row["packable"]]
+        self.assertEqual(offer["profile"], first.name)
+        self.command("pack", "--profile", first.name)
+        review = json.loads(self.command(*args).stdout)
+        self.assertEqual(review["minimum_bytes"], review["bytes_after"])
+        self.assertGreater(review["selected_allocated_bytes"], 0)
+        archive = first / "content.tar.xz"
+        os.utime(archive, (1, 1))
+        self.assertNotEqual(self.command(*args, "--apply", "--review-id", review["review_id"],
+                                         success=False).returncode, 0)
+        review = json.loads(self.command(*args).stdout)
+        with (first.parent / ".lock").open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            locked = json.loads(self.command(*args).stdout)
+            self.assertIsNone(locked["minimum_bytes"])
+            self.assertIsNone(locked["protected"]["locked_packages"]["bytes"])
+            self.command(*args, "--apply", "--review-id", review["review_id"], success=False)
+        self.build(self.source, "--context", "three")
+        self.command(*args, "--apply", "--review-id", review["review_id"], success=False)
+        self.assertTrue(first.exists())
+        reviewed = json.loads(self.command(*args).stdout)
+        self.command(*args, "--apply", "--review-id", reviewed["review_id"])
+        self.assertFalse(first.exists())
+
+    def test_collect_recipe_packs_preserves_readers_and_rejects_changed_inventory(self):
+        (self.source / "Makefile").write_text("include cfg\nall: app\napp: cfg\n\t@echo $(V) > $@\n")
+        def build(n):
+            (self.source / "cfg").write_text(f"V={n}\n")
+            subprocess.run([TOOL, "build", "all"], cwd=self.source, check=True, capture_output=True, timeout=20)
+        def storage(*extra, success=True):
+            return self.auxiliary("tree-storage", "--source", self.source, *extra, success=success)
+        build(0)
+        graph = self.source / ".openmktr"
+        shutil.copy(graph / "ninja.sh", self.source / "saved.sh")
+        with next(graph.glob(".omktr-generations/*/g-*/.lease")).open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            for i in range(1, 5):
+                build(i)
+            old = storage()["collection"]
+            build(5)
+            storage("--collect-review", old["review_id"], success=False)
+            plan = storage()["collection"]
+            self.assertGreater(len(plan["candidate_packs"]), 0)
+            self.assertEqual(plan["live_descriptors"], 3)
+            with (self.source / ".openmktr.lock").open("r+b") as lock:
+                fcntl.lockf(lock, fcntl.LOCK_EX)
+                self.assertIn("collection_unavailable", storage())
+                storage("--collect-review", plan["review_id"], success=False)
+            # Simulate interruption after descriptor removal, before pack deletion.
+            (graph / ".kati_recipes" / plan["candidate_descriptors"][0]).unlink()
+            fresh = storage()["collection"]
+            self.assertTrue(storage("--collect-review", fresh["review_id"])["collected"])
+            self.assertFalse(storage()["collection"]["candidate_packs"])
+            # Opt-in long run keeps a live older launcher across a thousand
+            # edits. Count regular files as well as filesystem allocation.
+            steps = 1000 if os.environ.get("OMKTR_TEST_RECIPE_RETENTION") else 5
+            plateau = None
+            for i in range(6, steps + 1):
+                build(i)
+                self.assertEqual((self.source / "app").read_text(), f"{i}\n")
+                if i % 100 == 0:
+                    review = storage()["collection"]
+                    storage("--collect-review", review["review_id"])
+                    result = storage()
+                    self.assertEqual(result["collection"]["descriptors"], 3)
+                    self.assertFalse(result["collection"]["candidate_packs"])
+                    size = result["recipes"][0]["allocated_bytes"]
+                    plateau = plateau or size
+                    self.assertLessEqual(size, plateau + 4096)
+            (self.source / "app").unlink()
+            subprocess.run(["sh", "saved.sh"], cwd=self.source, check=True, capture_output=True, timeout=20)
+            self.assertEqual((self.source / "app").read_text(), "0\n")
+        build(steps + 1)
+        self.assertEqual((self.source / "app").read_text(), f"{steps+1}\n")
+        review = storage()["collection"]["review_id"]
+        (graph / "build.ninja").write_text("# truncated\n")
+        self.assertIn("collection_unavailable", storage())
+        storage("--collect-review", review, success=False)
+
+    def test_nonregular_workspace_metadata_is_rejected_without_waiting(self):
+        self.build(self.source)
+        base = self.profile().parent
+        for name in (".lock", "index.json"):
+            metadata = base / name
+            metadata.rename(base / "saved")
+            metadata.symlink_to(base / "saved")
+            self.assertNotEqual(self.command("storage", success=False).returncode, 0)
+            metadata.unlink()
+            os.mkfifo(metadata)
+            self.assertNotEqual(self.command("storage", success=False).returncode, 0)
+            metadata.unlink()
+            (base / "saved").rename(metadata)
+
+
     def test_sync_reports_retention_and_why_configuration_switched(self):
         self.build(self.source)
         first = json.loads(self.command("status").stdout)["last_sync"]

@@ -1,0 +1,172 @@
+{
+  "inputs": {
+    "old": {
+      "files": 132,
+      "sha256": "902331d6211f71f96d70f54370042d81a6fce1d0636992d6baabcc351fd22d89",
+      "seconds": 0.016590113984420896
+    },
+    "relocated": {
+      "files": 132,
+      "sha256": "902331d6211f71f96d70f54370042d81a6fce1d0636992d6baabcc351fd22d89",
+      "seconds": 0.01655101391952485
+    },
+    "new": {
+      "files": 135,
+      "sha256": "a499bf058d196c2760f99fbb712586d3567afda534d6be0c47e0ee63e40dc486",
+      "seconds": 0.016711865086108446
+    }
+  },
+  "units": [
+    "command",
+    "eval",
+    "exec",
+    "expr",
+    "file",
+    "file_cache",
+    "fileutil",
+    "find",
+    "flags",
+    "freshness",
+    "func",
+    "incremental_eval",
+    "io",
+    "jobserver",
+    "strutil",
+    "log",
+    "main",
+    "parser",
+    "process",
+    "rule",
+    "stats",
+    "stmt",
+    "timeutil",
+    "var"
+  ],
+  "flags": [
+    "-std=c++17",
+    "-stdlib=libc++",
+    "-DNOLOG",
+    "-pthread",
+    "-O0"
+  ],
+  "cache_limit_mb": 256,
+  "trials": {
+    "same_version": {
+      "uncached": {
+        "elapsed_seconds": 41.19926741195377,
+        "compiler_seconds": 40.3557001859881,
+        "cpu_seconds": 40.29335,
+        "counters": {
+          "direct_cache_hit": 0,
+          "preprocessed_cache_hit": 0,
+          "cache_miss": 0,
+          "cleanups_performed": 0,
+          "local_storage_write": 0,
+          "remote_storage_write": 0
+        },
+        "cache_kib": 0
+      },
+      "cached": {
+        "elapsed_seconds": 1.230321101960726,
+        "compiler_seconds": 0.39268486911896616,
+        "cpu_seconds": 0.38306399999999996,
+        "counters": {
+          "direct_cache_hit": 24,
+          "preprocessed_cache_hit": 0,
+          "cache_miss": 0,
+          "cleanups_performed": 0,
+          "local_storage_write": 0,
+          "remote_storage_write": 0
+        },
+        "cache_kib": 3944
+      },
+      "restore_seconds": 0.018389964941889048,
+      "compiler_seconds_saved": 39.96301531686913,
+      "identical_outputs": true
+    },
+    "relocation": {
+      "uncached": {
+        "elapsed_seconds": 41.73666694306303,
+        "compiler_seconds": 40.89335025916807,
+        "cpu_seconds": 40.848639999999996,
+        "counters": {
+          "direct_cache_hit": 0,
+          "preprocessed_cache_hit": 0,
+          "cache_miss": 0,
+          "cleanups_performed": 0,
+          "local_storage_write": 0,
+          "remote_storage_write": 0
+        },
+        "cache_kib": 3944
+      },
+      "cached": {
+        "elapsed_seconds": 1.646053220028989,
+        "compiler_seconds": 0.5243455882882699,
+        "cpu_seconds": 0.5129739999999999,
+        "counters": {
+          "direct_cache_hit": 24,
+          "preprocessed_cache_hit": 0,
+          "cache_miss": 0,
+          "cleanups_performed": 0,
+          "local_storage_write": 0,
+          "remote_storage_write": 0
+        },
+        "cache_kib": 3944
+      },
+      "restore_seconds": 0.018391664954833686,
+      "compiler_seconds_saved": 40.369004670879804,
+      "identical_outputs": true
+    },
+    "upgrade": {
+      "uncached": {
+        "elapsed_seconds": 40.82265601493418,
+        "compiler_seconds": 39.966634392156266,
+        "cpu_seconds": 39.910015,
+        "counters": {
+          "direct_cache_hit": 0,
+          "preprocessed_cache_hit": 0,
+          "cache_miss": 0,
+          "cleanups_performed": 0,
+          "local_storage_write": 0,
+          "remote_storage_write": 0
+        },
+        "cache_kib": 3944
+      },
+      "cached": {
+        "elapsed_seconds": 54.33631355094258,
+        "compiler_seconds": 53.250042621046305,
+        "cpu_seconds": 52.854358,
+        "counters": {
+          "direct_cache_hit": 2,
+          "preprocessed_cache_hit": 0,
+          "cache_miss": 22,
+          "cleanups_performed": 0,
+          "local_storage_write": 44,
+          "remote_storage_write": 0
+        },
+        "cache_kib": 7412
+      },
+      "restore_seconds": 0.02810752298682928,
+      "compiler_seconds_saved": -13.283408228890039,
+      "identical_outputs": true
+    }
+  },
+  "tools": {
+    "clang++": "clang version 23.1.7",
+    "ccache": "ccache version 4.14.3"
+  },
+  "seed": {
+    "elapsed_seconds": 41.94133384502493,
+    "compiler_seconds": 41.1355554809561,
+    "cpu_seconds": 41.072687,
+    "counters": {
+      "direct_cache_hit": 0,
+      "preprocessed_cache_hit": 0,
+      "cache_miss": 24,
+      "cleanups_performed": 0,
+      "local_storage_write": 48,
+      "remote_storage_write": 0
+    },
+    "cache_kib": 3944
+  }
+}

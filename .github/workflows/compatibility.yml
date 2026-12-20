@@ -76,23 +76,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -t openmktr-test .
-      - run: docker build -f validation/incremental/Dockerfile -t openmktr-reference .
       - name: Compare serial and parallel incremental builds
-        shell: sh
-        run: |
-          mkdir -p evidence
-          for jobs in 1 4; do
-            status=0
-            docker run --rm -v "$PWD/evidence:/evidence" openmktr-reference --make gmake --omktr /workspace/omktr --jobs "$jobs" --output "/evidence/j$jobs" || status=$?
-            if [ "$status" -eq 3 ]; then
-              echo '::warning::Unnecessary rebuilding; inspect evidence'
-            elif [ "$status" -ne 0 ]; then
-              exit "$status"
-            fi
-          done
+        run: sh validation/incremental/check.sh openmktr-test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           archive: true
           name: optional-gnu-reference
-          path: evidence/
+          path: incremental-evidence/

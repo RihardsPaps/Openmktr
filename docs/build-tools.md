@@ -45,12 +45,46 @@ the Ninja frontend. Use `-- build` for a literal goal. A recursive
 `$(MAKE) build` selects the goal, while `$(MAKE) build -C subdir all`
 selects managed Ninja in that directory.
 
+Use `--describe` for short help. Put a `##` comment immediately before a
+rule or after its header. `--describe --public` lists documented targets,
+including targets from parsed includes. For machine input prefer `--json`.
+Evaluation messages and directory banners go to stderr while listing.
+
 For fish, save `omktr --completion=fish` output to
 `~/.config/fish/completions/omktr.fish`. For zsh, save
 `omktr --completion=zsh` output to an `_omktr` file in `fpath` before
 running `compinit`. Completion invokes `omktr --complete`. It scans simple
 literal labels in the first local Makefile up to 4 MiB, ignores symlinks and
 never evaluates Make code. Included and computed labels require `--targets`.
+
+## Resolve hidden inputs and grouped outputs
+
+Use `out: .EXTRA_PREREQS := config.h` when an input must invalidate an
+output but must stay out of `$<`, `$^` and `$+`. A global value supplies the
+default. An empty target assignment clears it for that target. The binding
+itself can be visible to child recipes while its added edge belongs to the
+declaring target. A self-reference suppresses that variable's list. Use an
+ordinary prerequisite when the recipe should receive the filename.
+
+```makefile
+all: parser.c parser.h
+parser.c parser.h &: grammar.y
+	./generate grammar.y
+```
+
+An explicit `&:` rule has one recipe. Both outputs are checked even when
+only one is requested. The recipe sees the triggering target in `$@` and
+must write all peers. A missing or outdated peer schedules the writer.
+Additional ordinary peer prerequisites order that writer without changing
+the trigger's automatic variables. Keep `.WAIT` and secondary expansion on
+the shared rule. Grouped double-colon rules are unsupported.
+
+`--strict-compat` checks recognized gaps as the graph is built. The
+`compatibility_limits` object in `--features-json` describes affected
+modes with its own version. Both modes reject conflicting lifetime
+declarations. When Ninja cannot preserve temporary intermediates or
+recipe-time `$(eval)`, use Direct. A failure in evaluation or in a recursive
+child cannot undo parse-time effects or work already done by its parent.
 
 ## Explain and measure
 
@@ -75,6 +109,23 @@ graph validation and Ninja execution in managed mode. Totals include nested
 phases. Adding them would double-count time. The existing `--stats_json`
 option records detailed per-process timings for further analysis.
 
+`--why` is an alias for `--explain`. Use an explicit goal to keep unrelated
+recipes out of the query. JSON includes a stable `reason_code`, a shortest
+`cause_path` up to 32 targets and a truncation flag. Missing or stale Ninja
+state is reported separately from Make's decision. For a live run use
+`--trace` or `--debug=b`. Direct prints the target, location, recursive level
+and freshness decision. Managed builds use Ninja's scheduler explanation.
+For timing and overlap see [build timelines](timeline.md).
+
+Direct follows Make timestamps by default. `omktr --track-commands app`
+also compares the expanded compiler command, shell, directory, recipe
+environment, include search environment and output stamp with the last
+successful invocation. Its first use can rebuild current outputs. It stores
+receipts in `.openmktr/direct-commands`. This option expands recipes even
+on a timestamp hit. Declare compiler binaries or response files as normal
+prerequisites to track changes to their contents. A command string alone
+cannot identify an in-place toolchain upgrade.
+
 The automatic job count respects CPU affinity and visible Linux cgroup CPU
 quotas. A fractional quota rounds up to a whole job, with a minimum of one.
 Explicit `-jN` or `--jobs=N` wins, then inherited Make job counts, then
@@ -92,11 +143,28 @@ The default destination is `compile_commands.json` in the effective working
 directory. Create a custom destination's parent first. Use `-` for stdout.
 The native exporter resolves the requested graph, including current outputs,
 and emits argument arrays with directory, source and output. It accepts
-literal single-source `-c` actions with common compiler names and optional
-`ccache` or `sccache`. It skips shell pipelines, response files, unrecognized
-wrappers and other commands, reporting a count on stderr. It does not descend
-into recursive recipe invocations. Run it in the child directory as needed.
-Only point the output option at a file you intend to replace.
+literal single-source `-c` actions, versioned or cross compiler names and
+common wrappers. Shell pipelines and unknown wrappers remain unverified.
+`--response-files` reads one bounded regular response file for analysis
+while retaining the original `@file` argument. Use only on trusted inputs.
+`--compdb-recursive` evaluates recognized literal child Make invocations
+under their working directories without running the recipes. Dynamic child
+commands are reported as skipped. Child evaluation can run Make functions.
+
+`--min-coverage=90` requires at least 90 percent coverage of probable
+compiles. `--strict-coverage` requires complete evidence and a nonempty
+set. A failed gate leaves the destination intact. If no action is recognized
+the exporter protects an existing nonempty database unless you explicitly
+choose `--allow-empty-compdb`.
+
+Run `clangd --check=path/to/file.cc --compile-commands-dir=. --enable-config=false`
+after generating headers and exporting the configuration. For VS Code
+with clangd, keep the database at the workspace root or pass its directory
+in `clangd.arguments`. For CLion open `compile_commands.json` as a
+compilation database project. Re-export and reload after moving the project
+or switching flag variants. `tests/build_reliability.py` checks an intentional
+diagnostic and its resolution using a generated include, a sysroot, a flag
+change and a relocated tree when clangd is installed.
 
 An editor can also query the Direct target section with
 `omktr --print-data-base --no-builtin-variables --no-builtin-rules --question`.
@@ -130,6 +198,28 @@ records were covered, 1 indicates missing edges, and 2 indicates incomplete
 coverage from absent, unsupported or unreadable dependency records, or no
 checked actions. Other build errors also produce a nonzero exit status.
 
+`--strict-coverage` also accounts for probable compiles hidden by wrappers
+and suspicious records. The JSON shows the denominator and separates
+missing edges, skipped commands and evidence warnings. A matching depfile
+can still be stale. An absent object, a newer source or a missing source in
+the record reduces verified coverage. `unordered_generated_inputs` names
+known generators with no ordering path. Declare a normal prerequisite for
+both first-build ordering and freshness.
+
+```sh
+omktr --check-deps --strict-coverage --fresh-scan all
+omktr build --check-deps --json --ninja-missingdeps all
+```
+
+`--fresh-scan` runs the installed `clang` or `clang++` preprocessor with
+`-MM -MG` on supported literal commands. It discards output options,
+excludes system headers and accepts a limited set of flags. Unknown
+options and wrappers leave coverage incomplete. It never overwrites a
+depfile. `--ninja-missingdeps` asks Ninja to check the existing current
+graph. Its result concerns the whole graph and depends on the available
+Ninja dependency records. Stale graphs and unavailable checks return 2
+when there is no confirmed missing edge. Confirmed missing edges return 1.
+
 ## Compare using an external GNU Make
 
 Use Python 3.11 or newer with GNU Make installed **only in a comparison
@@ -151,8 +241,12 @@ not sandbox external writes by recipes. Directory and external symlinks are
 rejected in this mode. Inspect `report.json` for missed or unnecessary rebuilds,
 changed bytes and failures. Exit 1 indicates a correctness difference,
 2 a harness error and 3 excess work alone. A shared stale result may require
-a real content mutation. Use `--manifest PATH` for replacements, deleted
-outputs, interruptions and explicit expected rebuild sets. See
+a real content mutation. Try `--replace PATH OLD NEW`, `--write PATH TEXT`
+or `--delete PATH` with `--expect-rebuild PATH` for each expected output.
+Every `--artifact` pattern must match. For optional files use
+`--optional-artifact`. The [switching guide](switching.md) explains timing
+runs, evidence bundles, parallel validation and rollback. Use
+`--manifest PATH` for more complex sequences. See
 `validation/incremental/README.md` in the source distribution.
 
 ## Migration cautions
@@ -160,7 +254,16 @@ outputs, interruptions and explicit expected rebuild sets. See
 **`-i` now executes recipes and ignores errors.** Switch old preview scripts
 to `-n` before upgrading. `-B` forces recipes even for existing outputs.
 `-rR` disables built-in rules and default compiler variables. `-Otarget`,
-`-Oline`, `--file`, `--makefile` and `--directory` are accepted. A literal,
-unconditional `.RECIPEPREFIX := >` changes the command prefix for following
-rules in that parsed file. An empty assignment resets the tab prefix.
-Use tabs for prefixes computed across includes or conditional branches.
+`-Oline`, `--file`, `--makefile` and `--directory` are accepted. See [Makefile evaluation](make-semantics.md)
+for recipe prefixes, command-line evaluation and include processing.
+
+Direct `-n` can execute recursive commands and `+` recipes. Managed `build -n`
+shows a Ninja preview and skips them. Both paths may run Make functions.
+Direct `-q` returns 0 for current targets, 1 for pending work and 2 on
+errors. A phony goal with a recipe usually has work. A phony alias with
+only current prerequisites does not. Literal submakes can propagate a
+child's query status. Compound shell commands are reported as pending
+without running them. Managed `-q` and `-t` exit with 2 and print a Direct command.
+`-W FILE` forces consumers of a virtually new file. `-o FILE` suppresses
+its producer and ignores its timestamp. Regenerate standalone graphs
+without those switches to restore normal behavior.

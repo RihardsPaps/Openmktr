@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose the active rule when resuming a partially evaluated makefile.
+// Record private scope semantics for graph reuse admission.
 // Share bounded word indexes across repeated reads of simple variables.
 // Bound reusable filter results to one evaluator and exact variable revisions.
 // Allow immediate reads to borrow a simple reference after normal lookup.
@@ -175,7 +177,12 @@ class Evaluator {
   void EvalRule(const RuleStmt* stmt);
   void EvalCommand(const CommandStmt* stmt);
   void EvalIf(const IfStmt* stmt);
+  bool EvalCondition(const IfStmt* stmt);
+  char recipe_prefix() const { return recipe_prefix_; }
+  bool HasActiveRule() const { return last_rule_ != nullptr; }
   void EvalInclude(const IncludeStmt* stmt);
+  void EvalPreloads();
+  void MarkRestart() { restarted_ = true; }
   void EvalVpath(const Value* expr);
   void SetVpath(std::string_view pattern,
                 std::string_view directories,
@@ -279,6 +286,7 @@ class Evaluator {
   void PrintIncludeStack();
   void Error(const std::string& msg);
 
+  bool has_private() const { return has_private_; }
   void in_bootstrap();
   void in_command_line();
   void in_toplevel_makefile();
@@ -359,6 +367,7 @@ class Evaluator {
                bool is_override,
                bool* needs_assign);
   void DoInclude(const std::string& fname);
+  void ConsiderDefaultGoal(const Rule& rule);
 
   bool IsTraced(Symbol& name) const;
   void TraceVariableLookup(const char* operation, Symbol& name, Var* var);
@@ -404,6 +413,12 @@ class Evaluator {
   Loc loc_;
   // Runtime recipe helpers do not run the main bootstrap/command-line phases.
   bool is_bootstrap_ = false;
+  bool has_private_ = false;
+  bool preloading_ = false;
+  char recipe_prefix_ = '\t';
+  bool restarted_ = false;
+  bool seeking_goal_ = true;
+  std::vector<Symbol> goal_suffixes_;
   bool is_commandline_ = false;
 
   bool trace_;

@@ -886,6 +886,11 @@ static pid_t ForkImport(std::string temporary, int* diagnostics, int failure) {
   if (*diagnostics < 0)
     return -1;
   unlink(temporary.c_str());
+  // Concurrent discovery children must not inherit other diagnostic files.
+  if (fcntl(*diagnostics, F_SETFD, FD_CLOEXEC) < 0) {
+    close(*diagnostics);
+    return -1;
+  }
   const pid_t child = fork();
   if (child < 0) {
     close(*diagnostics);
@@ -945,12 +950,14 @@ static int FinishImport(pid_t child,
   return !waited ? -1 : quiet ? result : 3;
 }
 
-static int GenerateImportedGraphAttempt(const Command& command,
-                                        const std::vector<std::string>& argv,
-                                        const std::string& directory,
-                                        const std::string& gate,
-                                        bool observed,
-                                        bool allow_dynamic) {
+static int GenerateImportedGraphAttempt(
+    const Command& command,
+    const std::vector<std::string>& argv,
+    const std::string& directory,
+    const std::string& gate,
+    bool observed,
+    bool allow_dynamic,
+    StaticImportBatch::Child* pending = nullptr) {
   COLLECT_STATS("recursive import discovery");
   int diagnostics;
   const pid_t child =
@@ -1016,7 +1023,44 @@ static int GenerateImportedGraphAttempt(const Command& command,
     ExecImport(arguments);
     _exit(127);
   }
+  if (pending) {
+    *pending = {child, diagnostics, directory};
+    return 0;
+  }
   return FinishImport(child, diagnostics, directory, observed, false);
+}
+
+StaticImportBatch::~StaticImportBatch() {
+  Wait();
+}
+
+bool StaticImportBatch::Reap() {
+  auto child = std::move(children_.front());
+  children_.erase(children_.begin());
+  return FinishImport(child.pid, child.fd, child.directory, false, false) == 0;
+}
+
+bool StaticImportBatch::Wait() {
+  bool ok = true;
+  while (!children_.empty())
+    ok &= Reap();
+  return ok;
+}
+
+bool StaticImportBatch::Launch(const Command& command,
+                               const std::vector<std::string>& args,
+                               const std::string& directory,
+                               const std::string& gate) {
+  if (ImportObservationActive() || !command.runtime_sidecar.empty())
+    return false;
+  if (children_.size() >= limit_ && !Reap())
+    return false;
+  Child child{};
+  if (GenerateImportedGraphAttempt(command, args, directory, gate, false, false,
+                                   &child))
+    return false;
+  children_.push_back(std::move(child));
+  return true;
 }
 
 int GenerateImportedGraph(const Command& command,

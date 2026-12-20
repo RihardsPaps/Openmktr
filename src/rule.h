@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share escaped path parsing across targets and prerequisites.
+// Preserve grouped output syntax through evaluation.
 // Remove unused validations and allocate deferred expression storage on demand.
 // Own invocation state and publish coherent generations with typed freshness.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -62,6 +64,12 @@ class Rule : public SessionAllocated<Rule> {
                           size_t pos,
                           const RuleStmt* rule_stmt);
 
+  // Expanded Make path lists allow quoting separators. Unlike function
+  // argument lists, a quoted space belongs to its surrounding file name.
+  static size_t RuleColon(std::string_view text);
+  static std::vector<std::string> QuotedPaths(std::string_view text,
+                                              bool secondary = false);
+
   static bool IsPatternRule(const std::string_view& target_string) {
     return target_string.find('%') != std::string::npos;
   }
@@ -71,6 +79,7 @@ class Rule : public SessionAllocated<Rule> {
   std::vector<Symbol> order_only_inputs;
   std::vector<Symbol> output_patterns;
   std::vector<std::vector<Symbol>> wait_groups;
+  bool is_grouped = false;
   bool is_double_colon;
   bool is_suffix_rule;
   bool secondary_expansion;

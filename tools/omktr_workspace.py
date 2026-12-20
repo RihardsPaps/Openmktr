@@ -5,7 +5,7 @@
 """Persistent, version-independent build workspaces and idle compression."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import hashlib
 import io
@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import shutil
 import signal
@@ -64,10 +65,21 @@ def atomic_json(path, value):
         Path(name).unlink(missing_ok=True)
 
 
-def read_json(path):
+def metadata_file(path, *, writable=False, create=False):
+    """Reading metadata or acquiring a lock must never block on a FIFO."""
     if path.is_symlink():
         raise RuntimeError(f"workspace metadata must not be a symlink: {path}")
-    return json.loads(path.read_text())
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if writable else os.O_RDONLY)
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise RuntimeError(f"workspace metadata must be a regular file: {path}")
+    return os.fdopen(fd, "r+b" if writable else "rb")
+
+
+def read_json(path):
+    with metadata_file(path) as stream:
+        return json.load(stream)
 
 
 def identity(s):
@@ -88,8 +100,8 @@ def remove_owned(path, owner):
 
 
 @contextmanager
-def locked(path, nonblocking=False):
-    with path.open("a+b") as stream:
+def locked(path, nonblocking=False, *, create=True):
+    with metadata_file(path, writable=True, create=create) as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
         yield
 
@@ -133,7 +145,7 @@ def portage_lock(builddir):
 def owner_busy(path):
     """Portage uses lockf, with flock as its documented platform fallback."""
     try:
-        stream = Path(path).open("rb")
+        stream = metadata_file(Path(path))
     except FileNotFoundError:
         return False
     with stream:
@@ -628,15 +640,19 @@ def maintain(root, args):
     return result if listing else dict(packed_workspaces=count)
 
 
-def profile_bytes(directory):
-    """Logical regular-file bytes inside the profile. Never follow symlinks."""
-    total = 0
+def allocation(directory):
+    """Regular-file bytes. Count hard-linked storage once per tree."""
+    logical, blocks, seen = 0, 0, set()
     for parent, _, files in os.walk(directory, onerror=raise_walk_error):
         for name in files:
             info = (Path(parent) / name).lstat()
             if stat.S_ISREG(info.st_mode):
-                total += info.st_size
-    return total
+                logical += info.st_size
+                key = info.st_dev, info.st_ino
+                if key not in seen:
+                    seen.add(key)
+                    blocks += info.st_blocks * 512
+    return logical, blocks
 
 
 def raise_walk_error(error):
@@ -645,91 +661,121 @@ def raise_walk_error(error):
 
 def storage_row(base, index, key, now, idle):
     directory, state = read_profile(base, key, readonly=True)
-    size = profile_bytes(directory)
+    size, allocated = allocation(directory)
+    stamp = [identity((directory / "state.json").lstat())]
     packed = state.get("packed", False)
+    if type(packed) is not bool or not math.isfinite(state["last_used"]):
+        raise RuntimeError("invalid profile storage state")
     archive_bytes = 0
-    idle_archive = False
+    current = key == index.get("current")
+    protected = []
+    if current:
+        protected.append("current")
+    if state.get("sync_pending"):
+        protected.append("sync_pending")
+    if state.get("owner") and owner_busy(state["owner"]):
+        protected.append("active_lease")
+    if now - state["last_used"] < idle:
+        protected.append("young")
     if packed:
         archive = directory / ARCHIVES[state.get("archive_format", "xz")]
         if not stat.S_ISREG(archive.lstat().st_mode):
             raise RuntimeError("invalid workspace archive")
-        archive_bytes = archive.stat().st_size
+        stamp.append(identity(archive.lstat()))
+        archive_bytes = stamp[-1][3]
         # An interrupted pack or an unexpected user file needs investigation.
         content = directory / "content"
         source = content / "source"
-        idle_archive = (set(directory.iterdir()) == {archive, directory / "state.json", content}
-                        and not content.is_symlink() and set(content.iterdir()) == {source}
-                        and not source.is_symlink() and source.is_dir() and not any(source.iterdir()))
-    current = key == index.get("current")
-    eligible = (idle_archive and not current and not state.get("sync_pending") and
-                now - state["last_used"] >= idle and
-                not (state.get("owner") and owner_busy(state["owner"])))
+        if not (set(directory.iterdir()) == {archive, directory / "state.json", content}
+                and not content.is_symlink() and set(content.iterdir()) == {source}
+                and not source.is_symlink() and source.is_dir() and not any(source.iterdir())):
+            protected.append("unexpected_content")
+    else:
+        protected.append("expanded")
     return dict(name=index["name"], profile=key, current=current, packed=packed,
-                bytes=size, archive_bytes=archive_bytes, last_used=state["last_used"],
+                inventory=hashlib.sha256(encoded(stamp)).hexdigest(),
+                bytes=size, allocated_bytes=allocated, archive_bytes=archive_bytes,
+                last_used=state["last_used"], protected=protected,
                 saved_bytes=state.get("original_bytes", archive_bytes) - archive_bytes if packed else 0,
                 last_sync=state.get("last_sync"), selection=state.get("selection"),
-                eligible=eligible)
+                last_build=state.get("last_build"), packable=protected == ["expanded"],
+                eligible=not protected)
 
 
 def storage(root, args):
-    """Plan by age, then recheck each selected archive under its package lock."""
+    """Hold all selected package locks until a reviewed application completes."""
     now = time.time()
     rows, busy = [], []
-    for marker in sorted(root.glob("*/index.json")):
-        base = marker.parent
-        if args.name and base.name != package_key(args.name):
-            continue
-        private_metadata_directory(base, readonly=True)
-        lock = base / ".lock"
-        if not stat.S_ISREG(lock.lstat().st_mode):
-            raise RuntimeError("invalid workspace lock")
-        try:
-            with locked(lock, nonblocking=True):
-                index = read_json(marker)
-                if index.get("schema") != SCHEMA or package_key(index["name"]) != base.name:
-                    raise RuntimeError("workspace identity/schema mismatch")
-                rows.extend(storage_row(base, index, key, now, args.idle_seconds)
-                            for key in index["profiles"])
-        except BlockingIOError:
-            busy.append(base.name)
-    total = sum(row["bytes"] for row in rows)
-    result = dict(profiles=rows, bytes=total, busy_packages=busy,
-                  eligible_bytes=sum(row["bytes"] for row in rows if row["eligible"]))
-    if args.action == "storage":
-        return result
-    selected, skipped = [], []
-    remaining = total
-    for row in sorted(rows, key=lambda item: (item["last_used"], item["profile"])):
-        if remaining <= args.max_bytes:
-            break
-        if not row["eligible"]:
-            continue
-        key = row["profile"]
-        if args.apply:
-            base = root / package_key(row["name"])
-            private_metadata_directory(base, readonly=True)
-            try:
-                with locked(base / ".lock", nonblocking=True):
-                    index = index_for(base, row["name"])
-                    if (key not in index["profiles"] or
-                            storage_row(base, index, key, now, args.idle_seconds) != row):
-                        skipped.append(key)
-                        continue
-                    directory, state = read_profile(base, key, readonly=True)
-                    check_owner(state)
-                    # Unpublish first. A failure cannot leave the index
-                    # referring to an archive that no longer exists.
-                    index["profiles"].remove(key)
-                    atomic_json(base / "index.json", index)
-                    remove_owned(directory, base)
-            except (BlockingIOError, WorkspaceBusy):
-                skipped.append(key)
+    with ExitStack() as locks:
+        for marker in sorted(root.glob("*/index.json")):
+            base = marker.parent
+            if args.name and base.name != package_key(args.name):
                 continue
-        selected.append(dict(name=row["name"], profile=key, bytes=row["bytes"]))
-        remaining -= row["bytes"]
-    return dict(apply=args.apply, selected=selected, skipped=skipped, busy_packages=busy,
-                bytes_before=total, bytes_after=remaining, limit_bytes=args.max_bytes,
-                within_limit=remaining <= args.max_bytes and not busy)
+            private_metadata_directory(base, readonly=True)
+            lock = base / ".lock"
+            if not stat.S_ISREG(lock.lstat().st_mode):
+                raise RuntimeError("invalid workspace lock")
+            try:
+                # An inventory may span many packages. Retain locks only for
+                # an apply, where deleting on a changed selection is unsafe.
+                with ExitStack() as local:
+                    (locks if args.apply else local).enter_context(locked(lock, nonblocking=True, create=False))
+                    index = read_json(marker)
+                    if index.get("schema") != SCHEMA or package_key(index["name"]) != base.name:
+                        raise RuntimeError("workspace identity/schema mismatch")
+                    profiles = index["profiles"]
+                    if (not isinstance(profiles, list) or len(profiles) != len(set(profiles)) or
+                            (profiles and index.get("current") not in profiles)):
+                        raise RuntimeError("invalid workspace profile list")
+                    rows.extend(storage_row(base, index, key, now, args.idle_seconds)
+                                for key in index["profiles"])
+            except BlockingIOError:
+                busy.append(base.name)
+        total = sum(row["bytes"] for row in rows)
+        reclaimable = sum(row["bytes"] for row in rows if row["eligible"])
+        reasons = {}
+        for row in rows:
+            for reason in row["protected"]:
+                group = reasons.setdefault(reason, dict(count=0, bytes=0))
+                group["count"] += 1
+                group["bytes"] += row["bytes"]
+        if busy:
+            reasons["locked_packages"] = dict(count=len(busy), bytes=None)
+        result = dict(profiles=rows, bytes=total, busy_packages=busy, protected=reasons,
+                      allocated_bytes=sum(row["allocated_bytes"] for row in rows),
+                      eligible_bytes=reclaimable, minimum_bytes=None if busy else total - reclaimable)
+        if args.action == "storage":
+            return result
+        remaining, selected = total, []
+        for row in sorted(rows, key=lambda item: (item["last_used"], item["profile"])):
+            if remaining <= args.max_bytes:
+                break
+            if row["eligible"]:
+                selected.append({k: row[k] for k in ("name", "profile", "bytes", "allocated_bytes")})
+                remaining -= row["bytes"]
+        review = hashlib.sha256(encoded([str(root), args.name, args.idle_seconds, args.max_bytes,
+                                         result, selected])).hexdigest()
+        if args.apply:
+            if args.review_id and args.review_id != review:
+                raise RuntimeError("cleanup plan changed since review, preview it again")
+            for row in selected:
+                base = root / package_key(row["name"])
+                key = row["profile"]
+                index = index_for(base, row["name"])
+                directory, state = read_profile(base, key, readonly=True)
+                check_owner(state)
+                if key == index.get("current") or not state.get("packed") or state.get("sync_pending"):
+                    raise RuntimeError("workspace selection changed during cleanup")
+                # Unpublish first so an interruption cannot leave the index
+                # referring to an archive that no longer exists.
+                index["profiles"].remove(key)
+                atomic_json(base / "index.json", index)
+                remove_owned(directory, base)
+        result.update(apply=args.apply, selected=selected, skipped=[], review_id=review,
+                      bytes_before=total, bytes_after=remaining, limit_bytes=args.max_bytes,
+                      selected_allocated_bytes=sum(row["allocated_bytes"] for row in selected),
+                      within_limit=remaining <= args.max_bytes and not busy)
+        return result
 
 
 def paths(workspace, state):
@@ -763,6 +809,406 @@ def run_child(command, cwd, env):
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+
+
+def executable():
+    tool = os.environ.get("OMKTR_WORKSPACE_TOOL") or shutil.which("omktr")
+    if not tool:
+        raise RuntimeError("cannot locate the Openmktr executable")
+    return Path(tool).resolve(strict=True)
+
+
+DRIVER = re.compile(r"(?:[A-Za-z0-9_.+-]+-)?(?:clang(?:\+\+)?|gcc|g\+\+|cc|c\+\+)(?:-[0-9.]+)?$")
+
+
+def driver(words):
+    for i, word in enumerate(words):
+        program = Path(word).name
+        if program in ("env", "ccache", "sccache", "distcc") or "=" in word:
+            continue
+        return i if DRIVER.fullmatch(program) else None
+    return None
+
+
+def job_limits():
+    available = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                 else getattr(os, "process_cpu_count", os.cpu_count)())
+    jobs = dict(affinity=available, quota_cpus=None, jobserver=False, requested=None)
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            jobs["quota_cpus"] = math.ceil(int(quota) / int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    flags = os.environ.get("MAKEFLAGS", "")
+    jobs["jobserver"] = bool(os.environ.get("KATI_JOBSERVER_FIFO") or
+                             "--jobserver-auth=" in flags or "--jobserver-fds=" in flags)
+    match = re.search(r"(?:^|\s)(?:-?[a-zA-Z]*j\s*|--jobs(?:=|\s+))(\d+)(?:\s|$)", flags)
+    if match:
+        jobs["requested"] = int(match[1])
+    return jobs
+
+
+def limit_jobs(command, per_job, limit=None):
+    """Never replace a parent jobserver or a user-supplied -j policy."""
+    jobs = job_limits()
+    if (len(command) < 2 or command[1] != "build" or
+            Path(shutil.which(str(command[0])) or command[0]).resolve() != executable()):
+        raise RuntimeError("--memory-per-job requires an omktr build invocation")
+    jobs.update(per_job_bytes=per_job, applied=False)
+    if jobs["jobserver"]:
+        jobs["reason"] = "inherited jobserver"
+        return command, jobs
+    if (jobs["requested"] is not None or os.environ.get("KATI_JOBS") or
+            re.search(r"(?:^|\s)(?:-?[a-zA-Z]*j|--jobs)(?:\s|$)", os.environ.get("MAKEFLAGS", "")) or
+            any(arg.startswith("-") and not re.fullmatch(r"-l[0-9.]+", arg) for arg in command[2:])):
+        jobs["reason"] = "existing job policy or custom options"
+        return command, jobs
+    caps = [limit] if limit else []
+    try:
+        ceiling = int(Path("/sys/fs/cgroup/memory.max").read_text().strip())
+        current = int(Path("/sys/fs/cgroup/memory.current").read_text().strip())
+        caps.append(max(0, ceiling - current))
+    except (OSError, ValueError):
+        pass
+    if not caps:
+        raise RuntimeError("no finite cgroup memory cap, specify --memory-budget in bytes")
+    count = max(1, min(min(caps) // per_job, jobs["affinity"] or 1, jobs["quota_cpus"] or jobs["affinity"] or 1))
+    jobs.update(available_bytes=min(caps), applied=True, jobs=count,
+                reason="insufficient for one job, serialized" if min(caps) < per_job else "estimated memory and CPU limits")
+    return [*command[:2], f"-j{count}", *command[2:]], jobs
+
+
+def diagnose(mode):
+    tool = executable()
+    version = json.loads(subprocess.check_output([tool, "--version-json"], timeout=10))
+    compilers = {}
+    for name, fallback in (("CC", "clang"), ("CXX", "clang++")):
+        words = shlex.split(os.environ.get(name) or fallback)
+        index = driver(words)
+        compilers[name] = dict(command=words[0] if words else None, recognized=index is not None,
+                               path=shutil.which(words[0]) if words else None,
+                               driver=shutil.which(words[index]) if index is not None else None)
+    path_tool = shutil.which("omktr")
+    ninja = shutil.which("ninja")
+    return dict(schema=1, mode=mode, binary=str(tool), version=version, helper=str(Path(__file__).resolve()),
+                path_binary=path_tool, shadowed=bool(path_tool and Path(path_tool).resolve() != tool),
+                ninja=ninja, ninja_required=mode != "direct", python=sys.executable,
+                python_version=sys.version.split()[0], jobs=job_limits(), compilers=compilers)
+
+
+def explain(root, goals, env=None):
+    result = subprocess.run([executable(), "--explain", "--json", *goals], cwd=root,
+                            env=env, capture_output=True, timeout=120)
+    if result.returncode:
+        raise RuntimeError("cannot inspect this graph, run omktr --explain to see the diagnostic")
+    return json.loads(result.stdout)["targets"], len(result.stdout)
+
+
+def graph_shape(targets):
+    """Count distinct edges and compute longest paths without using the call stack."""
+    edges = {}
+    for row in targets:
+        deps = edges.setdefault(row["target"], set())
+        deps.update(row["prerequisites"])
+        deps.update(row["order_only"])
+    owners = {}
+    for target, inputs in edges.items():
+        for dep in inputs:
+            owners.setdefault(dep, []).append(target)
+    pending = {name: len(inputs) for name, inputs in edges.items()}
+    ready = [name for name in pending.keys() | owners.keys() if not pending.get(name)]
+    widths = []
+    while ready:
+        widths.append(len(ready))
+        upcoming = []
+        for node in ready:
+            for consumer in owners.get(node, ()):
+                pending[consumer] -= 1
+                if not pending[consumer]:
+                    upcoming.append(consumer)
+        ready = upcoming
+    unresolved = sum(1 for count in pending.values() if count)
+    return dict(nodes=sum(widths) + unresolved, edges=sum(map(len, edges.values())),
+                depth=len(widths) if not unresolved else None, width=max(widths, default=0),
+                unresolved=unresolved)
+
+
+def graph_report(root, goals):
+    import resource
+    targets, size = explain(root, goals)
+    shape = graph_shape(targets)
+    stack = resource.getrlimit(resource.RLIMIT_STACK)[0]
+    graph = root / ".openmktr/build.ninja"
+    return dict(schema=1, **shape, stack_bytes=None if stack == resource.RLIM_INFINITY else stack,
+                serialized_json_bytes=size, existing_ninja_bytes=graph.stat().st_size if graph.is_file() else None,
+                scope="resolved Make graph for requested goals, excluding runtime submakes")
+
+
+def command_kind(commands):
+    """Use simple syntax only to recognize links. Compiles come from --compdb."""
+    if len(commands) != 1 or any(c in commands[0] for c in ";&|<>`$#\r\n"):
+        return "other"
+    try:
+        words = shlex.split(commands[0])
+    except ValueError:
+        return "other"
+    if not words or "-o" not in words:
+        return "other"
+    if driver(words) is not None:
+        if not {"-c", "-S", "-E", "-M", "-MM"}.intersection(words):
+            return "link"
+    if Path(words[0]).name in ("ld", "ld.lld", "lld"):
+        return "link"
+    return "other"
+
+
+def read_log(build):
+    log = build / ".openmktr/.ninja_log"
+    if not log.is_file():
+        return b""
+    data = log.read_bytes()
+    if not data.startswith(b"# ninja log v"):
+        raise RuntimeError("unsupported Ninja log")
+    return data[data.find(b"\n") + 1:]
+
+
+def scheduler_delay(targets, intervals):
+    """Infer elapsed time between last known input completion and action start.
+
+    Sum over logged outputs, not wall time. Unknown dependencies (including a
+    submake or a generated depfile) can add other waits, so this cannot isolate
+    the cost of a memory cap. Subtract the initial launch delay for root jobs.
+    """
+    first = min((start for start, _ in intervals.values()), default=0)
+    delay = 0
+    for row in targets:
+        name = os.path.normpath(row["target"])
+        if name not in intervals:
+            continue
+        deps = row["prerequisites"] + row["order_only"]
+        ready = max((intervals.get(os.path.normpath(n), (0, first))[1] for n in deps), default=first)
+        delay += max(0, intervals[name][0] - ready)
+    return delay
+
+
+def measure_build(command, build, env, stats):
+    # Restrict inspection to plain managed invocations. Replaying arbitrary
+    # command options could enter another tree, touch outputs or run a subtool.
+    if (len(command) < 2 or command[1] != "build" or
+            Path(shutil.which(str(command[0])) or command[0]).resolve() != executable() or
+            any(arg.startswith("-") and not re.fullmatch(r"-j[0-9]+", arg) for arg in command[2:])):
+        raise RuntimeError("--measure requires a managed build with ordinary goals and optional -jN")
+    before = read_log(build)
+    # Ninja can schedule a timestamp guard without invoking the compiler.
+    # Verify that an output actually changed before counting a logged action.
+    original = {}
+    for folder, directories, files in os.walk(build, onerror=raise_walk_error):
+        if ".openmktr" in directories:
+            directories.remove(".openmktr")
+        for name in files:
+            path = Path(folder) / name
+            original[path] = identity(path.lstat())
+    start = time.monotonic_ns()
+    run_child(command, build, env)
+    stats["elapsed_ns"] = time.monotonic_ns() - start
+    try:
+        after = read_log(build)
+        if not after.startswith(before):
+            raise RuntimeError("Ninja log compacted")
+        targets, _ = explain(build, command[2:], env)
+        kinds = {os.path.normpath(row["target"]): command_kind(row["commands"])
+                 for row in targets if row["commands"]}
+        database = subprocess.run([executable(), "--compdb=-", *command[2:]], cwd=build, env=env,
+                                  capture_output=True, check=True, timeout=120)
+        for row in json.loads(database.stdout):
+            output = Path(row["directory"]) / row["output"]
+            kinds[os.path.relpath(output, build)] = "compile"
+        changed = dict(compile=0, link=0, other=0)
+        uncertain = 0
+        intervals = {}
+        for line in after[len(before):].splitlines():
+            started, finished, _, output, _ = line.split(b"\t")
+            name = os.path.normpath(os.fsdecode(output))
+            intervals[name] = (int(started), int(finished))
+            path = build / name
+            if not path.is_relative_to(build) or not path.is_file() or original.get(path) == identity(path.lstat()):
+                uncertain += 1
+            else:
+                changed[kinds.get(name, "other")] += 1
+        stats.update(work=changed, uncertain_outputs=uncertain,
+                     estimated_ready_wait_ms=scheduler_delay(targets, intervals),
+                     recognized_targets={k: list(kinds.values()).count(k) for k in changed},
+                     scope="changed outputs of logged top-level Ninja commands")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        # The executed build has succeeded. A partial measurement cannot
+        # safely be reported as zero work or turn success into failure.
+        stats["measurement_error"] = "cannot reconcile Ninja log and resolved commands"
+
+def graph_hash(data):
+    """Match GraphDigest in src/graph_optimization.cc."""
+    checksum = 14695981039346656037
+    for byte in data:
+        checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return str(checksum)
+
+
+def checked_pack(path):
+    """Recognize only the engine's sealed, single-link immutable recipe packs."""
+    st = path.lstat()
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) != 0o400 or st.st_size > 1024 * 1024):
+        return False
+    with metadata_file(path) as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if not data.startswith(b"OMKTR_RECIPE1\n"):
+        return False
+    return path.name.split(".")[1] == f"pack-{graph_hash(data)}"
+
+
+def graph_fields(data):
+    """Length-prefixed strings from AppendGraphString. Never accept a short frame."""
+    pos = 0
+    while pos < len(data):
+        size = int.from_bytes(data[pos:pos + 8], "little")
+        pos += 8
+        if pos + size > len(data):
+            raise RuntimeError("truncated generation manifest")
+        yield data[pos:pos + size]
+        pos += size
+
+
+def checked_generation(generation, info):
+    # Only ordinary v1 generations have a single self-contained graph.
+    # A truncated/replaced graph could otherwise make a live pack look stale.
+    with metadata_file(generation / "manifest") as stream:
+        if os.fstat(stream.fileno()).st_size > 256 * 1024:
+            raise RuntimeError("unexpected generation manifest size")
+        outer = list(graph_fields(stream.read(256 * 1024)))
+    if len(outer) != 3 or outer[0] != b"OMKTR_GRAPH1" or graph_hash(outer[2]).encode() != outer[1]:
+        raise RuntimeError("unverified generation manifest")
+    fields = list(graph_fields(outer[2]))
+    signature = [info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                 *divmod(info.st_mtime_ns, 10**9), *divmod(info.st_ctime_ns, 10**9)]
+    if fields[:3] != [b"generation-v1", b"build.ninja", ":".join(map(str, signature)).encode()]:
+        raise RuntimeError("generation identity changed or unsupported")
+
+
+def recipe_plan(directory, generation_root):
+    """Mark descriptors used by *all* retained generations, including active readers."""
+    record = re.compile(rb"[a-f0-9]{1,16}(?:\.\d+)?\.packed-\d+(?:\.\d+)?")
+    referenced = set()
+    generations = []
+    for generation in sorted(generation_root.glob("g-*")):
+        private_metadata_directory(generation, readonly=True)
+        generations.append(generation.name)
+        files = {p.name for p in generation.iterdir()}
+        if (not {"manifest", ".lease", "build.ninja", "ninja.sh"} <= files or
+                files - {"manifest", ".lease", "build.ninja", "env.sh", ".kati_stamp",
+                         ".kati_stamp.includes", "ninja.sh", "ninja.sh.launch"}):
+            raise RuntimeError("only complete ordinary Ninja generations support recipe collection")
+        for name in files:
+            path = generation / name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise RuntimeError("unexpected generation entry")
+            if name == "build.ninja":
+                # Keep a chunk overlap for descriptors crossing the read boundary.
+                with metadata_file(path) as stream:
+                    info = os.fstat(stream.fileno())
+                    checked_generation(generation, info)
+                    tail = b""
+                    remaining = info.st_size
+                    while remaining:
+                        chunk = stream.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise RuntimeError("truncated generation graph")
+                        remaining -= len(chunk)
+                        data = tail + chunk
+                        referenced.update(os.fsdecode(m) for m in record.findall(data))
+                        tail = data[-128:]
+                    if identity(info) != identity(path.lstat()):
+                        raise RuntimeError("generation changed during inventory")
+    if not generations or os.readlink(generation_root / "current") not in generations:
+        raise RuntimeError("cannot establish the active generation")
+    packs = {}
+    links = {}
+    for path in sorted(directory.iterdir()):
+        if record.fullmatch(os.fsencode(path.name)) and path.is_symlink():
+            ref = re.fullmatch(r"omktr-p1:(\.pack-\d+(?:\.\d+)?):\d+:\d+", os.readlink(path))
+            if not ref:
+                raise RuntimeError("invalid recipe descriptor")
+            links[path.name] = ref[1]
+        elif re.fullmatch(r"\.pack-\d+(?:\.\d+)?", path.name):
+            if checked_pack(path):
+                packs[path.name] = identity(path.lstat())
+        elif path.is_symlink():
+            raise RuntimeError("unexpected recipe link")
+    live = {pack for link, pack in links.items() if link in referenced}
+    unused = sorted(packs.keys() - live)
+    stale = sorted(link for link, pack in links.items() if link not in referenced and pack in packs)
+    return dict(generations=generations, live_descriptors=len(links.keys() & referenced),
+                live_packs=len(live), descriptors=len(links), candidate_packs=unused,
+                candidate_descriptors=stale, candidate_bytes=sum(packs[name][3] for name in unused),
+                review_id=hashlib.sha256(encoded([str(directory), generations, packs, links, unused, stale])).hexdigest())
+
+
+def tree_storage(root, args):
+    """Inventory a normal local managed graph. Never remove success records."""
+    graph = root / ".openmktr"
+    result = dict(bytes=0, allocated_bytes=0, recipes=[], collected=False)
+    if not graph.exists():
+        if args.collect_review:
+            raise RuntimeError("no managed tree to collect")
+        return result
+    if graph.is_symlink() or not graph.is_dir():
+        raise RuntimeError("invalid managed directory")
+    result["bytes"], result["allocated_bytes"] = allocation(graph)
+    for path in sorted(graph.iterdir()):
+        if path.name.startswith((".kati_recipes", ".recipes")) and not path.is_symlink() and path.is_dir():
+            logical, allocated = allocation(path)
+            result["recipes"].append(dict(name=path.name, bytes=logical, allocated_bytes=allocated))
+    if not result["recipes"]:
+        if args.collect_review:
+            raise RuntimeError("no eligible recipe directory")
+        return result
+    directory = graph / result["recipes"][0]["name"]
+    try:
+        # The managed command serializes builds with a POSIX record lock.
+        # The generation writer uses flock. Never wait on either lock.
+        with ExitStack() as stack:
+            for path in (graph, directory, graph / ".omktr-generations"):
+                private_metadata_directory(path, readonly=True)
+            lock = root / ".openmktr.lock"
+            if not stat.S_ISREG(lock.lstat().st_mode):
+                raise RuntimeError("unknown build lock")
+            fcntl.lockf(stack.enter_context(metadata_file(lock, writable=True)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            groups = list((graph / ".omktr-generations").iterdir())
+            if len(groups) != 1 or directory.name not in (".kati_recipes", ".recipes") or len(result["recipes"]) != 1:
+                raise RuntimeError("collection requires a single default graph")
+            group = groups[0]
+            private_metadata_directory(group, readonly=True)
+            writer = group / ".writer"
+            if not stat.S_ISREG(writer.lstat().st_mode):
+                raise RuntimeError("unknown generation lock")
+            fcntl.flock(stack.enter_context(metadata_file(writer)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.readlink(graph / "build.ninja") != str(group / "current/build.ninja"):
+                raise RuntimeError("not the managed graph alias")
+            plan = recipe_plan(directory, group)
+            result["collection"] = plan
+            if args.collect_review is not None:
+                if args.collect_review != plan["review_id"]:
+                    raise RuntimeError("recipe inventory changed since review")
+                # Interruption can leave only unreferenced packs. The next
+                # preview rediscovers them without a journal or eager unlink.
+                for name in plan["candidate_descriptors"] + plan["candidate_packs"]:
+                    (directory / name).unlink()
+                result["collected"] = True
+    except (OSError, RuntimeError) as error:
+        if args.collect_review is not None:
+            raise
+        result["collection_unavailable"] = str(error)
+    return result
+
 
 
 def portage_context():
@@ -799,17 +1245,24 @@ def main():
         raise RuntimeError("workspace commands require Python 3.14 or newer")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "path", "status", "pack", "unpack", "gc", "list",
-                                           "storage", "prune", "portage-prepare", "portage-enter"))
+                                           "storage", "prune", "diagnose", "graph", "tree-storage",
+                                           "portage-prepare", "portage-enter"))
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("OMKTR_WORKSPACE_ROOT",
                         str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openmktr/workspaces"))))
     parser.add_argument("--name")
     parser.add_argument("--profile")
     parser.add_argument("--source", type=Path)
     parser.add_argument("--context")
+    parser.add_argument("--measure", action="store_true", help="measure logged work in a managed workspace run")
+    parser.add_argument("--memory-per-job", type=int, help="opt in to a managed build job estimate using bytes per job")
+    parser.add_argument("--memory-budget", type=int, help="maximum bytes available for the job estimate")
+    parser.add_argument("--mode", choices=("direct", "managed", "standalone"), help="diagnose the selected mode")
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--out-of-tree", dest="out_of_tree", action="store_true", default=None)
     layout.add_argument("--in-source", dest="out_of_tree", action="store_false")
     parser.add_argument("--configure", help="explicit POSIX shell command; workspace paths are exported")
+    parser.add_argument("--review-id", help="abort --apply if this preview fingerprint has changed")
+    parser.add_argument("--collect-review", help="collect unreferenced ordinary recipe packs from a tree-storage preview")
     parser.add_argument("--max-bytes", type=int, help="prune budget for logical profile bytes")
     parser.add_argument("--apply", action="store_true", help="delete the selected idle, packed, noncurrent profiles")
     parser.add_argument("--idle-seconds", type=float, default=3600)
@@ -822,8 +1275,33 @@ def main():
         split = arguments.index("--")
         arguments, command = arguments[:split], arguments[split + 1:]
     args = parser.parse_args(arguments)
+    if args.collect_review is not None and (args.action != "tree-storage" or not re.fullmatch(r"[0-9a-f]{64}", args.collect_review)):
+        parser.error("--collect-review needs a tree-storage preview ID")
+    if args.measure and args.action != "run":
+        parser.error("--measure requires run")
+    if args.memory_budget is not None and (args.memory_budget < 1 or not args.memory_per_job):
+        parser.error("a positive --memory-budget requires --memory-per-job")
+    if args.memory_per_job is not None and (args.memory_per_job < 1 or args.action != "run"):
+        parser.error("--memory-per-job requires run and a positive number of bytes")
+    if args.mode is not None and args.action != "diagnose":
+        parser.error("--mode requires diagnose")
+    if args.action in ("diagnose", "graph", "tree-storage"):
+        if args.apply or args.max_bytes is not None or args.review_id:
+            parser.error("storage maintenance options require prune")
+        directory = (args.source or Path.cwd()).resolve(strict=True)
+        if args.action == "diagnose":
+            print(json.dumps(diagnose(args.mode or "direct"), indent=2))
+        elif args.action == "graph":
+            if any(arg.startswith("-") for arg in command):
+                parser.error("only goal names are supported after --")
+            print(json.dumps(graph_report(directory, command), indent=2))
+        else:
+            print(json.dumps(tree_storage(directory, args), indent=2))
+        return
     if not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
         parser.error("--idle-seconds must be finite and nonnegative")
+    if args.review_id is not None and (not args.apply or len(args.review_id) != 64):
+        parser.error("--review-id requires --apply and a preview fingerprint")
     if args.action == "prune":
         if args.max_bytes is None or args.max_bytes < 0:
             parser.error("prune requires nonnegative --max-bytes")
@@ -882,10 +1360,12 @@ def main():
             if args.out_of_tree is None:
                 args.out_of_tree = index.get("out_of_tree", False)
             context = configuration(base, dict(user=args.context, dependencies=dependencies), args.out_of_tree)
+            previous = index.get("current")
             workspace, state = select_profile(base, index, context, args.out_of_tree)
             check_owner(state, owner)
             unpack(workspace, state)
             if args.source:
+                sync_start = time.monotonic_ns()
                 recovering = bool(state.get("sync_pending"))
                 if recovering:
                     state.pop("configured", None)
@@ -893,6 +1373,7 @@ def main():
                 atomic_json(workspace / "state.json", state)
                 with synchronization_staging(workspace):
                     synchronize(args.source, workspace / "content/source", state, workspace, force=recovering)
+                sync_ns = time.monotonic_ns() - sync_start
                 state.pop("sync_pending", None)
             else:
                 require_synchronized(state)
@@ -906,6 +1387,8 @@ def main():
                 return
             env = dict(os.environ, OMKTR_WORKSPACE_SOURCE=str(source), OMKTR_WORKSPACE_BUILD=str(build))
             configure = args.configure if args.configure is not None else state.get("configure")
+            stats = dict(succeeded=False, measured=args.measure, switched=workspace.name != previous,
+                         synchronization_ns=sync_ns if args.source else None)
             try:
                 if args.configure is not None:
                     state["configure"] = configure
@@ -918,13 +1401,28 @@ def main():
                         # outputs. Never bless the older successful signature,
                         # or forget the command that must be retried next time.
                         state.pop("configured", None)
+                        started = time.monotonic_ns()
                         run_child(["/bin/sh", "-c", configure], build, env)
+                        stats["configure_ns"] = time.monotonic_ns() - started
                         state.update(configure=configure, configured=signature)
                 tool = os.environ.get("OMKTR_WORKSPACE_TOOL") or shutil.which("omktr")
                 if not command and not tool:
                     raise RuntimeError("cannot locate omktr; supply an explicit command after --")
-                run_child(command or [tool, "build"], build, env)
+                command = command or [tool, "build"]
+                if args.memory_per_job:
+                    command, stats["job_policy"] = limit_jobs(command, args.memory_per_job, args.memory_budget)
+                if args.measure:
+                    measure_build(command, build, env, stats)
+                else:
+                    started = time.monotonic_ns()
+                    run_child(command, build, env)
+                    stats["elapsed_ns"] = time.monotonic_ns() - started
+                stats["succeeded"] = True
             finally:
+                if args.measure or args.memory_per_job:
+                    import resource
+                    stats["peak_child_rss_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+                state["last_build"] = stats
                 state["last_used"] = time.time()
                 atomic_json(workspace / "state.json", state)
             return
@@ -962,6 +1460,7 @@ def main():
                                   synchronization_pending=state.get("sync_pending"),
                                   source=state.get("source"), input_count=state.get("input_count", 0),
                                   last_sync=state.get("last_sync"), selection=state.get("selection"),
+                                  last_build=state.get("last_build"),
                                   last_used=state["last_used"])))
 
 
@@ -971,6 +1470,6 @@ if __name__ == "__main__":
     except WorkspaceCommandError as error:
         print(f"omktr workspace: {error}", file=sys.stderr)
         raise SystemExit(error.status)
-    except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError, subprocess.SubprocessError) as error:
         print(f"omktr workspace: {error}", file=sys.stderr)
         raise SystemExit(1)
