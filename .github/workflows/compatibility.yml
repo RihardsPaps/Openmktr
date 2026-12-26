@@ -22,7 +22,7 @@ jobs:
           docker run --rm openmktr-kbuild sh -ec '
             apk add --no-cache linux-stable-devel pahole
             ninja -j4 omktr
-            python validation/compatibility/kbuild.py --llvm /lib/modules/*/build
+            python validation/compatibility/kbuild.py --llvm
           '
 
   environments:

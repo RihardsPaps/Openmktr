@@ -69,11 +69,12 @@ docker build --target source -t openmktr-kbuild .
 docker run --rm openmktr-kbuild sh -ec '
   apk add --no-cache linux-stable-devel pahole
   ninja -j4 omktr
-  python validation/compatibility/kbuild.py --llvm /lib/modules/*/build
+  python validation/compatibility/kbuild.py --llvm
 '
 ```
 
-For a prepared Linux 6.13 or later build tree, run
+The script automatically selects a kernel build tree only when it finds
+exactly one under `/lib/modules`. To select a prepared Linux 6.13 or later tree, run
 `python3 validation/compatibility/kbuild.py /path/to/kernel/build` with
 `--omktr /path/to/omktr` if needed. Add `--llvm` for an LLVM kernel.
 Each mode runs with `-j1` and `-j4` in fresh module directories using `M=`.

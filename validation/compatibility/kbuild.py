@@ -67,10 +67,18 @@ def exercise(args, root, mode, jobs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kernel_dir", type=Path, help="prepared kernel build directory")
+    parser.add_argument("kernel_dir", type=Path, nargs="?",
+                        help="prepared kernel build directory (auto-detect if unique)")
     parser.add_argument("--omktr", type=Path, default=Path(__file__).resolve().parents[2] / "omktr")
     parser.add_argument("--llvm", action="store_true", help="pass LLVM=1 to Kbuild")
     args = parser.parse_args()
+    if args.kernel_dir is None:
+        trees = [path for path in Path("/lib/modules").glob("*/build")
+                 if (path / "Makefile").is_file()]
+        if len(trees) != 1:
+            parser.error(f"found {len(trees)} kernel build trees under /lib/modules, "
+                         "specify kernel_dir explicitly")
+        args.kernel_dir = trees[0]
     args.kernel_dir = args.kernel_dir.resolve(strict=True)
     args.omktr = args.omktr.resolve(strict=True)
     for mode in ("direct", "managed", "standalone"):
