@@ -1,5 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
-# Share the audited toolchain with a standalone sanitizer build.
+# Share the audited toolchain with PR and sanitizer builds.
 # Qualify graph correctness, compiler tooling, workspace experiments and traces.
 # Exercise developer tools in Direct and managed Ninja modes.
 # Check intermediate freshness, recipe invalidation and parallel dispatch.
@@ -46,7 +46,7 @@ RUN for package in gcc glibc bash coreutils findutils; do \
 
 WORKDIR /workspace
 
-FROM toolchain AS sanitizer
+FROM toolchain AS source
 COPY . .
 ARG OMKTR_SOURCE_REVISION
 ENV OMKTR_SOURCE_REVISION=$OMKTR_SOURCE_REVISION

@@ -5,28 +5,8 @@ name: Chimera release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
-  pull_request:
-    paths:
-      - '.github/workflows/release.yml'
-      - 'tools/package_release.py'
-      - 'tools/build_static.py'
-      - 'packaging/Dockerfile.static'
-      - 'packaging/install.sh'
-      - 'packaging/install_version.py'
-      - 'tests/migration.py'
-      - 'docs/switching.md'
-      - 'tests/build_tools.py'
-      - 'tools/chimera-packages.lock'
-      - 'tools/dependencies.json'
-      - 'tools/install_reference_packages.sh'
-      - 'tools/check_reference_packages.py'
-      - 'tests/release_packaging.py'
-      - 'validation/incremental.py'
-      - 'validation/incremental/**'
-      - 'tests/incremental_campaign.py'
-      - 'Dockerfile'
-      - 'build.ninja'
   workflow_dispatch:
 
 permissions:
@@ -34,7 +14,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -45,9 +25,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # PRs to main already run the full sanitizer and incremental gates in
-      # cpp-ci.yml. Tags, manual runs and other PR bases qualify independently.
-      FULL_VALIDATION: ${{ github.event_name != 'pull_request' || github.base_ref != 'main' }}
+      # Main pushes run the full sanitizer and incremental gates in cpp-ci.yml.
+      # Tags and manual releases qualify the versioned build independently.
+      FULL_VALIDATION: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:

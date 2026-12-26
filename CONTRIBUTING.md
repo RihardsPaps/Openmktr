@@ -27,7 +27,19 @@ Run conversion examples in disposable directories, never the repository root.
 
 ## Run the portable checks
 
-From the repository root, build and run the supported test image:
+Pull requests have a five-minute job budget. The [PR check](tools/check_pr.sh)
+uses the pinned Chimera toolchain with `-O0` and no ThinLTO. It checks changed
+C++ formatting, runs native tests, exercises direct and Ninja execution and
+compares the default snapshots. Each update cancels superseded checks for that PR.
+To reproduce it in a disposable container, run the following from the repository root.
+
+```sh
+docker build --target source -t openmktr-pr .
+files=$(git diff --name-only --diff-filter=ACMRT origin/main...HEAD -- 'src/*.cc' 'src/*.h' 'tests/*.cc')
+docker run --rm --network none -e CLANG_FORMAT_FILES="$files" openmktr-pr sh tools/check_pr.sh
+```
+
+Build and run the full reference image with the following commands.
 
 ```sh
 docker build -t openmktr-test .
@@ -38,16 +50,12 @@ docker run --rm openmktr-test
 runs the standard suites without installing GNU utilities or explicitly
 requesting Chimera Utils. Core checks have also passed in Alpine's BusyBox
 environment.
-[The CI workflow](.github/workflows/cpp-ci.yml) runs the reference image and
-the sanitizer build in parallel. Both start from the same audited Chimera
-toolchain. The `chimera` check requires both jobs to pass. Docker and the
-GitHub Actions host are external infrastructure. Project checks run inside Chimera.
-
-On pull requests to `main`, this workflow owns the sanitizer and external
-incremental checks. The release workflow still tests its versioned binary and
-builds both packages. Tags, manual release runs and pull requests to other
-branches retain independent release qualification. Pushing an update to a PR
-cancels older runs of each workflow for that PR.
+On pushes to `main` and manual runs, [the CI workflow](.github/workflows/cpp-ci.yml)
+tests the optimized reference build and runs sanitizers in parallel. Both jobs
+use the same audited Chimera toolchain. The reference job includes the graphical
+manager and the external GNU Make comparison. Main pushes also run the
+compatibility and release workflows. Each workflow supports manual dispatch
+on a selected branch. Only release tags can publish packages.
 
 To run the standard checks directly in Chimera or an equivalent environment
 with the listed build requirements:
@@ -245,7 +253,7 @@ all measured samples; the total median is computed from per-run totals, not by
 adding phase medians. These small synthetic workloads measure build overhead,
 not compiler throughput or full third-party project performance.
 
-The manually dispatched [optional compatibility workflow](.github/workflows/compatibility.yml)
+The [compatibility workflow](.github/workflows/compatibility.yml)
 publishes these reports and tests Alpine/musl, Gentoo/glibc, Ninja >= 1.13.2 FIFO
 jobserver interaction, and serial/parallel external GNU Make comparisons.
 See the [lane guide](validation/compatibility/README.md) for scope and local commands.
