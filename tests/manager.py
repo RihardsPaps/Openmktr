@@ -46,12 +46,29 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(snapshot.catalog_info('other/removed')['state'], 'indeterminate')
         self.assertEqual(self.backend.snapshot().catalog_info('other/removed')['state'], 'disabled')
 
+    def test_workspace_dry_run_never_dispatches_mutations(self):
+        from unittest import mock
+        for action in ('gc', 'unpack', 'pack'):
+            args = ['omktr-manager', 'workspaces', '--workspace-action', action, '--dry-run']
+            with mock.patch('sys.argv', args), mock.patch.object(m, 'workspace') as helper, \
+                 mock.patch('sys.stderr'), self.assertRaises(SystemExit) as result:
+                m.main()
+            self.assertEqual(result.exception.code, 2)
+            helper.assert_not_called()
+
+    def test_cpu_shortcut_honours_quota_and_affinity(self):
+        from unittest import mock
+        for quota, limit in [('250000 100000', 3), ('max 100000', 16), ('bad', 16), ('2000000 100000', 16)]:
+            with mock.patch.object(m.os, 'sched_getaffinity', return_value=range(16)), \
+                 mock.patch.object(Path, 'read_text', return_value=quota):
+                self.assertEqual(m.available_cpus(), limit)
+
     def test_tui_can_clear_graph_exclusions(self):
         from unittest import mock
         import types
         self.apply(values={'disabled_graph_optimizations':'monitor', 'enabled_graph_optimizations':'recursive'})
         keys = iter([ord(' '), ord('c'), ord('r'), 10, ord('s'), ord('q')])
-        replies = iter([b'none', b'none', *([b''] * (len(m.OPTIONS)-2))])
+        replies = iter([b''] * 6 + [b'none', b'none'] + [b''] * 4)
         screen = mock.Mock()
         screen.getmaxyx.return_value = (30, 120)
         screen.getch.side_effect = lambda: next(keys)

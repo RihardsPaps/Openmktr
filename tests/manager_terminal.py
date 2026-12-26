@@ -20,11 +20,12 @@ def main():
         pid, terminal = pty.fork()
         if pid == 0:
             os.environ['TERM'] = 'xterm'
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
             code = ('import importlib.util; from pathlib import Path; '
                     f's=importlib.util.spec_from_file_location("checks", {str(checks)!r}); '
                     'c=importlib.util.module_from_spec(s); s.loader.exec_module(c); '
                     'c.m.save=lambda backend,plan: backend.apply(plan); '
+                    'c.FakePortage.packages=lambda self: [dict(package=f"cat/pkg{i:02d}", installed=True, available=True) for i in range(50)]; '
                     f'c.m.tui(c.m.Backend(Path({directory!r}),c.FakePortage()))')
             os.execl(sys.executable, sys.executable, '-c', code)
         output = b''
@@ -41,6 +42,8 @@ def main():
         def send(text): os.write(terminal, text.encode())
         try:
             expect('Openmktr:')
+            send('\x1bOB\x1bOBs')
+            expect('Press r to review')
             send('?')
             expect('disabled_graph_optimizations')
             send('\n/')
@@ -50,11 +53,11 @@ def main():
             expect('Filter: all, installed, available, configured')
             send('installed\n')
             time.sleep(.15)
-            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 18, 80, 0, 0))
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 21, 80, 0, 0))
             os.kill(pid, signal.SIGWINCH)
             time.sleep(.15)
             send(' c')
-            for name in ('disabled_graph_optimizations', 'enabled_graph_optimizations', 'build_stats', 'regen_debug', 'mode', 'jobs', 'load', 'graph', 'recursive_cache', 'strict', 'workspace', 'root'):
+            for name in ('mode', 'jobs', 'load', 'strict', 'graph', 'recursive_cache', 'enabled_graph_optimizations', 'disabled_graph_optimizations', 'build_stats', 'regen_debug', 'workspace', 'root'):
                 expect(name + ':')
                 send('\n')
             expect('Staged.')
@@ -65,6 +68,7 @@ def main():
             while not (Path(directory) / 'package.env').exists():
                 if time.monotonic() > deadline: raise RuntimeError('save did not publish configuration')
                 time.sleep(.05)
+            expect('Saved.')
             send('q')
             deadline = time.monotonic() + 10
             while True:
@@ -75,7 +79,7 @@ def main():
                     break
                 if time.monotonic() > deadline: raise RuntimeError('curses session did not exit')
                 time.sleep(.05)
-            assert 'cat/pkg openmktr-manager-' in (Path(directory) / 'package.env').read_text()
+            assert 'cat/pkg02 openmktr-manager-' in (Path(directory) / 'package.env').read_text()
             print('Real curses select/configure/review/save session passed')
         finally:
             os.close(terminal)

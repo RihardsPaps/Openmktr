@@ -91,7 +91,10 @@ class Workspace(unittest.TestCase):
         self.assertFalse(data["ninja_required"])
         self.assertTrue(data["compilers"]["CC"]["recognized"])
         self.assertFalse(data["compilers"]["CXX"]["recognized"])
-        self.assertTrue(self.auxiliary("diagnose", "--mode=managed", env=env)["ninja_required"])
+        for mode in ("managed", "standalone"):
+            result = self.auxiliary("diagnose", "--mode", mode, env=env, success=False)
+            self.assertTrue(json.loads(result.stdout)["ninja_required"])
+            self.assertIn("ninja --version", result.stderr)
         self.assertFalse(self.cache.exists())
 
     def test_graph_shape_counts_order_only_edges_and_deep_chains(self):
@@ -337,6 +340,42 @@ class Workspace(unittest.TestCase):
         self.command("prune", "--apply", "--idle-seconds=0", "--max-bytes=0")
         self.assertTrue((old / "unexpected").is_file())
 
+    def test_named_list_and_gc_do_not_touch_other_packages(self):
+        for name in ("alpha", "beta"):
+            self.command("run", "--name", name, "--source", self.source)
+        rows = json.loads(self.command("list", "--name", "alpha").stdout)
+        self.assertEqual([row["name"] for row in rows], ["alpha"])
+        result = self.command("gc", "--name", "alpha", "--idle-seconds", 0)
+        self.assertEqual(json.loads(result.stdout)["packed_workspaces"], 1)
+        for name in ("alpha", "beta"):
+            self.assertEqual(json.loads(self.command("status", "--name", name).stdout)["packed"], name == "alpha")
+
+    def test_rejected_switch_preserves_selection_and_profile_round_trip(self):
+        self.build(self.source)
+        index = next(self.cache.glob("*/index.json"))
+        before = index.read_bytes()
+        result = self.command("run", "--context", "debug", success=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--source", result.stderr)
+        self.assertEqual(index.read_bytes(), before)
+        self.command("run")
+        status = json.loads(self.command("status").stdout)
+        for field in ("profile", "profile_id"):
+            again = json.loads(self.command("status", "--profile", status[field]).stdout)
+            self.assertEqual(again["profile_id"], status["profile_id"])
+        for key in ("unknown", "/other/" + status["profile_id"]):
+            result = self.command("status", "--profile", key, success=False)
+            self.assertIn("unknown workspace profile", result.stderr)
+
+    def test_run_help_and_executable_hint(self):
+        help_text = self.command("run", "--help").stdout
+        self.assertIn("-- omktr build -j2 all", help_text)
+        self.assertNotIn("--mode", help_text)
+        for args in (("all",), ("-j2", "all")):
+            result = self.command("run", "--source", self.source, "--", *args, success=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("-- omktr build", result.stderr)
+
     def test_profile_enumeration_and_explicit_maintenance(self):
         self.assertEqual(json.loads(self.command("list").stdout), [])
         self.assertFalse(self.cache.exists())
@@ -407,7 +446,7 @@ class Workspace(unittest.TestCase):
                 os.utime(self.source / "template", ns=(100, 100))
                 os.utime(self.source / "generated", ns=(200, 200))
                 name = "generated/" + mode
-                build = [str(TOOL), *(["build"] if mode == "ninja" else []), "-j4"]
+                build = [str(TOOL), *(["build", "--adopt-current"] if mode == "ninja" else []), "-j4"]
 
                 def synchronize_and_build():
                     self.command("run", "--name", name, "--source", self.source, "--", *build)

@@ -559,9 +559,13 @@ def configuration(base, context, out_of_tree):
                 compilers=compilers, context=context, out_of_tree=out_of_tree)
 
 
-def select_profile(base, index, context, out_of_tree):
+def select_profile(base, index, context, out_of_tree, source):
     key = hashlib.sha256(encoded(context)).hexdigest()[:24]
     workspace = base / key
+    if source is None and key not in index["profiles"]:
+        raise RuntimeError("new workspace/configuration requires --source")
+    if source is not None and not source.is_dir():
+        raise RuntimeError("--source must be a prepared source directory")
     workspace.mkdir(mode=0o700, exist_ok=True)
     private_metadata_directory(workspace)
     path = workspace / "state.json"
@@ -577,6 +581,10 @@ def select_profile(base, index, context, out_of_tree):
         atomic_json(path, state)
         (workspace / "content/source").mkdir(parents=True)
         (workspace / "content/build").mkdir()
+    if source is None:
+        require_synchronized(state)
+        if not state.get("source"):
+            raise RuntimeError("new workspace/configuration requires --source")
     selection = dict(current=key, out_of_tree=out_of_tree, context=context["context"]["user"])
     new_profile = key not in index["profiles"]
     # Explain the last switch using field names only. Compiler arguments,
@@ -615,18 +623,22 @@ def maintain(root, args):
     result, count = [], 0
     for marker in sorted(root.glob("*/index.json")):
         base = marker.parent
+        if args.name and base.name != package_key(args.name):
+            continue
         if base.is_symlink():
             raise RuntimeError("workspace index must not be a symlink")
         index = read_json(marker)
         if index.get("schema") != SCHEMA or package_key(index["name"]) != base.name:
             raise RuntimeError("workspace identity/schema mismatch")
+        if args.name and index["name"] != args.name:
+            continue
         private_metadata_directory(base, readonly=listing)
         try:
             with nullcontext() if listing else locked(base / ".lock", nonblocking=True):
                 for key in index["profiles"]:
                     workspace, state = read_profile(base, key, readonly=listing)
                     if listing:
-                        result.append(dict(name=index["name"], profile=key, current=key == index.get("current"),
+                        result.append(dict(name=index["name"], profile=key, profile_id=key, current=key == index.get("current"),
                                            packed=state.get("packed", False), last_used=state.get("last_used")))
                     elif not state.get("packed") and time.time() - state["last_used"] >= args.idle_seconds:
                         try:
@@ -799,7 +811,11 @@ def run_child(command, cwd, env):
     previous = {s: signal.signal(s, forward) for s in
                 (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)}
     try:
-        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
+        try:
+            process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"cannot start {command[0]!r}. After -- supply a full command "
+                               "such as -- omktr build -j2 all") from exc
         if interrupted:
             forward(interrupted, None)
         code = process.wait()
@@ -1243,31 +1259,40 @@ def portage_context():
 def main():
     if sys.version_info < (3, 14):
         raise RuntimeError("workspace commands require Python 3.14 or newer")
-    parser = argparse.ArgumentParser(description=__doc__)
+    run_help = sys.argv[1:2] == ["run"]
+    parser = argparse.ArgumentParser(
+        prog="omktr workspace", formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="%(prog)s run --name NAME [--source DIR] [OPTIONS] [-- COMMAND [ARG ...]]" if run_help else None,
+        description=("Run omktr build in a retained workspace. Supply --source for a new configuration. "
+                     "After -- give a complete command including its executable." if run_help else __doc__),
+        epilog="omktr workspace run --name demo --source ./project -- omktr build -j2 all")
+    def other_action(text=None):
+        return argparse.SUPPRESS if run_help else text
+
     parser.add_argument("action", choices=("run", "path", "status", "pack", "unpack", "gc", "list",
                                            "storage", "prune", "diagnose", "graph", "tree-storage",
-                                           "portage-prepare", "portage-enter"))
+                                           "portage-prepare", "portage-enter"), help=other_action())
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("OMKTR_WORKSPACE_ROOT",
                         str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "openmktr/workspaces"))))
     parser.add_argument("--name")
-    parser.add_argument("--profile")
+    parser.add_argument("--profile", help=other_action("profile_id from list or status"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--context")
     parser.add_argument("--measure", action="store_true", help="measure logged work in a managed workspace run")
     parser.add_argument("--memory-per-job", type=int, help="opt in to a managed build job estimate using bytes per job")
     parser.add_argument("--memory-budget", type=int, help="maximum bytes available for the job estimate")
-    parser.add_argument("--mode", choices=("direct", "managed", "standalone"), help="diagnose the selected mode")
+    parser.add_argument("--mode", choices=("direct", "managed", "standalone"), help=other_action("diagnose the selected mode"))
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--out-of-tree", dest="out_of_tree", action="store_true", default=None)
     layout.add_argument("--in-source", dest="out_of_tree", action="store_false")
     parser.add_argument("--configure", help="explicit POSIX shell command; workspace paths are exported")
-    parser.add_argument("--review-id", help="abort --apply if this preview fingerprint has changed")
-    parser.add_argument("--collect-review", help="collect unreferenced ordinary recipe packs from a tree-storage preview")
-    parser.add_argument("--max-bytes", type=int, help="prune budget for logical profile bytes")
-    parser.add_argument("--apply", action="store_true", help="delete the selected idle, packed, noncurrent profiles")
-    parser.add_argument("--idle-seconds", type=float, default=3600)
+    parser.add_argument("--review-id", help=other_action("abort --apply if this preview fingerprint has changed"))
+    parser.add_argument("--collect-review", help=other_action("collect unreferenced ordinary recipe packs from a tree-storage preview"))
+    parser.add_argument("--max-bytes", type=int, help=other_action("prune budget for logical profile bytes"))
+    parser.add_argument("--apply", action="store_true", help=other_action("delete the selected idle, packed, noncurrent profiles"))
+    parser.add_argument("--idle-seconds", type=float, default=3600, help=other_action())
     parser.add_argument("--compression", choices=tuple(ARCHIVES), default=None,
-                        help="packing format for pack/gc (default: " + DEFAULT_COMPRESSION + ")")
+                        help=other_action(f"packing format for pack/gc (default: {DEFAULT_COMPRESSION})"))
     # REMAINDER is split explicitly so workspace options remain ordinary options.
     arguments = sys.argv[1:]
     command = []
@@ -1290,7 +1315,10 @@ def main():
             parser.error("storage maintenance options require prune")
         directory = (args.source or Path.cwd()).resolve(strict=True)
         if args.action == "diagnose":
-            print(json.dumps(diagnose(args.mode or "direct"), indent=2))
+            report = diagnose(args.mode or "direct")
+            print(json.dumps(report, indent=2))
+            if report["ninja_required"] and not report["ninja"]:
+                raise RuntimeError("Ninja 1.13.2+ is required. Check ninja --version or use Direct mode.")
         elif args.action == "graph":
             if any(arg.startswith("-") for arg in command):
                 parser.error("only goal names are supported after --")
@@ -1361,7 +1389,7 @@ def main():
                 args.out_of_tree = index.get("out_of_tree", False)
             context = configuration(base, dict(user=args.context, dependencies=dependencies), args.out_of_tree)
             previous = index.get("current")
-            workspace, state = select_profile(base, index, context, args.out_of_tree)
+            workspace, state = select_profile(base, index, context, args.out_of_tree, args.source)
             check_owner(state, owner)
             unpack(workspace, state)
             if args.source:
@@ -1375,10 +1403,6 @@ def main():
                     synchronize(args.source, workspace / "content/source", state, workspace, force=recovering)
                 sync_ns = time.monotonic_ns() - sync_start
                 state.pop("sync_pending", None)
-            else:
-                require_synchronized(state)
-                if not state.get("source"):
-                    raise RuntimeError("new workspace/configuration requires --source")
             state.update(owner=owner, last_used=time.time())
             atomic_json(workspace / "state.json", state)
             source, build = paths(workspace, state)
@@ -1427,7 +1451,11 @@ def main():
                 atomic_json(workspace / "state.json", state)
             return
         key = args.profile or index.get("current", "")
+        if args.profile and key == str(base / Path(key).name):
+            key = Path(key).name
         if key not in index["profiles"]:
+            if args.profile:
+                raise RuntimeError("unknown workspace profile. Use the profile_id from omktr workspace list")
             raise RuntimeError("workspace has no selected configuration; run with --source first")
         workspace, state = read_profile(base, key)
         if args.action != "status":
@@ -1454,7 +1482,7 @@ def main():
             unpack(workspace, state)
             print(paths(workspace, state)[1])
         else:
-            print(json.dumps(dict(name=args.name, profile=str(workspace), packed=state.get("packed", False),
+            print(json.dumps(dict(name=args.name, profile=str(workspace), profile_id=key, packed=state.get("packed", False),
                                   archive_format=state.get("archive_format", "xz") if state.get("packed") else None,
                                   active_owner=bool(state.get("owner") and owner_busy(state["owner"])),
                                   synchronization_pending=state.get("sync_pending"),
