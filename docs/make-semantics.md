@@ -78,6 +78,12 @@ obj\ dir/item.o: src\ dir/item.c
 	$(CC) -c "$<" -o "$@"
 ~~~
 
+If a recipe fails only in a checkout such as `Source checkout`, check
+how it passes paths to the shell. `"$(OUT)/audit.o"` stays one argument.
+An unquoted `$(OUT)/audit.o` can split at the space in the checkout name.
+For project-relative paths, `cd "$TASK_ROOT"` before invoking `omktr`
+and use `ROOT := .` in the Makefile.
+
 Spaces separate words in most Make functions. Flattening names into a list
 such as `$^` can lose their boundaries. Test complex escaping with the actual
 compiler's dependency output. The focused suite covers spaces in directories,

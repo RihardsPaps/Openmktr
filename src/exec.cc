@@ -991,6 +991,13 @@ class Executor {
                   CommandExitStatus(result));
         continue;
       }
+      // An interrupted Ninja parent can close the diagnostics pipe. Finish
+      // cleanup before a write to stderr can terminate this submake.
+      if ((interrupted || n.delete_on_error) && !output_stamp.empty()) {
+        DeleteChangedOutput(n.output.str(), output_stamp);
+        for (const auto& peer : peers)
+          DeleteChangedOutput(peer.first.str(), peer.second);
+      }
       if (!dry_run) {
         fprintf(stderr, "*** [%s] Error %d\n", command.output.c_str(),
                 CommandExitStatus(result));
@@ -998,11 +1005,6 @@ class Executor {
       }
       node_failed = true;
       failed_.store(true, std::memory_order_relaxed);
-      if ((interrupted || n.delete_on_error) && !output_stamp.empty()) {
-        DeleteChangedOutput(n.output.str(), output_stamp);
-        for (const auto& peer : peers)
-          DeleteChangedOutput(peer.first.str(), peer.second);
-      }
       if (!g_flags.keep_going)
         cancel_requested_.store(true, std::memory_order_relaxed);
       break;

@@ -1440,6 +1440,27 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("--ninja", "all")
         self.assertEqual((self.directory / "result").read_text(), "remade")
 
+    def test_stdin_recipe_quoting_in_checkout_with_spaces(self):
+        makefile = ("ROOT := $(TASK_ROOT)\nOUT := $(ROOT)/target/gpu-arch-codegen\n"
+                    "audit:\n"
+                    "\t@printf '<%s>\\n' $(OUT)/audit.o > split\n"
+                    '\t@printf \'<%s>\\n\' "$(OUT)/audit.o" > quoted\n')
+        for mode in ((), ("--ninja",), ("--emit-ninja=.",)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "Source checkout"
+                root.mkdir()
+                env = dict(os.environ, TASK_ROOT=str(root))
+                subprocess.run([KATI, *mode, "--no-print-directory", "-f", "-", "audit"],
+                               cwd=root, input=makefile, text=True, env=env, check=True,
+                               capture_output=True, timeout=15)
+                if mode == ("--emit-ninja=.",):
+                    subprocess.run(["sh", "./ninja.sh"], cwd=root, env=env, check=True,
+                                   capture_output=True, timeout=15)
+                path = f"{root}/target/gpu-arch-codegen/audit.o"
+                self.assertEqual((root / "quoted").read_text(), f"<{path}>\n")
+                self.assertEqual((root / "split").read_text(),
+                                 "".join(f"<{word}>\n" for word in path.split()))
+
     def test_build_stdin_and_dry_run(self):
         for value in ("first", "second"):
             result = subprocess.run(
@@ -2210,12 +2231,16 @@ class BuildCorrectness(unittest.TestCase):
             "    Path('ready').touch()\n"
             "    time.sleep(30)\n"
             "Path('result').write_text(Path('input').read_text())\n")
-        for mode in ("direct", "ninja"):
+        for mode in ("direct", "ninja", "recursive-ninja"):
             for policy in ("changed", "unchanged", "precious", "new"):
                 with self.subTest(mode=mode, policy=policy):
-                    self.makefile(
-                        (".PRECIOUS: result\n" if policy == "precious" else "") +
-                        "all: result\nresult: input\n\t@:\n\t@python3 worker.py\n")
+                    recipe = ((".PRECIOUS: result\n" if policy == "precious" else "") +
+                              "all: result\nresult: input\n\t@:\n\t@python3 worker.py\n")
+                    if mode == "recursive-ninja":
+                        (self.directory / "child.mk").write_text(recipe)
+                        self.makefile(".PHONY: all\nall:\n\t+$(MAKE) -f child.mk all\n")
+                    else:
+                        self.makefile(recipe)
                     output = self.directory / "result"
                     output.write_text("old")
                     os.utime(output, (time.time() - 10, time.time() - 10))
@@ -2226,7 +2251,7 @@ class BuildCorrectness(unittest.TestCase):
                         "nochange" if policy == "unchanged" else "change")
                     ready = self.directory / "ready"
                     ready.unlink(missing_ok=True)
-                    if mode == "ninja":
+                    if mode != "direct":
                         self.direct("--emit-ninja=.", "all")
                         command = ["sh", "./ninja.sh", "-j4"]
                     else:
@@ -2250,7 +2275,7 @@ class BuildCorrectness(unittest.TestCase):
                     (self.directory / "arm").unlink()
                     if policy in ("changed", "new"):
                         self.assertFalse(output.exists())
-                        if mode == "ninja":
+                        if mode != "direct":
                             self.ninja()
                         else:
                             self.direct("all")
@@ -2260,7 +2285,7 @@ class BuildCorrectness(unittest.TestCase):
                                          "partial" if policy == "precious" else "old")
                         if policy == "precious":
                             stamp = output.stat().st_mtime_ns
-                            if mode == "ninja":
+                            if mode != "direct":
                                 self.ninja()
                             else:
                                 self.direct("all")
