@@ -38,9 +38,16 @@ docker run --rm openmktr-test
 runs the standard suites without installing GNU utilities or explicitly
 requesting Chimera Utils. Core checks have also passed in Alpine's BusyBox
 environment.
-[The CI workflow](.github/workflows/cpp-ci.yml) uses the same image, checks
-changed C++ formatting, and runs a separate sanitizer build. Docker and the
-GitHub Actions host are external infrastructure; project checks run inside Chimera.
+[The CI workflow](.github/workflows/cpp-ci.yml) runs the reference image and
+the sanitizer build in parallel. Both start from the same audited Chimera
+toolchain. The `chimera` check requires both jobs to pass. Docker and the
+GitHub Actions host are external infrastructure. Project checks run inside Chimera.
+
+On pull requests to `main`, this workflow owns the sanitizer and external
+incremental checks. The release workflow still tests its versioned binary and
+builds both packages. Tags, manual release runs and pull requests to other
+branches retain independent release qualification. Pushing an update to a PR
+cancels older runs of each workflow for that PR.
 
 To run the standard checks directly in Chimera or an equivalent environment
 with the listed build requirements:

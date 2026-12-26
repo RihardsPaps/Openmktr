@@ -34,7 +34,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -44,6 +44,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # PRs to main already run the full sanitizer and incremental gates in
+      # cpp-ci.yml. Tags, manual runs and other PR bases qualify independently.
+      FULL_VALIDATION: ${{ github.event_name != 'pull_request' || github.base_ref != 'main' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -90,11 +94,13 @@ jobs:
       - name: Check release packaging
         run: docker run --rm openmktr-release python tests/release_packaging.py
       - name: Check incremental campaign harness
+        if: env.FULL_VALIDATION == 'true'
         run: docker run --rm openmktr-release python tests/incremental_campaign.py
       - name: Compare serial and parallel builds with external GNU Make
+        if: env.FULL_VALIDATION == 'true'
         run: sh validation/incremental/check.sh openmktr-release
       - name: Retain differential incremental evidence
-        if: always()
+        if: always() && env.FULL_VALIDATION == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           archive: true
@@ -102,6 +108,7 @@ jobs:
           path: incremental-evidence/
           if-no-files-found: ignore
       - name: Run sanitizer checks
+        if: env.FULL_VALIDATION == 'true'
         run: |
           docker run --rm -e ASAN_OPTIONS=detect_leaks=0 openmktr-release /bin/sh -ec '
             python tools/gen_sanitizer_build.py

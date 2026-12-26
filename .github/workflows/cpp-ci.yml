@@ -1,4 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
+# Run the reference and sanitizer builds concurrently under one required check.
 # Run graph, parser, timeline and compiler-tool regressions under sanitizers.
 # Gate repeated excess work and serial/parallel GNU comparison cases.
 # Run native inspection and managed frontend regressions under sanitizers.
@@ -34,8 +35,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  chimera:
+  portable:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,10 +79,25 @@ jobs:
           name: incremental-evidence
           path: incremental-evidence/
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          archive: true
+          name: chimera-logs
+          path: '*.log'
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare the pinned Chimera toolchain
+        run: |
+          set -o pipefail
+          docker build --target sanitizer --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} -t openmktr-sanitizer . 2>&1 | tee build.log
       - name: Run sanitizer checks in Chimera
         run: |
           set -o pipefail
-          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 -e UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 openmktr-test /bin/sh -c '
+          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 -e UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 openmktr-sanitizer /bin/sh -c '
             python tools/gen_sanitizer_build.py &&
             ninja -f build.sanitizer.ninja -j4 omktr-sanitized tests &&
             ASAN_OPTIONS=detect_leaks=1 out/sanitized/session_test && out/sanitized/ready_queue_test && out/sanitized/timeutil_test && out/sanitized/find_test && out/sanitized/ninja_test &&
@@ -117,5 +137,16 @@ jobs:
         if: failure()
         with:
           archive: true
-          name: chimera-logs
+          name: sanitizer-logs
           path: '*.log'
+
+  # Keep the existing check name and require both jobs, including on failure.
+  chimera:
+    needs: [portable, sanitizers]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both Chimera jobs
+        run: |
+          test "${{ needs.portable.result }}" = success
+          test "${{ needs.sanitizers.result }}" = success

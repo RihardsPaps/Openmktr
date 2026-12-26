@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 # External glibc comparison environment, separate from the GNU-free core.
-FROM gentoo/stage3@sha256:1ca7647d1ce968d02c2858ee4201e2173675fd3fc0754a8acd583d9288b75478
+FROM gentoo/stage3@sha256:1ca7647d1ce968d02c2858ee4201e2173675fd3fc0754a8acd583d9288b75478 AS portage
+# An empty locale.gen makes glibc updates generate every supported locale.
+RUN printf '%s\n' 'en_US.UTF-8 UTF-8' > /etc/locale.gen
 # Only the native ABI is needed; avoid optional 32-bit runtime builds.
 RUN mkdir -p /etc/portage/package.use && \
     printf '%s\n' 'llvm-runtimes/libcxx -abi_x86_32' \
@@ -17,6 +19,10 @@ WORKDIR /workspace
 COPY . .
 ARG OMKTR_SOURCE_REVISION
 ENV OMKTR_SOURCE_REVISION=$OMKTR_SOURCE_REVISION
-RUN . /etc/profile && PATH=/opt/openmktr-ninja:$PATH ninja -j4 omktr tests
 ENTRYPOINT ["sh", "validation/compatibility/gentoo-environment.sh"]
+
+# The Portage lifecycle builds from the checked-out source inside its ebuild.
+# Only the standalone compatibility checks need these additional binaries.
+FROM portage AS compatibility
+RUN . /etc/profile && PATH=/opt/openmktr-ninja:$PATH ninja -j4 omktr tests
 CMD ["sh", "validation/compatibility/check.sh"]

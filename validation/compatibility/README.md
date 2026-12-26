@@ -38,8 +38,10 @@ describes the no-`-j`, `MAKEFLAGS`, and FIFO conditions. A version below 1.13.2
 fails the check rather than silently omitting coverage. Interruption tests verify
 token return and successful recovery through the generated launcher.
 
-The separate GNU reference job runs the existing differential incremental
-fixtures at both `-j1` and `-j4`, using the
+Pull requests to `main` run the differential incremental fixtures once in
+the portable workflow and save the results in `incremental-evidence`.
+Manual compatibility runs and PRs to other branches run the separate GNU
+reference job. Both paths test `-j1` and `-j4` using the
 [external comparison image](../incremental/README.md). GNU Make is installed
 only in that comparison image. Excessive work emits a warning and retains
 evidence; stale outputs, missed work, and incomplete comparisons fail the job.
@@ -61,14 +63,18 @@ and candidate on the same host and toolchain before drawing conclusions.
 
 Changes to the Gentoo packaging, adapter, and load-limit paths also trigger
 these lanes. Both environments run the portable `tests/portage.py` and
-`tests/load_limits.py` suites. The Gentoo job additionally runs:
+`tests/load_limits.py` suites. A parallel Gentoo job uses the `portage`
+Docker stage because the ebuild compiles the candidate from source. The
+`compatibility-portage` artifact holds its build log and lifecycle evidence.
+To reproduce that job locally, run the following commands.
 
 ```sh
+docker build --target portage -f validation/compatibility/Dockerfile.gentoo -t openmktr-portage-test .
 docker run --rm --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -e OMKTR_PORTAGE_VALIDATION=1 \
-  -e OMKTR_VALIDATION_IMAGE_ID="$(docker image inspect --format '{{.Id}}' openmktr-gentoo)" \
-  -v "$PWD/portage-evidence:/portage-evidence" openmktr-gentoo \
+  -e OMKTR_VALIDATION_IMAGE_ID="$(docker image inspect --format '{{.Id}}' openmktr-portage-test)" \
+  -v "$PWD/portage-evidence:/portage-evidence" openmktr-portage-test \
   python3 validation/compatibility/portage.py --real-packages
 ```
 
