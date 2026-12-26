@@ -208,6 +208,42 @@ class PortageWrapper(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(generated.read_text(), 'changed\n')
 
+    def test_workspace_compile_reused_only_for_matching_later_phases(self):
+        shutil.copyfile(KATI, self.binary)
+        env = dict(OMKTR_PORTAGE_MODE='ninja', CC='clang',
+                   OMKTR_WORKSPACE_BUILD=str(self.cwd))
+        (self.cwd / 'main.c').write_text(
+            '#include <stdio.h>\nint main(void) { printf("%d\\n", VALUE); }\n')
+        (self.cwd / 'Makefile').write_text(
+            'VALUE = 1\nall: app\napp: main.o\n\t@$(CC) main.o -o app\n'
+            'main.o: main.c\n\t@$(CC) -DVALUE=$(VALUE) -c main.c -o main.o\n'
+            'check: app\n\t@./app\ninstall: app\n\t@cp app "$(DESTDIR)/installed"\n')
+
+        def run(phase, *args):
+            result = self.invoke(*args, EBUILD_PHASE=phase, **env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        def stamps():
+            return [(self.cwd / name).stat().st_mtime_ns for name in ('main.o', 'app')]
+
+        run('compile')
+        built = stamps()
+        self.assertEqual(run('test', 'check'), '1')
+        self.assertEqual(stamps(), built)
+        run('install', 'DESTDIR=.', 'install')
+        self.assertTrue((self.cwd / 'installed').exists())
+        self.assertEqual(stamps(), built)
+        run('compile')
+        self.assertEqual(stamps(), built)
+        for options in (['CPATH=other'], ['--no-cache'], ['-W', 'main.c']):
+            with self.subTest(options=options):
+                self.assertIn('clang -DVALUE=1', run('test', '-n', *options, 'app'))
+                self.assertEqual(stamps(), built)
+        # The same target name alone cannot authorize a changed compiler command.
+        self.assertEqual(run('test', 'VALUE=2', 'check'), '2')
+        self.assertNotEqual(stamps()[0], built[0])
+
     def test_real_recursion_and_staged_install(self):
         # The fake executable tests quoting separately. Recursive MAKE path
         # handling itself retains Openmktr's existing path constraints.

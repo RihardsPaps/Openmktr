@@ -131,6 +131,12 @@ from silently replacing active sources. Known disabled Automake dependency
 tracking is rejected; other Makefiles must provide complete prerequisites.
 Projects with additional versioned build paths need separate qualification.
 
+In a retained workspace, Direct tests and installation can reuse a successful
+Ninja compile or link when the literal compiler command, shell and tool search
+paths still match. Newer prerequisites and `--no-cache` still force a rebuild.
+Keep header dependencies up to date and run the compile phase again after
+changing inputs.
+
 Use `omktr --workspace storage --root /var/cache/openmktr/workspaces` to
 check retained input counts, compressed sizes and reasons for switching a
 profile. Preview a budget with `omktr --workspace prune --root

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share the original compiler command with subsequent Portage phases.
 // Protect phony names on failure and respect compiler dependency targets.
 // Share compiler driver recognition without expanding inferred depfiles.
 // Honor declared directory recipes before adopting Ninja-created parents.
@@ -203,6 +204,7 @@
 #include "ninja_launcher.h"
 #include "process.h"
 #include "recipe_state.h"
+#include "recursive_cache.h"
 #include "resolved_graph.h"
 #include "stats.h"
 #include "stringprintf.h"
@@ -3012,6 +3014,8 @@ class NinjaGenerator {
           identity += '\0';
           identity += part;
         }
+        if (managed_workspace)
+          CompilerRecord::AppendPortageCommand(commands, &identity);
         // Include remaking may already have executed this exact dynamic
         // recipe before the evaluator restarted. Preserve that successful
         // observation instead of running the bootstrap tool a second time.
