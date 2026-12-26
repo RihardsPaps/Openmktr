@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep the original command-line values for recursion after local overrides.
 // Supply implicit tool variables and carry multiline assignments to children.
 // Trace Direct and managed Ninja builds without modifying generator identity.
 // Propagate output sync, ordered directories, --eval, preloads and restart
@@ -994,7 +995,8 @@ static std::string BuildMakeOverrides(Evaluator* ev,
   return result;
 }
 
-static void UpdateMakeFlags(Evaluator* ev, const std::vector<Symbol>& names) {
+static void UpdateMakeFlags(Evaluator* ev,
+                            const std::string& command_line_overrides) {
   // MAKEOVERRIDES is special in GNU make: a makefile may clear it to stop
   // command-line assignments from propagating to recursive makes.  The
   // automatically generated value must therefore have default origin, so a
@@ -1007,7 +1009,7 @@ static void UpdateMakeFlags(Evaluator* ev, const std::vector<Symbol>& names) {
        existing_overrides->Origin() == VarOrigin::COMMAND_LINE);
   const std::string overrides = explicit_overrides
                                     ? existing_overrides->Eval(ev)
-                                    : BuildMakeOverrides(ev, names);
+                                    : command_line_overrides;
 
   SetVar("MAKEOVERRIDES", overrides, VarOrigin::DEFAULT, Loc("*bootstrap*", 0));
   setenv("MAKEOVERRIDES", overrides.c_str(), 1);
@@ -1424,13 +1426,13 @@ static int Run(char** argv,
         stmt->Eval(&ev);
     }
 
-    std::vector<Symbol> override_names;
+    std::string command_line_overrides;
     {
       ScopedFrame frame(ev.Enter(FrameType::PHASE, "*command line*", Loc()));
       ev.in_command_line();
 
-      // Values may change during parsing, but the names and their order
-      // are fixed by argv. Keep one entry for repeated appends.
+      // Keep one entry for repeated appends, in command-line order.
+      std::vector<Symbol> override_names;
       SymbolSet seen;
       for (std::string_view l : g_flags.cl_vars) {
         ParseArgvAssignment(l)->Eval(&ev);
@@ -1443,16 +1445,16 @@ static int Run(char** argv,
           }
         }
       }
+      // A Makefile override can change both the value and its origin. Each
+      // child must start with the original arguments and apply its own rules.
+      command_line_overrides = BuildMakeOverrides(&ev, override_names);
     }
 
-    // At this point command-line assignments have been evaluated, so
-    // reconstruct the propagation variables using their effective values.
-    //
     // GNU make exposes command-line options such as --no-print-directory
     // through MAKEFLAGS, and command-line variable overrides after "--".
     // Keep the option section separate from the override section so recursive
     // invocations do not accumulate duplicate assignments.
-    UpdateMakeFlags(&ev, override_names);
+    UpdateMakeFlags(&ev, command_line_overrides);
 
     ev.in_toplevel_makefile();
 
@@ -1483,7 +1485,7 @@ static int Run(char** argv,
     // Makefiles may modify MAKEFLAGS while they are parsed. Rebuild the
     // recursive propagation value after parsing so deferred Ninja recipes and
     // normal Kati recipes receive the normalized final option/override split.
-    UpdateMakeFlags(&ev, override_names);
+    UpdateMakeFlags(&ev, command_line_overrides);
 
     for (ParseErrorStmt* err : GetParseErrors()) {
       WARN_LOC(err->loc(), "warning for parse error in an unevaluated line: %s",

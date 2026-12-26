@@ -104,6 +104,23 @@ class MakeSemantics(unittest.TestCase):
                 self.assertEqual((root / "child").read_text(), "ld:command line")
                 self.assertEqual((root / "plain").read_text(), "ld:command line")
 
+    def test_recursive_override_appends_once_to_original_command_line_value(self):
+        for root in self.cases(
+                "X = file\n"
+                "override X += extra\n"
+                ".PHONY: all child\n"
+                "all:\n"
+                "\t@echo '$(X):$(origin X):$(flavor X)' > parent\n"
+                "\t@$(MAKE) child\n"
+                "child:\n"
+                "\t@echo '$(X):$(origin X):$(flavor X)' > child\n"):
+            for assignment, flavor in (("X=cli", "recursive"), ("X:=cli", "simple")):
+                self.invoke(assignment, "all")
+                for name in ("parent", "child"):
+                    self.assertEqual((root / name).read_text(), f"cli extra:override:{flavor}\n")
+            self.invoke("--eval=MAKEOVERRIDES =", "X=cli", "all")
+            self.assertEqual((root / "child").read_text(), "file extra:override:recursive\n")
+
     def test_multiline_argv_is_one_assignment_including_in_children(self):
         for root in self.cases(
                 "export RAW := $(value VGX_BUILD)\n"
