@@ -18,6 +18,15 @@ with tempfile.TemporaryDirectory(prefix="agg-tamper-") as name:
         + "\n\t@cp input-0000 output\n")
     env = os.environ.copy()
     env["r"] = str(root)
+    # Occupy the default manifest path so the captured helper uses a suffix.
+    # Restoring the original path then makes the stored argument stale even
+    # though the published manifest it points to is still intact.
+    subprocess.run([str(binary), "--ninja", "--graph_capsules=reuse", "all"],
+                   cwd=root, env=env, check=True)
+    manifest, = (root / ".kati-inputs").iterdir()
+    original = manifest.read_bytes()
+    manifest.write_bytes(b"occupied")
+    alternate = manifest.with_name(manifest.name + ".1")
     for sequence in (1, 2):
         os.utime(root / "output", (1, 1))
         stats = root / f"stats-{sequence}.jsonl"
@@ -32,9 +41,13 @@ with tempfile.TemporaryDirectory(prefix="agg-tamper-") as name:
         print(sequence, json.dumps(counters, sort_keys=True), flush=True)
         if sequence == 1:
             assert counters.get("capsule.paged.aggregate_capture_nodes", 0) == 12
+            assert alternate.read_bytes() == original
+            assert alternate.name in (root / "build.ninja").read_text()
+            manifest.write_bytes(original)
         else:
             assert counters.get("capsule.paged.loaded_roots", 0) == 1
             assert counters.get("capsule.aggregate.admission_proof", 0) == 1
             assert counters.get("capsule.aggregate.admission_emission", 0) == 0
             assert counters.get("capsule.paged.aggregate_consumed_roots", 0) == 0
             assert counters.get("dependency.authoritative_node_constructions", 0) == 12
+            assert alternate.name not in (root / "build.ninja").read_text()
