@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Select prerequisite order and stem for the current double-colon recipe.
 // Retain interned keys alongside the stable recipe export map.
 // Separate included-makefile read tracking from Ninja command publication.
 // Share the VPATH link preservation check between direct and Ninja recipes.
@@ -461,6 +462,8 @@ class CommandEvaluator {
                             size_t double_colon_group);
   const DepNode* current_dep_node() const { return current_dep_node_; }
   const std::vector<Symbol>& actual_inputs() const;
+  const std::vector<Symbol>& first_mentions() const;
+  std::string stem() const;
   const std::vector<Symbol>& order_only_inputs() const;
   FileStamp target_age() const { return target_age_; }
   Evaluator* evaluator() const { return ev_; }

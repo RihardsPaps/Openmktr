@@ -2772,14 +2772,14 @@
   },
   "multi_explicit_output_patterns_double_colon.mk:test:direct": {
     "files": [],
-    "output": "echo 3 xya\n3 xya\necho 3 ayz\n3 ayz\necho 1 yz\n1 yz\necho 2 yz\n2 yz\n",
+    "output": "echo 3 xya\n3 xya\necho 3 ayz\n3 ayz\necho 1 xy\n1 xy\necho 2 yz\n2 yz\n",
     "status": 0
   },
   "multi_explicit_output_patterns_double_colon.mk:test:ninja": {
     "files": [
       ".ninja_log"
     ],
-    "output": "[1/3] build xya\n3 xya\n[2/3] build ayz\n3 ayz\n[3/3] build xyz\n1 yz\n2 yz\n",
+    "output": "[1/3] build xya\n3 xya\n[2/3] build ayz\n3 ayz\n[3/3] build xyz\n1 xy\n2 yz\n",
     "status": 0
   },
   "multi_implicit_output_patterns.mk:default:direct": {

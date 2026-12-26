@@ -140,6 +140,26 @@ class MakeSemantics(unittest.TestCase):
             self.invoke("out")
             self.assertEqual((root / "result").read_text(), "a:d\nb:\n")
 
+    def test_double_colon_implicit_recipe_sees_its_own_inputs(self):
+        recipe = "\t@echo '$*:$<:$^:$+:$|:$?' >> result\n"
+        for root in self.cases(
+                ".SECONDEXPANSION:\nA = a\n"
+                "out:: c\n" + recipe +
+                "out:: $$(A) $$(addsuffix x,$$<) $$| | d\n"
+                "o%: b | e\n" + recipe,
+                dict.fromkeys(("a", "b", "bx", "c", "d", "e"), "")):
+            self.invoke("out")
+            self.assertEqual((root / "result").read_text(),
+                             ":c:c:c::c\nut:b:b e a bx:b a bx e:d:b e a bx\n")
+
+    def test_double_colon_pattern_expansion_is_local_to_each_rule(self):
+        for root in self.cases(
+                ".SECONDEXPANSION:\nout:: a | d\nout:: c | e\n"
+                "o%: b $$< | $$|\n\t@echo '$<:$^:$+:$|' >> result\n",
+                dict.fromkeys("abcde", "")):
+            self.invoke("out")
+            self.assertEqual((root / "result").read_text(), "b:b a:b a a:d\nb:b c:b c c:e\n")
+
     def test_secondary_directory_and_file_variables(self):
         for root in self.cases(
                 ".SECONDEXPANSION:\ndir/out: dir/input\n"
@@ -151,6 +171,7 @@ class MakeSemantics(unittest.TestCase):
 
     def test_only_first_unquoted_pipe_separates_prerequisites(self):
         for rule in ("out: a|b | c", ".SECONDEXPANSION:\nSEP = |\nout: a $$(SEP) b | c",
+                     ".SECONDEXPANSION:\nA = a\nB = b\nout: $$(A)|$$(B) | c",
                      r"out: a a\|b|b | c"):
             for root in self.cases(
                     rule + "\n\t@echo '$^:$|' > result\n",

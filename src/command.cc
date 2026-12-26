@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain per-recipe input order and stems in double-colon runtime records.
 // Preserve forced input freshness, stem paths and automatic variable values.
 // Validate and restore native timestamp operands from pinned recipe records.
 // Compute runtime sidecar checksums once and reuse known variable symbols.
@@ -1679,6 +1680,11 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
       AppendGraphString(input.str(), &order_only);
     AppendGraphString(inputs, &record);
     AppendGraphString(order_only, &record);
+    AppendGraphString(node.DoubleColon().stems[group], &record);
+    std::string first;
+    for (Symbol input : node.DoubleColon().first_mentions[group])
+      AppendGraphString(input.str(), &first);
+    AppendGraphString(first, &record);
     AppendGraphString(record, &groups);
   }
   for (size_t group : node.DoubleColon().for_cmd)
@@ -3645,6 +3651,15 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
         while (!inputs.empty())
           group.push_back(Intern(take(&inputs)));
       }
+      // Older records have only the two prerequisite lists.
+      groups.stems.push_back(fields.empty() ? node.Stem() : take(&fields));
+      auto& first = groups.first_mentions.emplace_back();
+      if (!fields.empty()) {
+        const std::string names = take(&fields);
+        std::string_view inputs(names);
+        while (!inputs.empty())
+          first.push_back(Intern(take(&inputs)));
+      }
       if (!fields.empty())
         ERROR("trailing runtime rule group; regenerate the Ninja graph");
     }
@@ -4180,18 +4195,13 @@ void AutoLessVar::Eval(Evaluator* ev, std::string* s) const {
     *s += EffectivePrerequisite(ev, n, ai[0]).str();
 }
 
-const std::vector<Symbol>& FirstMentions(const CommandEvaluator& ce) {
-  const auto& merged = ce.current_dep_node()->first_mentions;
-  return merged ? *merged : ce.actual_inputs();
-}
-
 void AutoHatVar::Eval(Evaluator* ev, std::string* s) const {
   const DepNode* n = ce_->current_dep_node();
   if (!n)
     return;
   SymbolSet seen;
   WordWriter ww(s);
-  for (Symbol ai : FirstMentions(*ce_)) {
+  for (Symbol ai : ce_->first_mentions()) {
     ai = EffectivePrerequisite(ev, n, ai);
     if (!seen.exists(ai)) {
       seen.insert(ai);
@@ -4212,10 +4222,8 @@ void AutoPlusVar::Eval(Evaluator* ev, std::string* s) const {
 }
 
 void AutoStarVar::Eval(Evaluator*, std::string* s) const {
-  const DepNode* n = ce_->current_dep_node();
-
-  if (n)
-    s->append(n->Stem());
+  if (ce_->current_dep_node())
+    s->append(ce_->stem());
 }
 
 void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
@@ -4245,7 +4253,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       // Retain lexical prerequisite order and deduplication. Each input
       // carries its logical kind, so a phony or
       // completed fileless rule is not lost to a filesystem-only probe.
-      for (Symbol ai : FirstMentions(*ce_)) {
+      for (Symbol ai : ce_->first_mentions()) {
         if (seen.insert(ai.str()).second) {
           def += " ";
           auto kind = kinds.find(ai);
@@ -4289,7 +4297,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
     // Keep both observations when recording reads for replay.
     const bool probe_once = !g_flags.generate_ninja && !n->runtime_inputs &&
                             !ObservationLog::Active() && !FactCensusEnabled();
-    for (Symbol ai : FirstMentions(*ce_)) {
+    for (Symbol ai : ce_->first_mentions()) {
       FileStamp input_age =
           probe_once ? ce_->InputTimestamp(ai) : FileStamp::Missing();
       if (!input_age.exists()) {
@@ -4602,6 +4610,22 @@ const std::vector<Symbol>& CommandEvaluator::actual_inputs() const {
   return double_colon_group_ == static_cast<size_t>(-1)
              ? current_dep_node_->actual_inputs
              : current_dep_node_->DoubleColon().inputs[double_colon_group_];
+}
+
+const std::vector<Symbol>& CommandEvaluator::first_mentions() const {
+  if (double_colon_group_ != static_cast<size_t>(-1)) {
+    const auto& first =
+        current_dep_node_->DoubleColon().first_mentions[double_colon_group_];
+    return first.empty() ? actual_inputs() : first;
+  }
+  const auto& merged = current_dep_node_->first_mentions;
+  return merged ? *merged : actual_inputs();
+}
+
+std::string CommandEvaluator::stem() const {
+  return double_colon_group_ == static_cast<size_t>(-1)
+             ? current_dep_node_->Stem()
+             : current_dep_node_->DoubleColon().stems[double_colon_group_];
 }
 
 const std::vector<Symbol>& CommandEvaluator::order_only_inputs() const {

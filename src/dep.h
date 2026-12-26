@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep prerequisite ordering and stems local to each double-colon recipe.
 // Share directory-aware pattern stems between recipes and second expansion.
 // Keep the complete output set for explicit grouped actions.
 // Move rebuilt plans as a unit while retaining published node identity.
@@ -155,6 +156,8 @@ struct DepPlan {
   struct DoubleColonGroups {
     std::vector<std::vector<Symbol>> inputs;
     std::vector<std::vector<Symbol>> order_only_inputs;
+    std::vector<std::vector<Symbol>> first_mentions;
+    std::vector<std::string> stems;
     std::vector<bool> has_prerequisites;
     std::vector<size_t> for_cmd;
   };
