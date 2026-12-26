@@ -45,7 +45,8 @@ class PortageWrapper(unittest.TestCase):
         self.binary.chmod(0o755)
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ('MAKE', 'MAKEFLAGS', 'MAKEOVERRIDES',
-                                 'EBUILD_PHASE', 'OMKTR_PORTAGE_MODE')
+                                 'EBUILD_PHASE', 'OMKTR_PORTAGE_MODE',
+                                 'OMKTR_WORKSPACE_ROOT', 'OMKTR_WORKSPACE_BUILD')
                     and not k.startswith('KATI_')}
 
     def invoke(self, *args, **env):
@@ -70,7 +71,7 @@ class PortageWrapper(unittest.TestCase):
                     result = self.invoke('all', OMKTR_PORTAGE_MODE=mode,
                                          EBUILD_PHASE=phase)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    prefix = ['--ninja'] if mode == 'ninja' and phase == 'compile' else []
+                    prefix = ['--ninja', '--adopt-current'] if mode == 'ninja' and phase == 'compile' else []
                     self.assertEqual(json.loads(result.stdout)['args'], prefix + ['all'])
         self.assertEqual(json.loads(self.invoke('all').stdout)['args'], ['all'])
 
@@ -78,7 +79,16 @@ class PortageWrapper(unittest.TestCase):
         result = self.invoke('-j1', OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile',
                              OMKTR_PORTAGE_STRICT_COMPAT='1')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['args'], ['--ninja', '--strict-compat', '-j1'])
+        self.assertEqual(json.loads(result.stdout)['args'],
+                         ['--ninja', '--adopt-current', '--strict-compat', '-j1'])
+
+    def test_retained_workspaces_require_verified_outputs(self):
+        for key in ('OMKTR_WORKSPACE_ROOT', 'OMKTR_WORKSPACE_BUILD'):
+            with self.subTest(key=key):
+                result = self.invoke('all', OMKTR_PORTAGE_MODE='ninja',
+                                     EBUILD_PHASE='compile', **{key: str(self.cwd)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['args'], ['--ninja', 'all'])
 
     def test_arguments_environment_and_cwd(self):
         args = ['-j4', '-l2.5', '-C', 'a b', 'DESTDIR=/image with spaces',
@@ -168,6 +178,71 @@ class PortageWrapper(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+
+    def test_ninja_release_files_follow_timestamps_and_recipe_changes(self):
+        shutil.copyfile(KATI, self.binary)
+        env = dict(OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile')
+        rules = self.cwd / 'Makefile'
+        source = self.cwd / 'configure.ac'
+        generated = self.cwd / 'aclocal.m4'
+        source.write_text('new input\n')
+        generated.write_text('shipped\n')
+        os.utime(source, (1, 1))
+        os.utime(generated, (2, 2))
+        # Exercise the manifest-based freshness check used by Automake releases.
+        macros = [f'module{i}.m4' for i in range(12)]
+        for name in macros:
+            (self.cwd / name).touch()
+            os.utime(self.cwd / name, (1, 1))
+        graph = 'all: aclocal.m4\naclocal.m4: configure.ac ' + ' '.join(macros) + '\n'
+        rules.write_text(graph + '\t@cp $< $@\n')
+        result = self.invoke('all', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(generated.read_text(), 'shipped\n')
+        os.utime(source, (3, 3))
+        result = self.invoke('all', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(generated.read_text(), 'new input\n')
+        rules.write_text(graph + '\t@echo changed > $@\n')
+        result = self.invoke('all', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(generated.read_text(), 'changed\n')
+
+    def test_workspace_compile_reused_only_for_matching_later_phases(self):
+        shutil.copyfile(KATI, self.binary)
+        env = dict(OMKTR_PORTAGE_MODE='ninja', CC='clang',
+                   OMKTR_WORKSPACE_BUILD=str(self.cwd))
+        (self.cwd / 'main.c').write_text(
+            '#include <stdio.h>\nint main(void) { printf("%d\\n", VALUE); }\n')
+        (self.cwd / 'Makefile').write_text(
+            'VALUE = 1\nall: app\napp: main.o\n\t@$(CC) main.o -o app\n'
+            'main.o: main.c\n\t@$(CC) -DVALUE=$(VALUE) -c main.c -o main.o\n'
+            'check: app\n\t@./app\ninstall: app\n\t@cp app "$(DESTDIR)/installed"\n')
+
+        def run(phase, *args):
+            result = self.invoke(*args, EBUILD_PHASE=phase, **env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        def stamps():
+            return [(self.cwd / name).stat().st_mtime_ns for name in ('main.o', 'app')]
+
+        run('compile')
+        built = stamps()
+        self.assertEqual(run('test', 'check'), '1')
+        self.assertEqual(stamps(), built)
+        run('install', 'DESTDIR=.', 'install')
+        self.assertTrue((self.cwd / 'installed').exists())
+        self.assertEqual(stamps(), built)
+        run('compile')
+        self.assertEqual(stamps(), built)
+        for options in (['CPATH=other'], ['--no-cache'], ['-W', 'main.c']):
+            with self.subTest(options=options):
+                self.assertIn('clang -DVALUE=1', run('test', '-n', *options, 'app'))
+                self.assertEqual(stamps(), built)
+        # The same target name alone cannot authorize a changed compiler command.
+        self.assertEqual(run('test', 'VALUE=2', 'check'), '2')
+        self.assertNotEqual(stamps()[0], built[0])
 
     def test_real_recursion_and_staged_install(self):
         # The fake executable tests quoting separately. Recursive MAKE path

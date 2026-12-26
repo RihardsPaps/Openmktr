@@ -92,6 +92,13 @@ use `/usr/bin/omktr` and its shared job budget. Managed Ninja files stay
 in `.openmktr/ninja/` in the recipe working directory. A shared lock at
 `.openmktr/build.lock` serializes generation and builds.
 
+For a prepared Portage tree, Ninja compilation uses `--adopt-current` to
+honor timestamps on first use. This keeps current release files such as
+`aclocal.m4` intact without requiring maintainer tools. Newer prerequisites
+and subsequent recipe changes still trigger rebuilds. Clean any reused
+Portage work directory before switching modes or changing build flags.
+Persistent Openmktr workspaces keep the stricter first-use checks.
+
 Use the installed absolute adapter path in Portage configuration. The adapter
 preserves argument boundaries and exports `/usr/bin/omktr` as `MAKE`.
 A command-line `MAKE=...` assignment still takes precedence.
@@ -123,6 +130,12 @@ changes select separate profiles. Ownership checks prevent overlapping versions
 from silently replacing active sources. Known disabled Automake dependency
 tracking is rejected; other Makefiles must provide complete prerequisites.
 Projects with additional versioned build paths need separate qualification.
+
+In a retained workspace, Direct tests and installation can reuse a successful
+Ninja compile or link when the literal compiler command, shell and tool search
+paths still match. Newer prerequisites and `--no-cache` still force a rebuild.
+Keep header dependencies up to date and run the compile phase again after
+changing inputs.
 
 Use `omktr --workspace storage --root /var/cache/openmktr/workspaces` to
 check retained input counts, compressed sizes and reasons for switching a

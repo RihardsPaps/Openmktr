@@ -320,6 +320,59 @@ bool ReadCommandRecord(std::string_view target, std::string* result) {
                                  result);
 }
 
+// The Portage adapter runs only compilation under Ninja. Keep the original
+// literal invocation in that recipe's success record before Ninja adds
+// dependency flags and shell wrappers. Direct test/install still apply Make
+// freshness and never manufacture a Direct record for an unobserved build.
+std::string_view PortageNinjaPhase() {
+  const char* mode = getenv("OMKTR_PORTAGE_MODE");
+  const char* phase = getenv("EBUILD_PHASE");
+  const char* build = getenv("OMKTR_WORKSPACE_BUILD");
+  return mode && std::string_view(mode) == "ninja" && phase && build && *build
+             ? phase
+             : "";
+}
+
+std::string PortageCommand(const Command& command) {
+  std::string identity;
+  AppendGraphString(command.cmd, &identity);
+  AppendGraphString(command.shell, &identity);
+  AppendGraphString(command.shellflag, &identity);
+  // Portage changes the phase, staging paths and package version. Compare
+  // the effective tool search paths, including target-specific exports.
+  const auto search_path = [](std::string_view name) {
+    return name == "PATH" || name == "CPATH" || name == "C_INCLUDE_PATH" ||
+           name == "CPLUS_INCLUDE_PATH" || name == "SDKROOT" ||
+           name == "LIBRARY_PATH" || name == "COMPILER_PATH";
+  };
+  for (const auto& entry : command.environment) {
+    if (search_path(std::string_view(entry).substr(0, entry.find('='))))
+      AppendGraphString(entry, &identity);
+  }
+  for (const auto& name : command.unset_environment) {
+    if (search_path(name))
+      AppendGraphString(name, &identity);
+  }
+  return '\0' + std::string("OMKTR_DRIVER1=") + GraphDigest(identity);
+}
+
+bool MatchesPortageCompile(std::string_view target,
+                           const std::vector<Command>& commands) {
+  const auto phase = PortageNinjaPhase();
+  if ((phase != "test" && phase != "install") || commands.size() != 1 ||
+      commands.front().ignore_error)
+    return false;
+  const auto owner = graph_capsule::ExpectedRetainedEmissionOwner(
+      target, ".openmktr/ninja/.recipes", {});
+  std::string receipt;
+  return !owner.empty() &&
+         ReadRecipeOutputReceipt(owner + ".success", kMaxCommandRecord,
+                                 &receipt) &&
+         HasPrefix(receipt,
+                   std::string(kCommandHeader) + std::string(target) + '\0') &&
+         HasSuffix(receipt, PortageCommand(commands.front()));
+}
+
 bool ReadCommandCount(uint32_t* count) {
   ScopedFd fd(
       open(kCommandCount, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
@@ -387,6 +440,18 @@ void WriteCommandRecord(std::string_view target, const std::string& data) {
 CompilerRecord::~CompilerRecord() {
   if (!temporary_.empty())
     unlink(temporary_.c_str());
+}
+
+void CompilerRecord::AppendPortageCommand(const std::vector<Command>& commands,
+                                          std::string* recipe) {
+  if (PortageNinjaPhase() != "compile" || commands.size() != 1 ||
+      commands.front().ignore_error ||
+      !commands.front().runtime_sidecar.empty())
+    return;
+  CompileAction action;
+  ParseCompileAction(commands.front().cmd, &action);
+  if (action.driver && action.staging_independent)
+    *recipe += PortageCommand(commands.front());
 }
 
 bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
@@ -493,8 +558,12 @@ const char* CompilerRecord::Check(std::string_view target,
 
   command_record_ = std::string(kCommandHeader) + GraphDigest(identity) + "\n";
   std::string previous;
-  if (!ReadCommandRecord(target, &previous))
+  if (!ReadCommandRecord(target, &previous)) {
+    if (output && S_ISREG(output->st_mode) && staging_independent &&
+        MatchesPortageCompile(target, commands))
+      return nullptr;
     return "outdated: compiler command unverified";
+  }
   if (!HasPrefix(previous, command_record_))
     return "outdated: compiler command or environment changed";
   if (!output)

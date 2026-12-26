@@ -25,6 +25,8 @@ int ManageCache(bool clear);
 class CompilerRecord {
  public:
   ~CompilerRecord();
+  static void AppendPortageCommand(const std::vector<Command>& commands,
+                                   std::string* recipe);
   const char* Check(std::string_view target,
                     const std::vector<Command>& commands,
                     const struct stat* output,
