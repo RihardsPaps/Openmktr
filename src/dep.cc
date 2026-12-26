@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep deferred and mixed prerequisites in declaration order.
 // Restore private target bindings before walking prerequisite scopes.
 // Resolve explicit groups, retained intermediates and scoped hidden
 // prerequisites. Apply command-line error policy to all resolved rules.
@@ -564,8 +565,7 @@ struct RuleMerger {
   static void ApplyChainInputs(const Rule& rule,
                                const std::vector<Symbol>& normal,
                                const std::vector<Symbol>& order_only,
-                               DepNode* n,
-                               bool first_pass = false) {
+                               DepNode* n) {
     // Literal prerequisites don't introduce intermediates. Suffix rules
     // encode their substitution without a percent token.
     std::vector<Symbol> chain;
@@ -573,41 +573,47 @@ struct RuleMerger {
       for (Symbol input : *list)
         if (rule.is_suffix_rule || input.str().find('%') != std::string::npos)
           chain.push_back(input);
-    if (first_pass)
-      ApplyFirstPass(rule, n->lexical_output, chain, &n->implicit_inputs);
-    else
-      ApplyOutputPattern(rule, n->lexical_output, chain, &n->implicit_inputs);
+    ApplyOutputPattern(rule, n->lexical_output, chain, &n->implicit_inputs);
   }
 
-  static void ApplyFirstPass(const Rule& rule,
-                             Symbol output,
-                             const std::vector<Symbol>& inputs,
-                             std::vector<Symbol>* result) {
-    if (!rule.secondary_expansion) {
-      ApplyOutputPattern(rule, output, inputs, result);
-      return;
-    }
-    // Escaped references survive the first pass as literal '$' text.
-    std::vector<Symbol> first;
-    for (Symbol input : inputs)
-      if (input.str().find('$') == std::string::npos)
-        first.push_back(input);
-    ApplyOutputPattern(rule, output, first, result);
+  struct DeferredRule {
+    const Rule* rule;
+    size_t offset;
+  };
+
+  bool HasMergedInputs() const {
+    return !is_double_colon && rules.size() > (primary_rule ? 1u : 0u);
   }
 
-  static void FillDepNodeFromRule(Symbol output, const Rule* r, DepNode* n) {
-    if (!r->secondary_expansion) {
+  struct InputLayout {
+    std::vector<DeferredRule> deferred;
+    // Number of normal prerequisites preceding each order-only occurrence.
+    std::vector<size_t> order_positions;
+  };
+
+  void FillDepNodeFromRule(Symbol output,
+                           const Rule* r,
+                           DepNode* n,
+                           InputLayout* layout) const {
+    if (r->NeedsSecondExpansion()) {
+      layout->deferred.push_back(
+          {r, n->actual_inputs.size() + n->actual_order_only_inputs.size()});
+    } else {
       ApplyOutputPattern(*r, output, r->inputs, &n->actual_inputs);
       ApplyOutputPattern(*r, output, r->order_only_inputs,
                          &n->actual_order_only_inputs);
+      if (!r->order_only_inputs.empty() &&
+          (HasMergedInputs() || is_double_colon))
+        layout->order_positions.resize(n->actual_order_only_inputs.size(),
+                                       n->actual_inputs.size());
+      if (r->has_wait)
+        ApplyWaitGroups(*r, output, r->wait_groups, n);
     }
 
     if (r->output_patterns.size() >= 1) {
       CHECK(r->output_patterns.size() == 1);
       n->output_pattern = r->output_patterns[0];
     }
-    if (r->has_wait)
-      ApplyWaitGroups(*r, output, r->wait_groups, n);
   }
 
   static void FillDepNodeLoc(const Rule* recipe, DepNode* n) {
@@ -616,12 +622,13 @@ struct RuleMerger {
       n->loc.lineno = recipe->cmd_lineno;
   }
 
-  bool FillDepNode(Symbol output, const Rule* pattern_rule, DepNode* n) const {
-    bool secondary = pattern_rule && pattern_rule->secondary_expansion;
+  InputLayout FillDepNode(Symbol output,
+                          const Rule* pattern_rule,
+                          DepNode* n) const {
+    InputLayout layout;
     if (const Rule* recipe = primary_rule ? primary_rule : pattern_rule) {
-      secondary |= recipe->secondary_expansion;
       n->grouped = recipe->is_grouped;
-      FillDepNodeFromRule(output, recipe, n);
+      FillDepNodeFromRule(output, recipe, n, &layout);
       if (pattern_rule && pattern_rule->output_patterns.size() == 1)
         n->output_pattern = pattern_rule->output_patterns[0];
       FillDepNodeLoc(recipe, n);
@@ -632,8 +639,7 @@ struct RuleMerger {
     for (const Rule* r : rules) {
       if (r == primary_rule)
         continue;
-      secondary |= r->secondary_expansion;
-      FillDepNodeFromRule(output, r, n);
+      FillDepNodeFromRule(output, r, n, &layout);
       if (n->loc.filename == NULL) {
         n->rule_loc = r->loc;
         n->loc = r->loc;
@@ -646,8 +652,11 @@ struct RuleMerger {
         const size_t group = groups.inputs.size();
         auto& normal = groups.inputs.emplace_back();
         auto& order_only = groups.order_only_inputs.emplace_back();
-        ApplyFirstPass(*rule, output, rule->inputs, &normal);
-        ApplyFirstPass(*rule, output, rule->order_only_inputs, &order_only);
+        if (!rule->NeedsSecondExpansion()) {
+          ApplyOutputPattern(*rule, output, rule->inputs, &normal);
+          ApplyOutputPattern(*rule, output, rule->order_only_inputs,
+                             &order_only);
+        }
         const Rule* recipe = rule;
         if (rule->cmds.empty() && pattern_rule) {
           recipe = pattern_rule;
@@ -666,46 +675,83 @@ struct RuleMerger {
                                implicit_outputs.begin(),
                                implicit_outputs.end());
     n->actual_validations = validations;
-    return secondary;
-  }
-
-  void FillSecondaryFirstInputs(Symbol output,
-                                const Rule* pattern_rule,
-                                DepNode* n) const {
-    auto add_first_pass = [output, n](const Rule* r) {
-      if (!r || !r->secondary_expansion)
-        return;
-      ApplyFirstPass(*r, output, r->inputs, &n->actual_inputs);
-      ApplyFirstPass(*r, output, r->order_only_inputs,
-                     &n->actual_order_only_inputs);
-    };
-    if (primary_rule)
-      add_first_pass(primary_rule);
-    add_first_pass(pattern_rule);
-    for (const Rule* r : rules) {
-      if (r != primary_rule)
-        add_first_pass(r);
-    }
-  }
-
-  void FillSecondaryInputsForRule(Symbol output,
-                                  const Rule* r,
-                                  DepNode* n,
-                                  Evaluator* ev,
-                                  bool implicit_rule) const {
-    std::vector<Symbol> inputs;
-    std::vector<Symbol> order_only_inputs;
-    std::vector<std::vector<Symbol>> wait_groups;
-    r->ParseSecondaryInputs(ev, &inputs, &order_only_inputs, &wait_groups);
-    ApplyOutputPattern(*r, output, inputs, &n->actual_inputs);
-    ApplyOutputPattern(*r, output, order_only_inputs,
-                       &n->actual_order_only_inputs);
-    if (implicit_rule)
-      ApplyChainInputs(*r, inputs, order_only_inputs, n);
-    if (!wait_groups.empty())
-      ApplyWaitGroups(*r, output, wait_groups, n);
+    return layout;
   }
 };
+
+// Keep rule boundaries through second expansion. An order-only occurrence
+// can precede a normal declaration of the same name in a later rule.
+struct Prerequisite {
+  Symbol name;
+  bool order_only;
+};
+
+std::vector<Prerequisite> MergeInputs(const DepNode& node,
+                                      const std::vector<size_t>& positions) {
+  std::vector<Prerequisite> inputs;
+  inputs.reserve(node.actual_inputs.size() +
+                 node.actual_order_only_inputs.size());
+  size_t cursor = 0;
+  for (size_t i = 0; i < node.actual_order_only_inputs.size(); ++i) {
+    const size_t end =
+        positions.empty() ? node.actual_inputs.size() : positions[i];
+    while (cursor < end)
+      inputs.push_back({node.actual_inputs[cursor++], false});
+    inputs.push_back({node.actual_order_only_inputs[i], true});
+  }
+  while (cursor < node.actual_inputs.size())
+    inputs.push_back({node.actual_inputs[cursor++], false});
+  return inputs;
+}
+
+// Make collects $< and $+ before promoting duplicate names to normal
+// prerequisites. $^ and $? follow first mentions after promotion. A later
+// expansion sees the promotion made by earlier passes.
+void CollectInputs(std::vector<Prerequisite>& inputs, DepNode* node) {
+  node->actual_inputs.clear();
+  node->actual_order_only_inputs.clear();
+  node->first_mentions.reset();
+  std::unordered_map<Symbol, Prerequisite*> first;
+  bool reordered = false;
+  for (auto& input : inputs) {
+    if (!input.order_only)
+      node->actual_inputs.push_back(input.name);
+    auto [it, inserted] = first.emplace(input.name, &input);
+    if (!inserted && it->second->order_only != input.order_only) {
+      reordered |= it->second->order_only;
+      it->second->order_only = input.order_only = false;
+    }
+  }
+  if (reordered && !node->double_colon)
+    node->first_mentions = std::make_unique<std::vector<Symbol>>();
+  for (auto& input : inputs) {
+    if (first.at(input.name) != &input)
+      continue;
+    if (input.order_only)
+      node->actual_order_only_inputs.push_back(input.name);
+    else if (node->first_mentions)
+      node->first_mentions->push_back(input.name);
+  }
+}
+
+// Normal prerequisites take precedence over order-only occurrences. Keep
+// repetitions in the normal list for $+, but emit each name just once in $|.
+void FilterOrderOnly(const std::vector<Symbol>& normal,
+                     std::vector<Symbol>* order) {
+  if (order->empty())
+    return;
+  SymbolSet seen;
+  for (Symbol name : normal)
+    seen.insert(name);
+  order->erase(std::remove_if(order->begin(), order->end(),
+                              [&](Symbol name) {
+                                if (seen.exists(name))
+                                  return true;
+                                seen.insert(name);
+                                return false;
+                              }),
+               order->end());
+}
 
 }  // namespace
 
@@ -720,6 +766,19 @@ bool IsSuffixRule(Symbol output) {
   // A declared source suffix may itself contain a dot, as in .test.bin.log.
   // The active suffix list decides which dot separates the two suffixes.
   return dot_index != std::string_view::npos;
+}
+
+std::string DepPlan::Stem() const {
+  if (!output_pattern.IsValid() || output_pattern.empty())
+    return {};
+  const std::string_view target = lexical_output.str();
+  const auto match = ImplicitMatchTarget(lexical_output, output_pattern);
+  const Pattern pattern(output_pattern.str());
+  if (!pattern.Match(match))
+    return {};
+  std::string result(target.substr(0, target.size() - match.size()));
+  result.append(pattern.Stem(match));
+  return result;
 }
 
 DepPlan::DepPlan(Symbol o, bool p, bool r)
@@ -8430,41 +8489,57 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   void ExpandSecondary(DepNode* n,
                        const RuleMerger* active_merger,
                        const Rule* pattern_rule,
-                       Frame* frame) {
-    active_merger->FillSecondaryFirstInputs(n->lexical_output, pattern_rule, n);
-
-    // Install automatic variables separately for each rule's second pass.
-    // Later rules must see prerequisites added by earlier rules; this is
-    // observable through the difference between $^ (unique) and $+ (all).
-    std::unordered_set<const Rule*> expanded_rules;
-    auto expand_once = [&](const Rule* secondary_rule) {
-      // Ordinary prerequisites were already added by FillSecondaryFirstInputs.
-      // Only deferred expressions and .WAIT can add work on the second pass.
-      // In particular, avoid joining the entire header list into $^ and $+.
-      if (!secondary_rule || !secondary_rule->secondary_expansion ||
-          (secondary_rule->secondary_prerequisites.find('$') ==
-               std::string::npos &&
-           !secondary_rule->has_wait) ||
-          !expanded_rules.insert(secondary_rule).second)
-        return;
-      std::string all;
-      std::string unique;
-      SymbolSet seen;
-      for (Symbol input : n->actual_inputs) {
-        if (!all.empty())
-          all += ' ';
-        all += input.str();
-        if (!seen.exists(input)) {
-          seen.insert(input);
-          if (!unique.empty())
-            unique += ' ';
-          unique += input.str();
+                       Frame* frame,
+                       const RuleMerger::InputLayout& layout) {
+    // Make the already resolved lists visible to automatic variables, but
+    // never expose the literal portion of the rule being expanded to itself.
+    auto inputs = MergeInputs(*n, layout.order_positions);
+    // Double-colon groups have independent automatic variables. Their
+    // combined inputs are only needed when building the dependency graph.
+    if (n->double_colon) {
+      n->actual_inputs.clear();
+      n->actual_order_only_inputs.clear();
+    }
+    // The D/F forms are recursive definitions. Parse them once and resolve
+    // the base variable against the current rule on each use.
+    std::deque<ScopedVar> paths;
+    if (!layout.deferred.empty()) {
+      if (secondary_paths_.empty()) {
+        for (char base : std::string_view("@%<^+?*")) {
+          for (char suffix : {'D', 'F'}) {
+            const auto& raw =
+                Intern(AutomaticPathDefinition(base, suffix)).str();
+            Loc loc;
+            secondary_paths_.emplace_back(
+                Intern(std::string{base, suffix}),
+                new RecursiveVar(ParseExpr(&loc, raw), VarOrigin::AUTOMATIC,
+                                 nullptr, loc, raw));
+          }
         }
       }
+      for (auto& binding : secondary_paths_)
+        paths.emplace_back(cur_rule_vars_.get(), binding.first, binding.second);
+    }
+    size_t added = 0;
+    for (const auto& entry : layout.deferred) {
+      const Rule* secondary_rule = entry.rule;
+      if (!n->double_colon)
+        CollectInputs(inputs, n);
+      std::string all, unique, order;
+      WordWriter all_words(&all), unique_words(&unique), order_words(&order);
+      for (Symbol input : n->actual_inputs)
+        all_words.Write(input.str());
+      SymbolSet seen;
+      for (Symbol input :
+           n->first_mentions ? *n->first_mentions : n->actual_inputs) {
+        if (!seen.exists(input)) {
+          seen.insert(input);
+          unique_words.Write(input.str());
+        }
+      }
+      for (Symbol input : n->actual_order_only_inputs)
+        order_words.Write(input.str());
       const auto& output = n->lexical_output.str();
-      std::string stem;
-      if (n->output_pattern.IsValid())
-        stem = Pattern(n->output_pattern.str()).Stem(output);
       std::string member;
       const size_t open = output.find('(');
       if (open != std::string::npos && output.back() == ')')
@@ -8481,59 +8556,51 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                n->actual_inputs.empty() ? "" : n->actual_inputs.front().str()),
           bind("^", std::move(unique)),
           bind("+", std::move(all)),
-          bind("*", std::move(stem))};
-      const size_t prior_inputs = n->actual_inputs.size();
-      const size_t prior_order_only = n->actual_order_only_inputs.size();
-      active_merger->FillSecondaryInputsForRule(n->lexical_output,
-                                                secondary_rule, n, ev_,
-                                                secondary_rule == pattern_rule);
-      if (!n->DoubleColon().inputs.empty()) {
-        const auto found_rule =
-            std::find(active_merger->rules.begin(), active_merger->rules.end(),
-                      secondary_rule);
-        if (found_rule != active_merger->rules.end()) {
-          const size_t group = found_rule - active_merger->rules.begin();
-          auto& inputs = n->MutableDoubleColon().inputs[group];
-          inputs.insert(inputs.end(), n->actual_inputs.begin() + prior_inputs,
-                        n->actual_inputs.end());
-          auto& order_only = n->MutableDoubleColon().order_only_inputs[group];
-          order_only.insert(
-              order_only.end(),
-              n->actual_order_only_inputs.begin() + prior_order_only,
-              n->actual_order_only_inputs.end());
-          if (!inputs.empty() ||
-              n->actual_order_only_inputs.size() > prior_order_only)
-            n->MutableDoubleColon().has_prerequisites[group] = true;
+          bind("|", std::move(order)),
+          bind("?", ""),
+          bind("*", secondary_rule->output_patterns.empty() ? "" : n->Stem())};
+      Rule expanded;
+      secondary_rule->ParseSecondaryInputs(ev_, &expanded);
+      std::vector<Symbol> normal, order_only;
+      ApplyOutputPattern(*secondary_rule, n->lexical_output, expanded.inputs,
+                         &normal);
+      ApplyOutputPattern(*secondary_rule, n->lexical_output,
+                         expanded.order_only_inputs, &order_only);
+      if (secondary_rule == pattern_rule)
+        RuleMerger::ApplyChainInputs(*secondary_rule, expanded.inputs,
+                                     expanded.order_only_inputs, n);
+      if (expanded.has_wait)
+        RuleMerger::ApplyWaitGroups(*secondary_rule, n->lexical_output,
+                                    expanded.wait_groups, n);
+
+      // The recipe rule precedes supplemental rules even if it was deferred.
+      std::vector<Prerequisite> expanded_inputs;
+      expanded_inputs.reserve(normal.size() + order_only.size());
+      for (Symbol input : normal)
+        expanded_inputs.push_back({input, false});
+      for (Symbol input : order_only)
+        expanded_inputs.push_back({input, true});
+      inputs.insert(inputs.begin() + entry.offset + added,
+                    expanded_inputs.begin(), expanded_inputs.end());
+      added += expanded_inputs.size();
+      if (n->double_colon) {
+        const auto& rules = active_merger->rules;
+        const auto found =
+            std::find(rules.begin(), rules.end(), secondary_rule);
+        if (found != rules.end()) {
+          const size_t group = found - rules.begin();
+          auto& groups = n->MutableDoubleColon();
+          groups.inputs[group].insert(groups.inputs[group].begin(),
+                                      normal.begin(), normal.end());
+          groups.order_only_inputs[group].insert(
+              groups.order_only_inputs[group].begin(), order_only.begin(),
+              order_only.end());
+          if (!normal.empty() || !order_only.empty())
+            groups.has_prerequisites[group] = true;
         }
       }
-    };
-
-    expand_once(active_merger->primary_rule);
-    expand_once(pattern_rule);
-    for (const Rule* r : active_merger->rules)
-      expand_once(r);
-  }
-
-  static void OrderWaitInputs(DepNode* n) {
-    // Secondary expansion may discover a prerequisite after first-pass
-    // prerequisites have already been appended to actual_inputs. When the
-    // rule has .WAIT groups, those groups preserve the original lexical
-    // order, which is also the order GNU make uses for $<, $^, and $+.
-    // Reorder only the inputs represented by the groups; unrelated merged
-    // inputs retain their existing order.
-    std::vector<Symbol> ordered_inputs;
-    std::unordered_set<Symbol> present(n->actual_inputs.begin(),
-                                       n->actual_inputs.end());
-    ordered_inputs.reserve(present.size());
-    auto append = [&](const std::vector<Symbol>& inputs) {
-      for (Symbol input : inputs)
-        if (present.erase(input))
-          ordered_inputs.push_back(input);
-    };
-    for (const auto& group : n->wait_groups)
-      append(group);
-    append(n->actual_inputs);
-    n->actual_inputs.swap(ordered_inputs);
+    }
+    CollectInputs(inputs, n);
   }
 
   void AddWaitBarriers(DepNode* n) {
@@ -8832,8 +8899,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
     static const RuleMerger empty_merger;
     const RuleMerger* active_merger = rule_merger ? rule_merger : &empty_merger;
-    const bool secondary =
-        active_merger->FillDepNode(output, pattern_rule.get(), n);
+    auto layout = active_merger->FillDepNode(output, pattern_rule.get(), n);
     if ((rule_merger || pattern_rule) && probe_provider(n->output)) {
       // A declared output may appear after its first build. Its only
       // consumed projection is the non-local alias, checked live on replay.
@@ -8855,10 +8921,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       n->output = Intern(normalized_output);
 
     if (pattern_rule) {
-      // ParseSecondaryInputs only returns escaped expressions. Ordinary
-      // pattern prerequisites still start implicit chains in the first pass.
-      RuleMerger::ApplyChainInputs(*pattern_rule, pattern_rule->inputs,
-                                   pattern_rule->order_only_inputs, n, true);
+      if (!pattern_rule->NeedsSecondExpansion())
+        RuleMerger::ApplyChainInputs(*pattern_rule, pattern_rule->inputs,
+                                     pattern_rule->order_only_inputs, n);
       implicit_nodes_.insert(n->output);
       implicit_nodes_.insert(n->lexical_output);
     }
@@ -8933,11 +8998,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     std::vector<std::unique_ptr<ScopedVar>> local_bindings;
     BindResolvedScope(n, vars, frame.Current(), &plan.bindings,
                       &local_bindings);
-    if (secondary)
-      ExpandSecondary(n, active_merger, pattern_rule.get(), frame.Current());
-
-    if (!n->wait_groups.empty())
-      OrderWaitInputs(n);
+    if (!layout.deferred.empty() || !layout.order_positions.empty())
+      ExpandSecondary(n, active_merger, pattern_rule.get(), frame.Current(),
+                      layout);
+    else
+      FilterOrderOnly(n->actual_inputs, &n->actual_order_only_inputs);
+    if (n->double_colon) {
+      auto& groups = n->MutableDoubleColon();
+      for (size_t i = 0; i < groups.inputs.size(); ++i)
+        FilterOrderOnly(groups.inputs[i], &groups.order_only_inputs[i]);
+    }
 
     // Resolve VPATH only after all second-expansion passes have produced the
     // real prerequisites.
@@ -8955,6 +9025,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
             : Symbol();
     ResolveVpathInputs(&n->actual_inputs, mapped_owner);
     ResolveVpathInputs(&n->actual_order_only_inputs);
+    if (n->first_mentions) {
+      ResolveVpathInputs(n->first_mentions.get());
+      // Existing resolved records carry only the two ordinary input lists.
+      if (resolved_capture_)
+        resolved_capture_->valid = false;
+    }
     if (n->double_colon)
       for (auto* groups :
            {&n->double_colon->inputs, &n->double_colon->order_only_inputs})
@@ -9355,6 +9431,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   std::unordered_map<std::string, std::pair<graph_capsule::Adopted*, size_t>>
       capsule_claims_;
   std::unique_ptr<Vars> cur_rule_vars_;
+  std::vector<std::pair<Symbol, Var*>> secondary_paths_;
 
   // Rules are immutable after population and before traversal. Pointer keys
   // memoize only invocation-local construction; persisted values are checked

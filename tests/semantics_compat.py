@@ -24,7 +24,12 @@ class MakeSemantics(unittest.TestCase):
                     path = self.root / name
                     path.parent.mkdir(exist_ok=True, parents=True)
                     path.write_text(content)
-                yield self.root
+                try:
+                    yield self.root
+                except GeneratorExit:
+                    # Let the caller's assertion be the only failure. A
+                    # subTest would otherwise swallow close() and yield again.
+                    return
 
     def invoke(self, *args, launch=True, cwd=None, fail=False, **extra):
         env = {k: v for k, v in os.environ.items()
@@ -39,6 +44,120 @@ class MakeSemantics(unittest.TestCase):
         if self.mode == MODES[2] and launch and not fail:
             run(["sh", "./ninja.sh", "-j4"], cwd or self.root)
         return result
+
+    def test_order_only_names_are_unique_and_exclude_normal_inputs(self):
+        for rule in ("out: a b a | c a c b d", "out:: a b a | c a c b d",
+                     "out: | a c d\nout: a b a | c"):
+            for root in self.cases(
+                    rule + "\n\t@printf '%s' '$<:$^:$+:$|:$?' > result\n",
+                    dict.fromkeys("abcd", "")):
+                self.invoke("-j4", "out")
+                self.assertEqual((root / "result").read_text(), "a:a b:a b a:c d:a b")
+
+    def test_merged_prerequisites_use_first_mention_for_unique_lists(self):
+        for source in ("out: a b c b\nout: | c b d",
+                       ".SECONDEXPANSION:\nEARLY = c b\nout: a b c b\nout: | $$(EARLY) d"):
+            for root in self.cases(
+                    source + "\n\t@printf '%s' '$<:$^:$+:$|:$?' > result\n",
+                    dict.fromkeys("abcd", "")):
+                self.invoke("out")
+                self.assertEqual((root / "result").read_text(), "a:c b a:a b c b:d:c b a")
+
+    def test_automatic_variables_are_not_replayed_across_targets(self):
+        for root in self.cases(
+                "all: first second\nfirst second:\n"
+                "\t@printf '%s' '$@:$(value @)' > $@\n"):
+            self.invoke("--enable_graph_optimization=statement_replay", "-j4", "all")
+            for name in ("first", "second"):
+                self.assertEqual((root / name).read_text(), f"{name}:{name}")
+
+    def test_virtual_freshness_reaches_recipe_and_double_colon_selection(self):
+        for rule, expected in (
+                ("out: a b a | gate\n\t@echo '$?' >> result\n", ("b", "a b")),
+                ("out:: a\n\t@echo 'left:$?' >> result\n"
+                 "out:: b\n\t@echo 'right:$?' >> result\n",
+                 ("right:b", "left:a\nright:b"))):
+            for root in self.cases(rule, dict.fromkeys(("a", "b", "gate", "out"), "")):
+                for name in ("a", "b", "gate"):
+                    os.utime(root / name, (1, 1))
+                os.utime(root / "out", (2, 2))
+                for flags, text in zip((("-W", "./b"), ("-B",)), expected):
+                    self.invoke(*flags, "out")
+                    self.assertEqual((root / "result").read_text(), text + "\n")
+                    (root / "result").unlink()
+
+    def test_implicit_stem_preserves_directory_and_removes_pattern_prefix(self):
+        for root in self.cases(
+                "lib%.o: %.c\n\t@printf '%s' '$*:$(*D):$(*F):$<' > result\n",
+                {"src/nested/x.c": ""}):
+            self.invoke("src/nested/libx.o")
+            self.assertEqual((root / "result").read_text(), "src/nested/x:src/nested:x:src/nested/x.c")
+
+    def test_automatic_variable_queries(self):
+        for root in self.cases(
+                "out: a b a | c\n"
+                "\t@printf '%s\\n' '$(origin @):$(flavor @):$(value @)' "
+                "'$(value <):$(value ^):$(value +):$(value |):$(value ?)' "
+                "'$(origin @F):$(flavor @F):$(value @F)' > result\n",
+                dict.fromkeys("abc", "")):
+            self.invoke("out")
+            self.assertEqual((root / "result").read_text().splitlines(), [
+                "automatic:simple:out", "a:a b:a b a:c:a b", "automatic:recursive:$(notdir $@)"])
+
+    def test_secondary_prerequisites_keep_lexical_order(self):
+        for wait in ("", ".WAIT "):
+            for root in self.cases(
+                    ".SECONDEXPANSION:\nFIRST = a\nLAST = d\n"
+                    f"out: $$(FIRST) b a {wait}c | $$(LAST) e\n"
+                    "\t@printf '%s' '$<:$^:$+:$|:$?' > result\n",
+                    dict.fromkeys("abcde", "")):
+                self.invoke("-j4", "out")
+                self.assertEqual((root / "result").read_text(), "a:a b c:a b a c:d e:a b c")
+
+    def test_secondary_automatic_inputs_exclude_current_rule(self):
+        for root in self.cases(
+                ".SECONDEXPANSION:\n"
+                "out: a | d\nout: b $$(addsuffix x,$$<) $$| c\n"
+                "\t@printf '%s' '$<:$^:$+:$|' > result\n",
+                dict.fromkeys(("a", "ax", "b", "c", "d"), "")):
+            self.invoke("out")
+            self.assertEqual((root / "result").read_text(), "b:b ax d c a:b ax d c a:")
+
+    def test_secondary_expansion_promotes_mixed_inputs_for_later_passes(self):
+        for root in self.cases(
+                ".SECONDEXPANSION:\n"
+                "out: a b | a d\nout: c $$+\n"
+                "\t@printf '%s' '$<:$^:$+:$|' > result\n",
+                dict.fromkeys("abcd", "")):
+            self.invoke("out")
+            self.assertEqual((root / "result").read_text(), "c:c a b:c a b a b a:d")
+
+    def test_double_colon_secondary_inputs_are_independent(self):
+        for root in self.cases(
+                ".SECONDEXPANSION:\nout:: a | d\n\t@echo '$^:$|' >> result\n"
+                "out:: b $$(addsuffix x,$$<) $$|\n\t@echo '$^:$|' >> result\n",
+                dict.fromkeys(("a", "b", "d", "ax"), "")):
+            self.invoke("out")
+            self.assertEqual((root / "result").read_text(), "a:d\nb:\n")
+
+    def test_secondary_directory_and_file_variables(self):
+        for root in self.cases(
+                ".SECONDEXPANSION:\ndir/out: dir/input\n"
+                "dir/out: $$(@D)/header $$(@F).h $$(<F)\n"
+                "\t@echo '$+' > result\n",
+                dict.fromkeys(("dir/input", "dir/header", "out.h", "input"), "")):
+            self.invoke("dir/out")
+            self.assertEqual((root / "result").read_text(), "dir/header out.h input dir/input\n")
+
+    def test_only_first_unquoted_pipe_separates_prerequisites(self):
+        for rule in ("out: a|b | c", ".SECONDEXPANSION:\nSEP = |\nout: a $$(SEP) b | c",
+                     r"out: a a\|b|b | c"):
+            for root in self.cases(
+                    rule + "\n\t@echo '$^:$|' > result\n",
+                    dict.fromkeys(("a", "b", "c", "|", "a|b"), "")):
+                self.invoke("out")
+                normal = "a a|b" if "\\|" in rule else "a"
+                self.assertEqual((root / "result").read_text(), normal + ":b | c\n")
 
     def test_private_scope_and_shared_child(self):
         for parents in ("left right", "right left"):

@@ -3132,7 +3132,7 @@
   },
   "ninja_implicit_dependent.sh:script": {
     "files": [],
-    "output": "./build.ninja is missing, regenerating...\nninja: warning: deprecated warning 'dupbuild'\nninja: error: ./build.ninja:18: secondary is defined as an output multiple times\n\n",
+    "output": "./build.ninja is missing, regenerating...\nninja: warning: deprecated warning 'dupbuild'\nninja: error: ./build.ninja:19: secondary is defined as an output multiple times\n\n",
     "status": 1
   },
   "ninja_implicit_output_var.sh:script": {
@@ -3144,7 +3144,7 @@
   },
   "ninja_implicit_outputs.sh:script": {
     "files": [],
-    "output": "./build.ninja is missing, regenerating...\nninja: warning: deprecated warning 'dupbuild'\nninja: error: ./build.ninja:20: d is defined as an output multiple times\n\n",
+    "output": "./build.ninja is missing, regenerating...\nninja: warning: deprecated warning 'dupbuild'\nninja: error: ./build.ninja:21: d is defined as an output multiple times\n\n",
     "status": 1
   },
   "ninja_mkdir.sh:script": {
@@ -4597,26 +4597,26 @@
   },
   "value_at.mk:test:direct": {
     "files": [],
-    "output": "echo \n\necho ''\n\necho ''\n\n",
+    "output": "echo test\ntest\necho '$(patsubst %/,%,$(dir $@))'\n$(patsubst %/,%,$(dir $@))\necho '$(notdir $@)'\n$(notdir $@)\n",
     "status": 0
   },
   "value_at.mk:test:ninja": {
     "files": [
       ".ninja_log"
     ],
-    "output": "[1/1] build test\n\n\n\n",
+    "output": "[1/1] build test\ntest\n$(patsubst %/,%,$(dir $@))\n$(notdir $@)\n",
     "status": 0
   },
   "value_automatic.mk:test:direct": {
     "files": [],
-    "output": "at=[] atd=[]\n",
+    "output": "at=[test] atd=[$(patsubst %/,%,$(dir $@))]\n",
     "status": 0
   },
   "value_automatic.mk:test:ninja": {
     "files": [
       ".ninja_log"
     ],
-    "output": "[1/1] build test\nat=[] atd=[]\n",
+    "output": "[1/1] build test\nat=[test] atd=[$(patsubst %/,%,$(dir $@))]\n",
     "status": 0
   },
   "var_append.mk:test:direct": {

@@ -1,2 +1,2 @@
 test:
-	@echo "at=[$(value @)] atd=[$(value @D)]"
+	@echo 'at=[$(value @)] atd=[$(value @D)]'

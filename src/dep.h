@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share directory-aware pattern stems between recipes and second expansion.
 // Keep the complete output set for explicit grouped actions.
 // Move rebuilt plans as a unit while retaining published node identity.
 // Drop the unused dependency debug declaration.
@@ -119,6 +120,7 @@ struct DepPlan {
   // its prerequisites remain in the graph until execution decides freshness.
   Symbol vpath_provider;
   Symbol output_pattern;
+  std::string Stem() const;
   std::vector<Value*> cmds;
   std::vector<NamedDepNode> deps;
   std::vector<NamedDepNode> order_onlys;
@@ -145,6 +147,9 @@ struct DepPlan {
   std::vector<Symbol> implicit_inputs;
   std::vector<Symbol> actual_inputs;
   std::vector<Symbol> actual_order_only_inputs;
+  // Only merged rules can first mention a normal input as order-only.
+  // $^ and $? then follow first mentions, while $< and $+ stay unchanged.
+  std::unique_ptr<std::vector<Symbol>> first_mentions;
   // Double-colon rules retain independent prerequisite freshness and recipe
   // groups. Their recipes must not be merged into one always-run sequence.
   struct DoubleColonGroups {

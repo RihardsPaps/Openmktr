@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Read simple automatic values in the active recipe or expansion scope.
 // Reuse storage across nested calls and borrow immediately consumed text.
 // Transfer validated command output into the replay queue.
 // Use set membership for large literal filter and filter-out lists.
@@ -540,7 +541,12 @@ void OrFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 void ValueFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   const std::string&& var_name = args[0]->Eval(ev);
   Var* var = ev->LookupVar(Intern(var_name));
-  s->append(std::string(var->String()));
+  // The single-character automatic variables are computed on demand.
+  // Their D/F variants are recursive, so value returns their definition.
+  if (var->IsRecipeAutomatic() && var_name.size() == 1)
+    var->Eval(ev, s);
+  else
+    s->append(var->String());
 }
 
 void EvalFunc(const std::vector<Value*>& args, Evaluator* ev, std::string*) {
@@ -1046,7 +1052,8 @@ void OriginFunc(const std::vector<Value*>& args,
                 std::string* s) {
   const std::string&& var_name = args[0]->Eval(ev);
   Var* var = ev->LookupVar(Intern(var_name));
-  *s += GetOriginStr(var->Origin());
+  *s += GetOriginStr(var->IsRecipeAutomatic() ? VarOrigin::AUTOMATIC
+                                              : var->Origin());
 }
 
 void FlavorFunc(const std::vector<Value*>& args,

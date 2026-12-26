@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share automatic path definitions and restore temporary bindings by name.
 // Initialize private binding state.
 // Insert recursive append separators only between nonempty definitions.
 // Avoid a leading separator when appending to an empty simple variable.
@@ -80,6 +81,11 @@ const char* GetOriginStr(VarOrigin origin) {
   }
   CHECK(false);
   return "*** broken origin ***";
+}
+
+std::string AutomaticPathDefinition(char base, char suffix) {
+  return suffix == 'D' ? std::string("$(patsubst %/,%,$(dir $") + base + "))"
+                       : std::string("$(notdir $") + base + ")";
 }
 
 Var::Var() : Var(VarOrigin::UNDEFINED, nullptr, Loc()) {}
@@ -533,19 +539,19 @@ const SymbolSet& Vars::used_env_vars() {
 }
 
 ScopedVar::ScopedVar(Vars* vars, Symbol name, Var* var)
-    : vars_(vars), orig_(NULL) {
+    : vars_(vars), orig_(nullptr), name_(name) {
   auto p = vars->emplace(name, var);
-  iter_ = p.first;
   if (!p.second) {
-    orig_ = iter_->second;
+    orig_ = p.first->second;
     vars_->Set(name, var);
   }
 }
 
 ScopedVar::~ScopedVar() {
+  // Inserting more bindings in this scope can rehash the variable table.
   if (orig_) {
-    vars_->Set(iter_->first, orig_);
+    vars_->Set(name_, orig_);
   } else {
-    vars_->erase(iter_);
+    vars_->erase(name_);
   }
 }
