@@ -295,11 +295,20 @@ The workspace screen shows the form before running an operation.
 The manager loads Portage after opening its interface and snapshots package
 configuration for browsing. Refresh catalog reloads external changes. Search
 and Enter apply the query immediately; typing waits 200 ms. Clear restores the
-catalog without discarding selected packages or edits. F11 toggles fullscreen;
-Escape restores the window. Settings scroll in smaller windows.
+catalog without discarding selected packages or edits. The selection count
+shows how many packages are hidden by the filter. Clear selection removes
+visible and hidden selections while keeping the filter. Review shows the diff
+and a scrollable list of affected packages. F11 toggles fullscreen and Escape
+restores the window. Settings scroll in smaller windows.
 
-Jobs inherit Portage MAKEOPTS unless explicitly changed. The GUI's Use available
-CPUs button (or `cpus` at the TUI jobs prompt) stages an explicit job count.
+On the workspace tab, enter a name to limit listing, storage and idle
+compression to one workspace. A blank name includes all workspaces. The CLI
+rejects `--dry-run` with pack, unpack or gc. Inspect list, status or storage
+before requesting these operations.
+
+Jobs inherit Portage MAKEOPTS unless explicitly changed. The GUI's Set N jobs
+button (or `cpus` at the TUI jobs prompt) stages an explicit job count based
+on CPU affinity and Linux cgroup quota in the manager's environment.
 Build jobs govern recipes, independently of interface discovery and rendering.
 An inherited limit is resolved by Portage during a build, not inferred from the
 manager's process environment. A zero load limit serializes recipes.

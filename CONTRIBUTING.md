@@ -237,8 +237,12 @@ measures conversion, no-op regeneration, flat and nested parallel execution,
 incremental no-op builds, peak memory, and binary size.
 
 The separate `bench_builds.py` alternates both binaries in fresh trees. It checks
-10,000 current files, a single missing output, an edit, Clang with 32 objects
-and `-MP`, and a sequence of ten recursive builds. The JSON includes wall
+60,000 empty header rules, 10,000 current files, a single missing output, an
+edit, Clang with 32 objects and `-MP`, and a sequence of ten recursive builds.
+The first invocation on prebuilt files is a single sample per mode. The
+managed benchmark also times a fresh tree with `--adopt-current` where
+supported. It checks every file's timestamp again after warm repeats and
+checks all unaffected files after edits. The JSON includes wall
 times, build profiles, graph sizes and Ninja's dry-run statistics. Output
 checks, file edits and profiling run outside the timed sections. Repeat
 measurements on an idle host before drawing conclusions about small differences.

@@ -150,6 +150,11 @@ eight independent phony leaves calling distinct directories with
 It cannot authorize an import or bypass normal input validation. Enabling
 `recursive` explicitly requests discovery without waiting for repeated use.
 
+When adaptive import takes over from Direct submakes, it preserves their
+timestamp checks for current child outputs. This avoids rebuilding those
+outputs solely because the graph changed. Explicitly enabled import follows
+the parent's first-build policy, including `--adopt-current` when supplied.
+
 The importer accepts silent standalone `$(MAKE)` invocations with static
 arguments and explicit child graphs. A child process preflights source definitions
 before evaluation. Effectful discovery, generated source includes, implicit rules,

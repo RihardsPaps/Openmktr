@@ -22,7 +22,11 @@ synchronizes the new prepared release into the same location, retaining unchange
 inputs and outputs. The original source directories are not modified. Use the
 same name across versions; the name is a project identity supplied by the caller.
 
-Additional build arguments or commands go after `--`:
+To run a particular goal or change the job count, put a **complete command**
+after `--`, including the executable. The first word is the program to run.
+For example, use `-- omktr build -j16 all` for Ninja or `-- omktr -j16 all`
+for Direct. Omitting the separator and command runs `omktr build`. The
+`--mode` option belongs to `workspace diagnose`.
 
 ```sh
 omktr workspace run --name my-project -- omktr build -j16 all
@@ -260,7 +264,11 @@ until explicitly removed by its owner.
 The Portage manager can enumerate all retained configurations. The underlying
 `omktr workspace list --root DIR` returns JSON without creating missing workspaces.
 `status`, `pack`, and `unpack` accept `--profile ID` to inspect or maintain a retained
-configuration without changing the current build profile. Existing locking and
+configuration without changing the current build profile. Copy `profile_id`
+from `list` or `status`. The full `profile` path from `status` also works in
+that same workspace. Both `list` and `gc` accept `--name PROJECT` to limit the
+operation to one project. Omit it to process all projects. A new context
+requires `--source` before it can become current. Existing locking and
 cache-owner checks apply. See the Gentoo guide for interactive management.
 
 ## Measure retained work and control storage
