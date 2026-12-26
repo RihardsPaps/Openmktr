@@ -1,4 +1,5 @@
 > FORK MODIFICATION NOTICE (2026)
+> Describe the PR checks and full validation on main.
 > Document build reliability, comparison, editor and workspace controls.
 > Documented GNU switch changes, the static archive and build inspection.
 > Documented individual feature switches and adaptive recursive import.
@@ -591,9 +592,10 @@ not replace the portable CI checks.
 The [Ninja performance report](docs/ninja-performance.md) records incremental
 gains, graph-profile comparisons, workspace compression and qualification limits.
 
-The portable pull-request gate is defined in
-[cpp-ci.yml](.github/workflows/cpp-ci.yml). It builds and tests the Chimera
-image, checks changed C++ formatting, and runs a separate sanitizer build.
+The [Chimera pull-request check](.github/workflows/cpp-ci.yml) checks changed
+C++ formatting, builds without optimization or ThinLTO, and runs native tests,
+Make compatibility checks and the default regression snapshots. Pushes to
+`main` and manual runs exercise the optimized build, sanitizers and full suites.
 
 Use the [contributor validation commands](CONTRIBUTING.md#run-the-portable-checks)
 for the current portable, sanitizer, manager frontend and external incremental

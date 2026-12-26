@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain per-recipe input order and stems in double-colon runtime records.
+// Preserve forced input freshness, stem paths and automatic variable values.
 // Validate and restore native timestamp operands from pinned recipe records.
 // Compute runtime sidecar checksums once and reuse known variable symbols.
 // Share normalized prerequisite spellings across deferred recipes.
@@ -305,13 +307,11 @@ Symbol PreparationIntern(std::string_view name) {
   return Intern(name);
 }
 
-bool IsAutomaticRecipeVar(Var* var);
-
 Var* PreparationLookup(Evaluator* ev, Symbol name, bool peek = false) {
   PreparationEvent(peek ? 'p' : 'l', name.str());
   Var* var = peek ? ev->PeekVar(name) : ev->LookupVar(name);
   if (active_preparation && var != Var::Undefined() &&
-      !IsAutomaticRecipeVar(var) && !dynamic_cast<SimpleVar*>(var) &&
+      !var->IsRecipeAutomatic() && !dynamic_cast<SimpleVar*>(var) &&
       !dynamic_cast<RecursiveVar*>(var)) {
     active_preparation->complete = false;
     active_preparation->refusal = "unsupported_variable";
@@ -377,6 +377,11 @@ void PreparationRequirement(bool environment) {
     MakefileCacheManager::Get().RequireEnvironmentValidation();
   else
     MakefileCacheManager::Get().RequireEvaluation();
+}
+
+bool ForcedInput(Symbol input) {
+  return g_flags.always_make ||
+         Flags::MatchesFile(input, g_flags.what_if_files);
 }
 
 FileStamp RuntimeInputTimestamp(const DepNode& node, Symbol input) {
@@ -659,8 +664,6 @@ std::string RecipeVariable(Symbol symbol, Var* var) {
   return record;
 }
 
-bool IsAutomaticRecipeVar(Var* var);
-
 bool RecipeVariableMatches(Symbol symbol, Var* var, std::string_view expected) {
   std::string_view name, origin, flavor, definition, original;
   for (std::string_view* field :
@@ -780,7 +783,7 @@ bool ReuseRuntimeReads(const std::string& path,
                                                  node.actual_order_only_inputs);
     bool matches = current == expected;
     if (current.empty() && var->IsDefined() &&
-        var->Origin() != VarOrigin::AUTOMATIC && !IsAutomaticRecipeVar(var)) {
+        var->Origin() != VarOrigin::AUTOMATIC && !var->IsRecipeAutomatic()) {
       if (!dynamic_cast<SimpleVar*>(var) && !dynamic_cast<RecursiveVar*>(var)) {
         return false;
       }
@@ -905,7 +908,7 @@ RuntimeRecipeReadCapture::RuntimeRecipeReadCapture(const Command& command,
     ERROR("cannot read bootstrap runtime input manifest");
   std::string version, output, context_path;
   if (!ConsumeGraphString(&input_record, &version) ||
-      version != "runtime-inputs-v1" ||
+      (version != "runtime-inputs-v1" && version != "runtime-inputs-v2") ||
       !ConsumeGraphString(&input_record, &output) || output != fields[1] ||
       !ConsumeGraphString(&input_record, &context_path))
     ERROR("invalid bootstrap runtime input manifest");
@@ -1112,7 +1115,7 @@ struct StaticInspection {
           if (!recursive->Expression()->SupportsFingerprintMemoization())
             return;
         } else if (!dynamic_cast<SimpleVar*>(var) && var != Var::Undefined() &&
-                   !IsAutomaticRecipeVar(var)) {
+                   !var->IsRecipeAutomatic()) {
           return;
         }
         next.bindings.emplace_back(name, var->FingerprintRevision());
@@ -1631,7 +1634,9 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
       const Symbol name = names[i];
       if (std::find(names, names + i, name) != names + i)
         continue;
-      if (input.second->is_phony)
+      // Runtime helpers do not parse the original -W and -B options. Like
+      // phony inputs, forced inputs are newer regardless of their timestamps.
+      if (input.second->is_phony || ForcedInput(input.first))
         AppendGraphString(name.str(), &phony_inputs);
       if (input.second->has_rule && !input.second->intermediate)
         AppendGraphString(name.str(), &logical_inputs);
@@ -1664,14 +1669,22 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   std::string groups, command_groups, double_colon;
   for (size_t group = 0; group < node.DoubleColon().inputs.size(); ++group) {
     std::string record, inputs, order_only;
-    AppendGraphString(node.DoubleColon().has_prerequisites[group] ? "1" : "0",
-                      &record);
+    AppendGraphString(
+        !g_flags.always_make && node.DoubleColon().has_prerequisites[group]
+            ? "1"
+            : "0",
+        &record);
     for (Symbol input : node.DoubleColon().inputs[group])
       AppendGraphString(input.str(), &inputs);
     for (Symbol input : node.DoubleColon().order_only_inputs[group])
       AppendGraphString(input.str(), &order_only);
     AppendGraphString(inputs, &record);
     AppendGraphString(order_only, &record);
+    AppendGraphString(node.DoubleColon().stems[group], &record);
+    std::string first;
+    for (Symbol input : node.DoubleColon().first_mentions[group])
+      AppendGraphString(input.str(), &first);
+    AppendGraphString(first, &record);
     AppendGraphString(record, &groups);
   }
   for (size_t group : node.DoubleColon().for_cmd)
@@ -1681,7 +1694,10 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
     AppendGraphString(command_groups, &double_colon);
   }
   std::string runtime_input_data;
-  AppendGraphString("runtime-inputs-v1", &runtime_input_data);
+  const bool first_mentions =
+      node.first_mentions && (reads_auto("^") || reads_auto("?"));
+  AppendGraphString(first_mentions ? "runtime-inputs-v2" : "runtime-inputs-v1",
+                    &runtime_input_data);
   AppendGraphString(node.output.str(), &runtime_input_data);
   const size_t context_offset = runtime_input_data.size();
   AppendGraphString(context_path, &runtime_input_data);
@@ -1691,6 +1707,14 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   AppendGraphString(phony_inputs, &runtime_input_data);
   AppendGraphString(logical_inputs, &runtime_input_data);
   AppendGraphString(resolutions, &runtime_input_data);
+  if (first_mentions) {
+    std::string names;
+    for (Symbol name : *node.first_mentions)
+      AppendGraphString(name.str(), &names);
+    AppendGraphString(names, &runtime_input_data);
+    AppendGraphString(names, &structural);
+    AppendGraphString(names, &identity);
+  }
   // A full-context plan has no previous execution's read proof to supply
   // automatic-variable identity. Retain the exact ordered lists and runtime
   // bindings, including duplicates and VPATH/phony metadata. Freshness alone
@@ -2330,7 +2354,10 @@ bool MakeRuntimeRecipe(const DepNode& node,
   LoadPreparationCache(state, directory);
   auto& snapshot = SessionService<RuntimeSnapshotCache>();
   const char* refusal = nullptr;
-  if (!node.DoubleColon().inputs.empty() || node.runtime_inputs)
+  if (g_flags.always_make || !g_flags.what_if_files.empty())
+    refusal = "forced_inputs";
+  else if (node.first_mentions || !node.DoubleColon().inputs.empty() ||
+           node.runtime_inputs)
     refusal = "groups";
   else if (snapshot.evaluator == ev &&
            snapshot.epoch == ev->recipe_snapshot_epoch() &&
@@ -2520,7 +2547,7 @@ bool StaticBinding(const DepNode& node,
     *descriptor = "undefined";
     return true;
   }
-  if (IsAutomaticRecipeVar(var)) {
+  if (var->IsRecipeAutomatic()) {
     if (name == "?" || name == "?D" || name == "?F")
       return false;
     *descriptor = "automatic";
@@ -3430,7 +3457,9 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
       ERROR("invalid runtime input manifest; regenerate the Ninja graph");
     return value;
   };
-  if (take_runtime_input() != "runtime-inputs-v1" ||
+  const auto inputs_version = take_runtime_input();
+  if ((inputs_version != "runtime-inputs-v1" &&
+       inputs_version != "runtime-inputs-v2") ||
       take_runtime_input() != node.output.str())
     ERROR("runtime input manifest does not match its target");
   std::string runtime_context_path = take_runtime_input();
@@ -3449,15 +3478,21 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
           "invalid runtime recipe context binding; regenerate the Ninja graph");
     runtime_context_path = context_argument;
   }
-  for (auto* inputs : {&node.actual_inputs, &node.actual_order_only_inputs}) {
+  auto read_names = [&](std::vector<Symbol>* inputs) {
     std::string storage = take_runtime_input();
     std::string_view record(storage);
     while (!record.empty())
       inputs->push_back(Intern(take(&record)));
-  }
+  };
+  read_names(&node.actual_inputs);
+  read_names(&node.actual_order_only_inputs);
   const std::string runtime_phony_inputs = take_runtime_input();
   const std::string runtime_logical_inputs = take_runtime_input();
   const std::string runtime_resolutions = take_runtime_input();
+  if (inputs_version == "runtime-inputs-v2") {
+    node.first_mentions = std::make_unique<std::vector<Symbol>>();
+    read_names(node.first_mentions.get());
+  }
   if (!runtime_input_record.empty())
     ERROR("trailing runtime input manifest data");
   std::vector<std::unique_ptr<Value>> expressions;
@@ -3615,6 +3650,15 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
         auto& group = collection->emplace_back();
         while (!inputs.empty())
           group.push_back(Intern(take(&inputs)));
+      }
+      // Older records have only the two prerequisite lists.
+      groups.stems.push_back(fields.empty() ? node.Stem() : take(&fields));
+      auto& first = groups.first_mentions.emplace_back();
+      if (!fields.empty()) {
+        const std::string names = take(&fields);
+        std::string_view inputs(names);
+        while (!inputs.empty())
+          first.push_back(Intern(take(&inputs)));
       }
       if (!fields.empty())
         ERROR("trailing runtime rule group; regenerate the Ninja graph");
@@ -3995,16 +4039,14 @@ static void ExportRecursiveEnvironment(Command* command, Evaluator* ev) {
 
 class AutoVar : public Var {
  public:
-  AutoVar() : Var(VarOrigin::AUTOMATIC, nullptr, Loc()) {}
-  virtual const char* Flavor() const override { return "undefined"; }
-
-  virtual void AppendVar(Evaluator*, Value*) override { CHECK(false); }
-
-  virtual std::string_view String() const override {
-    // Automatic variables are computed values rather than makefile text, so
-    // GNU make's raw-value query expands to the empty string.
-    return "";
+  bool IsRecipeAutomatic() const override { return true; }
+  const char* Flavor() const override {
+    return raw_.empty() ? "simple" : "recursive";
   }
+
+  void AppendVar(Evaluator*, Value*) override { CHECK(false); }
+
+  std::string_view String() const override { return raw_; }
 
   virtual std::string DebugString() const override {
     return std::string("AutoVar(") + sym_ + ")";
@@ -4016,16 +4058,14 @@ class AutoVar : public Var {
   }
 
  protected:
-  AutoVar(CommandEvaluator* ce, const char* sym) : ce_(ce), sym_(sym) {}
+  AutoVar(CommandEvaluator* ce, const char* sym, std::string_view raw = {})
+      : ce_(ce), sym_(sym), raw_(raw) {}
   virtual ~AutoVar() = default;
 
   CommandEvaluator* ce_;
   const char* sym_;
+  std::string raw_;
 };
-
-bool IsAutomaticRecipeVar(Var* var) {
-  return dynamic_cast<AutoVar*>(var) != nullptr;
-}
 
 #define DECLARE_AUTO_VAR_CLASS(name)                                  \
   class name : public AutoVar {                                       \
@@ -4046,8 +4086,11 @@ DECLARE_AUTO_VAR_CLASS(AutoPipeVar);
 
 class AutoSuffixDVar : public AutoVar {
  public:
-  AutoSuffixDVar(CommandEvaluator* ce, const char* sym, Var* wrapped)
-      : AutoVar(ce, sym), wrapped_(wrapped) {}
+  AutoSuffixDVar(CommandEvaluator* ce,
+                 const char* sym,
+                 Var* wrapped,
+                 std::string_view raw)
+      : AutoVar(ce, sym, raw), wrapped_(wrapped) {}
   virtual ~AutoSuffixDVar() = default;
   virtual void Eval(Evaluator* ev, std::string* s) const override;
 
@@ -4057,8 +4100,11 @@ class AutoSuffixDVar : public AutoVar {
 
 class AutoSuffixFVar : public AutoVar {
  public:
-  AutoSuffixFVar(CommandEvaluator* ce, const char* sym, Var* wrapped)
-      : AutoVar(ce, sym), wrapped_(wrapped) {}
+  AutoSuffixFVar(CommandEvaluator* ce,
+                 const char* sym,
+                 Var* wrapped,
+                 std::string_view raw)
+      : AutoVar(ce, sym, raw), wrapped_(wrapped) {}
   virtual ~AutoSuffixFVar() = default;
   virtual void Eval(Evaluator* ev, std::string* s) const override;
 
@@ -4155,7 +4201,7 @@ void AutoHatVar::Eval(Evaluator* ev, std::string* s) const {
     return;
   SymbolSet seen;
   WordWriter ww(s);
-  for (Symbol ai : ce_->actual_inputs()) {
+  for (Symbol ai : ce_->first_mentions()) {
     ai = EffectivePrerequisite(ev, n, ai);
     if (!seen.exists(ai)) {
       seen.insert(ai);
@@ -4176,13 +4222,8 @@ void AutoPlusVar::Eval(Evaluator* ev, std::string* s) const {
 }
 
 void AutoStarVar::Eval(Evaluator*, std::string* s) const {
-  const DepNode* n = ce_->current_dep_node();
-
-  if (!n || !n->output_pattern.IsValid())
-    return;
-
-  Pattern pat(n->output_pattern.str());
-  s->append(pat.Stem(n->lexical_output.str()));
+  if (ce_->current_dep_node())
+    s->append(ce_->stem());
 }
 
 void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
@@ -4203,7 +4244,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       def += ShellQuote(n->lexical_output.str());
       std::unordered_map<Symbol, char> kinds;
       for (const auto& dependency : n->deps) {
-        if (dependency.second->is_phony)
+        if (dependency.second->is_phony || ForcedInput(dependency.first))
           kinds[dependency.first] = 'p';
         else if (dependency.second->has_rule &&
                  !dependency.second->intermediate)
@@ -4212,7 +4253,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       // Retain lexical prerequisite order and deduplication. Each input
       // carries its logical kind, so a phony or
       // completed fileless rule is not lost to a filesystem-only probe.
-      for (Symbol ai : ce_->actual_inputs()) {
+      for (Symbol ai : ce_->first_mentions()) {
         if (seen.insert(ai.str()).second) {
           def += " ";
           auto kind = kinds.find(ai);
@@ -4256,21 +4297,17 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
     // Keep both observations when recording reads for replay.
     const bool probe_once = !g_flags.generate_ninja && !n->runtime_inputs &&
                             !ObservationLog::Active() && !FactCensusEnabled();
-    for (Symbol ai : ce_->actual_inputs()) {
+    for (Symbol ai : ce_->first_mentions()) {
       FileStamp input_age =
           probe_once ? ce_->InputTimestamp(ai) : FileStamp::Missing();
       if (!input_age.exists()) {
         ai = EffectivePrerequisite(ev, n, ai);
         input_age = RuntimeInputTimestamp(*n, ai);
       }
-      if (updated.exists(ai))
-        input_age = FileStamp::Updated();
-      if ((n->runtime_inputs && std::find(n->runtime_inputs->phony.begin(),
+      if (updated.exists(ai) || ForcedInput(ai) ||
+          (n->runtime_inputs && std::find(n->runtime_inputs->phony.begin(),
                                           n->runtime_inputs->phony.end(), ai) !=
-                                    n->runtime_inputs->phony.end()) ||
-          (!g_flags.what_if_files.empty() &&
-           std::find(g_flags.what_if_files.begin(), g_flags.what_if_files.end(),
-                     ai.str()) != g_flags.what_if_files.end()))
+                                    n->runtime_inputs->phony.end()))
         input_age = FileStamp::Updated();
       // A completed explicit rule can intentionally leave no physical file.
       // Missing intermediates are excluded: their pruning is edge-specific.
@@ -4514,12 +4551,14 @@ static std::string ExtractRecursiveDisplay(const DepNode& node, Evaluator* ev) {
 
 CommandEvaluator::CommandEvaluator(Evaluator* ev)
     : ev_(ev), current_dep_node_(nullptr), found_new_inputs_(false) {
-#define INSERT_AUTO_VAR(name, sym)                                      \
-  do {                                                                  \
-    Var* v = new name(this, sym);                                       \
-    Intern(sym).SetGlobalVar(v);                                        \
-    Intern(sym "D").SetGlobalVar(new AutoSuffixDVar(this, sym "D", v)); \
-    Intern(sym "F").SetGlobalVar(new AutoSuffixFVar(this, sym "F", v)); \
+#define INSERT_AUTO_VAR(name, sym)                                \
+  do {                                                            \
+    Var* v = new name(this, sym);                                 \
+    Intern(sym).SetGlobalVar(v);                                  \
+    Intern(sym "D").SetGlobalVar(new AutoSuffixDVar(              \
+        this, sym "D", v, AutomaticPathDefinition(sym[0], 'D'))); \
+    Intern(sym "F").SetGlobalVar(new AutoSuffixFVar(              \
+        this, sym "F", v, AutomaticPathDefinition(sym[0], 'F'))); \
   } while (0)
   INSERT_AUTO_VAR(AutoAtVar, "@");
   INSERT_AUTO_VAR(AutoLessVar, "<");
@@ -4528,7 +4567,9 @@ CommandEvaluator::CommandEvaluator(Evaluator* ev)
   INSERT_AUTO_VAR(AutoStarVar, "*");
   INSERT_AUTO_VAR(AutoQuestionVar, "?");
   INSERT_AUTO_VAR(AutoPercentVar, "%");
-  INSERT_AUTO_VAR(AutoPipeVar, "|");
+#undef INSERT_AUTO_VAR
+  // Make does not define directory and filename variants for $|.
+  Intern("|").SetGlobalVar(new AutoPipeVar(this, "|"));
 }
 
 CommandEvaluator::~CommandEvaluator() {
@@ -4540,6 +4581,8 @@ CommandEvaluator::~CommandEvaluator() {
                                             "*", "?", "%", "|"};
   for (const char* sym : kAutomaticSymbols) {
     Intern(sym).SetGlobalVar(Var::Undefined());
+    if (*sym == '|')
+      continue;
     Intern(StringPrintf("%sD", sym)).SetGlobalVar(Var::Undefined());
     Intern(StringPrintf("%sF", sym)).SetGlobalVar(Var::Undefined());
   }
@@ -4567,6 +4610,22 @@ const std::vector<Symbol>& CommandEvaluator::actual_inputs() const {
   return double_colon_group_ == static_cast<size_t>(-1)
              ? current_dep_node_->actual_inputs
              : current_dep_node_->DoubleColon().inputs[double_colon_group_];
+}
+
+const std::vector<Symbol>& CommandEvaluator::first_mentions() const {
+  if (double_colon_group_ != static_cast<size_t>(-1)) {
+    const auto& first =
+        current_dep_node_->DoubleColon().first_mentions[double_colon_group_];
+    return first.empty() ? actual_inputs() : first;
+  }
+  const auto& merged = current_dep_node_->first_mentions;
+  return merged ? *merged : actual_inputs();
+}
+
+std::string CommandEvaluator::stem() const {
+  return double_colon_group_ == static_cast<size_t>(-1)
+             ? current_dep_node_->Stem()
+             : current_dep_node_->DoubleColon().stems[double_colon_group_];
 }
 
 const std::vector<Symbol>& CommandEvaluator::order_only_inputs() const {
@@ -4819,7 +4878,7 @@ struct CanonicalWitness {
       return false;
     const auto* recursive = dynamic_cast<const RecursiveVar*>(var);
     if (!recursive && var != Var::Undefined() &&
-        !dynamic_cast<SimpleVar*>(var) && !IsAutomaticRecipeVar(var))
+        !dynamic_cast<SimpleVar*>(var) && !var->IsRecipeAutomatic())
       return false;
     Read read{name, var->FingerprintRevision(), Local(node, name), {}};
     // A target append may read an inherited base through another variable.
@@ -5385,7 +5444,10 @@ class PreparationNames {
           pattern->find_first_of("%\\ \t\n\r") != std::string::npos ||
           environment.count("^") ||
           !HatWithWhitespace(arguments[1], depth + 1, &references) ||
-          references != 1 || !IsAutomaticRecipeVar(Peek("^")))
+          references != 1)
+        return {};
+      Var* hat = Peek("^");
+      if (!hat || !hat->IsRecipeAutomatic())
         return {};
       const Symbol input = FindSymbol(*pattern);
       if (!node_ || !input.IsValid() ||
@@ -6547,6 +6609,8 @@ bool CurrentGlobalProjection(
       return false;
     for (char base : std::string_view("@<^+*?%|")) {
       for (char suffix : std::string_view("\0DF", 3)) {
+        if (base == '|' && suffix)
+          continue;
         std::string name(1, base);
         if (suffix)
           name += suffix;
@@ -6847,7 +6911,7 @@ static bool PureReplayExpressions(const std::vector<Value*>& commands,
     if (!var || var->Deprecated() || var->Obsolete() ||
         var->SelfReferential() || !var->VisibilityPrefix().empty())
       return false;
-    if (IsAutomaticRecipeVar(var))
+    if (var->IsRecipeAutomatic())
       continue;
     if (auto* recursive = dynamic_cast<RecursiveVar*>(var)) {
       const auto expression = recursive->Expression()->IncrementalIdentity();
@@ -7414,7 +7478,8 @@ bool StageScopedSafety(const std::vector<Value*>& commands,
         std::string_view("@%<^+|?*").find(read[0]) != std::string_view::npos)
       return false;
     const Symbol symbol = FindSymbol(read);
-    if (IsAutomaticRecipeVar(symbol.PeekMaterializedGlobalVar()))
+    if (Var* var = symbol.PeekMaterializedGlobalVar();
+        var && var->IsRecipeAutomatic())
       return false;
     const auto scoped = scope->find(symbol);
     if (scoped == scope->end() || !scoped->second ||

@@ -11,7 +11,9 @@ import tempfile
 binary = Path(os.environ["OMKTR_BINARY"]).resolve()
 with tempfile.TemporaryDirectory(prefix="capsule-scope-class-") as directory:
     root = Path(directory)
-    sources = [f"input-{i:05d}" for i in range(1000)]
+    # Use the compact trace. A 1,000-source ordinary trace can exceed its
+    # byte budget depending on the length of the temporary directory path.
+    sources = [f"input-{i:05d}" for i in range(2048)]
     for source in sources:
         (root / source).write_text(source + "\n")
     makefile = (".SUFFIXES:\n.PHONY: all\nall: output\noutput: " +
@@ -45,6 +47,7 @@ with tempfile.TemporaryDirectory(prefix="capsule-scope-class-") as directory:
     seed = generate("seed", "auto")
     assert seed.get("capsule.admission.ordinary_sample_clean") == 1, seed
     capture = generate("capture", "forced")
+    assert capture.get("capsule.aggregate.compact_stream_records") == 4 + 6 * len(sources)
     assert capture.get("capsule.admission.clean_seed_class_matched") == 1, capture
     generate("retained", "forced")
     paired = generate("paired", "forced")

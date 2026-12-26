@@ -3,29 +3,8 @@ name: Optional external compatibility and benchmarks
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/compatibility.yml'
-      - 'validation/compatibility/**'
-      - 'tests/ninja_jobserver.py'
-      - 'tests/bench.py'
-      - 'packaging/gentoo/**'
-      - 'tests/portage.py'
-      - 'tests/workspace.py'
-      - 'tools/omktr_workspace.py'
-      - 'tools/omktr_manager.py'
-      - 'tests/manager.py'
-      - 'tests/manager_frontend.py'
-      - 'tests/manager_terminal.py'
-      - 'tests/load_limits.py'
-      - 'tests/portage_validation.py'
-      - 'src/load_limit*'
-      - 'src/flags.*'
-      - 'src/exec.cc'
-      - 'src/fileutil.*'
-      - 'src/command.cc'
-      - 'src/main.cc'
-      - 'src/ninja.cc'
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -50,8 +29,25 @@ jobs:
           docker run --rm openmktr-compat 2>&1 | tee tests.log
       - name: Publish phase and end-to-end benchmark samples
         run: docker run --rm openmktr-compat python3 tests/bench.py ./omktr > benchmark.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          archive: true
+          name: compatibility-${{ matrix.environment }}
+          path: |
+            *.log
+            benchmark.json
+
+  portage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare Gentoo for the independent ebuild
+        run: |
+          set -o pipefail
+          docker build --target portage --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} -f validation/compatibility/Dockerfile.gentoo -t openmktr-compat . 2>&1 | tee build.log
       - name: Test opt-in Portage lifecycle and local overlay
-        if: matrix.environment == 'gentoo'
         run: |
           mkdir -p portage-evidence
           image_id=$(docker image inspect --format '{{.Id}}' openmktr-compat)
@@ -65,12 +61,14 @@ jobs:
         if: always()
         with:
           archive: true
-          name: compatibility-${{ matrix.environment }}
+          name: compatibility-portage
           path: |
-            *.log
-            benchmark.json
+            build.log
             portage-evidence/
+
   gnu-reference:
+    # Main pushes already run the same comparison in cpp-ci.yml.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

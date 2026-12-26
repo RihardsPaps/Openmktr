@@ -5,15 +5,20 @@ The supported reference build uses the stable packages in
 system and transitive toolchain dependencies. The verified base image digest,
 distribution repository, tested versions, compatibility image digests and CI
 action commits are recorded in [`tools/dependencies.json`](../tools/dependencies.json).
-The package lock was refreshed from the stable repository on 2026-12-19.
+The package lock was refreshed from the stable repository on 2026-12-26.
 The pinned base image is unchanged. The lock upgrades its system packages
 and includes the LLVM 23 toolchain, its static C++ runtime archives and the
 default compiler selectors.
 
-The reference uses LLVM/Clang/LLD/libc++ 23.1.7, Ninja 1.13.2, Python 3.14.11 and
+The reference uses LLVM/Clang/LLD/libc++ 23.1.8, Ninja 1.13.2, Python 3.15.3 and
 musl 1.2.6-r6. These are distribution-supported versions. Newer upstream LLVM or
 Python releases do not cause an unsupported source bootstrap. C++17, O2 and
 ThinLTO remain the project build settings.
+
+The graphical manager tests build Tkinter from the matching CPython source.
+When updating Python, refresh the gzip source archive checksum in
+[`Dockerfile.frontend`](../Dockerfile.frontend) from the
+[Python release page](https://www.python.org/downloads/release/python-3153/).
 
 The Docker build installs exact locked packages and compares the complete
 installed set against the lock. If a rolling repository removes a version, the

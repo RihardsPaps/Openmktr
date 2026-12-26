@@ -1,4 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
+# Check PRs quickly and run full reference and sanitizer builds on main.
 # Run graph, parser, timeline and compiler-tool regressions under sanitizers.
 # Gate repeated excess work and serial/parallel GNU comparison cases.
 # Run native inspection and managed frontend regressions under sanitizers.
@@ -31,11 +32,34 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   chimera:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its parents include the exact base for formatting.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare the pinned Chimera toolchain
+        run: docker build --target source --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} -t openmktr-pr .
+      - name: Check formatting, native tests and Make behavior
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          files=$(git diff --name-only --diff-filter=ACMRT "$PR_BASE" "$GITHUB_SHA" -- 'src/*.cc' 'src/*.h' 'tests/*.cc')
+          docker run --rm --network none -e CLANG_FORMAT_FILES="$files" openmktr-pr sh tools/check_pr.sh
+
+  portable:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,10 +71,9 @@ jobs:
           docker build --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} -t openmktr-test . 2>&1 | tee build.log
       - name: Check changed C++ formatting
         env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BASE: ${{ github.event.before }}
         run: |
-          base="${PR_BASE:-$PUSH_BASE}"
+          base="${PUSH_BASE:-origin/main}"
           files=$(git diff --name-only --diff-filter=ACMRT "$base" "$GITHUB_SHA" -- 'src/*.cc' 'src/*.h' 'tests/*.cc')
           if [ -n "$files" ]; then
             docker run --rm -e CLANG_FORMAT_FILES="$files" openmktr-test sh clang-format-check
@@ -74,10 +97,26 @@ jobs:
           name: incremental-evidence
           path: incremental-evidence/
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          archive: true
+          name: chimera-logs
+          path: '*.log'
+
+  sanitizers:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare the pinned Chimera toolchain
+        run: |
+          set -o pipefail
+          docker build --target source --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} -t openmktr-sanitizer . 2>&1 | tee build.log
       - name: Run sanitizer checks in Chimera
         run: |
           set -o pipefail
-          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 -e UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 openmktr-test /bin/sh -c '
+          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 -e UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 openmktr-sanitizer /bin/sh -c '
             python tools/gen_sanitizer_build.py &&
             ninja -f build.sanitizer.ninja -j4 omktr-sanitized tests &&
             ASAN_OPTIONS=detect_leaks=1 out/sanitized/session_test && out/sanitized/ready_queue_test && out/sanitized/timeutil_test && out/sanitized/find_test && out/sanitized/ninja_test &&
@@ -117,5 +156,5 @@ jobs:
         if: failure()
         with:
           archive: true
-          name: chimera-logs
+          name: sanitizer-logs
           path: '*.log'

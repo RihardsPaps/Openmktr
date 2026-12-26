@@ -1,4 +1,5 @@
 # FORK MODIFICATION NOTICE (2026)
+# Share the audited toolchain with PR and sanitizer builds.
 # Qualify graph correctness, compiler tooling, workspace experiments and traces.
 # Exercise developer tools in Direct and managed Ninja modes.
 # Check intermediate freshness, recipe invalidation and parallel dispatch.
@@ -31,7 +32,7 @@
 # covered by Mozilla Public License 2.0; see docs/LICENSING.md and NOTICE
 # at the repository root. Original notices below remain applicable.
 
-FROM docker.io/chimeralinux/chimera@sha256:29102d7e12a1f464707d7aba19ce53e652d277861838ed4129178d0655444b1a
+FROM docker.io/chimeralinux/chimera@sha256:29102d7e12a1f464707d7aba19ce53e652d277861838ed4129178d0655444b1a AS toolchain
 
 # Chimera ships Clang/LLVM, musl, libc++, and a BSD-derived userland.
 COPY tools/chimera-packages.lock tools/install_reference_packages.sh tools/check_reference_packages.py /toolchain/tools/
@@ -44,6 +45,13 @@ RUN for package in gcc glibc bash coreutils findutils; do \
     done
 
 WORKDIR /workspace
+
+FROM toolchain AS source
+COPY . .
+ARG OMKTR_SOURCE_REVISION
+ENV OMKTR_SOURCE_REVISION=$OMKTR_SOURCE_REVISION
+
+FROM toolchain AS reference
 COPY build.ninja ./
 COPY src/ ./src/
 COPY tests/capsule_atom_store_test.cc tests/generation_page_provenance_test.cc tests/capsule_runtime_queries_test.cc ./tests/

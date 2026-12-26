@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expand deferred prerequisite lists as one ordered expression per rule.
 // Share escaped path parsing across targets and prerequisites.
 // Preserve grouped output syntax through evaluation.
 // Remove unused validations and allocate deferred expression storage on demand.
@@ -27,10 +28,8 @@
 #ifndef RULE_H_
 #define RULE_H_
 
-#include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "loc.h"
@@ -52,13 +51,11 @@ class Rule : public SessionAllocated<Rule> {
 
   void ParseInputs(const std::string_view& inputs_string);
 
-  // Expand prerequisites that were escaped for .SECONDEXPANSION.  The
-  // result is parsed with the same word/path rules as ordinary prerequisites.
-  void ParseSecondaryInputs(
-      Evaluator* ev,
-      std::vector<Symbol>* inputs,
-      std::vector<Symbol>* order_only_inputs,
-      std::vector<std::vector<Symbol>>* wait_groups = nullptr) const;
+  bool NeedsSecondExpansion() const {
+    return secondary_expansion &&
+           secondary_prerequisites.find('$') != std::string::npos;
+  }
+  void ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const;
 
   void ParsePrerequisites(const std::string_view& line,
                           size_t pos,
@@ -92,8 +89,7 @@ class Rule : public SessionAllocated<Rule> {
  private:
   // Parsed expression trees are immutable; evaluation remains per target
   // because the variable scope and automatic variables differ per node.
-  using SecondaryExpressions = std::unordered_map<std::string, Value*>;
-  mutable std::shared_ptr<SecondaryExpressions> secondary_exprs_;
+  mutable Value* secondary_expr_ = nullptr;
 };
 
 #endif  // RULE_H_

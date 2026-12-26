@@ -100,8 +100,9 @@ class IntermediateFreshness(unittest.TestCase):
                     "out: $$(INPUT)\n"
                     "\t@printf '%s\\n' '$^' '$+' '$(INPUT)' > $@\n")
                 self.build(root, 8, ninja=ninja)
+                # The recipe-bearing list comes first even when deferred.
                 self.assertEqual((root / "out").read_text(),
-                                 "shared.h extra.h\nshared.h shared.h extra.h\nextra.h\n")
+                                 "extra.h shared.h\nextra.h shared.h shared.h\nextra.h\n")
 
     def test_order_failure_reaches_parent(self):
         for jobs in (1, 8):

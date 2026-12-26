@@ -960,6 +960,10 @@ IncrementalEvaluator::FingerprintRef IncrementalEvaluator::Fingerprint(
   if (admission_disabled_)
     return nullptr;
   ++fingerprint_calls_;
+  // Recipe automatic variables change with the active target even when
+  // their raw definition and flavor are identical.
+  if (value->IsRecipeAutomatic())
+    return nullptr;
   if (value->Deprecated() || value->Obsolete() ||
       !value->VisibilityPrefix().empty() ||
       (strcmp(value->Flavor(), "simple") != 0 &&

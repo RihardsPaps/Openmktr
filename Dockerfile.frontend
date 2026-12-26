@@ -2,7 +2,16 @@
 # Build the optional Tk extension missing from Chimera's Python package.
 FROM openmktr-test
 RUN printf 'https://repo.chimera-linux.org/current/user\n' >> /etc/apk/repositories && apk update && apk add fonts-liberation-ttf tk tcl python-devel tk-devel xserver-xorg-xvfb curl libx11-devel pkgconf
-RUN curl -fL https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tgz -o /tmp/python.tgz && python -c "import hashlib; from pathlib import Path; assert hashlib.sha256(Path('/tmp/python.tgz').read_bytes()).hexdigest() == 'f5ef0f2eee3292c1f4bc08318f5325fa1fbb050d1f1182ec44f261492281a1c4'" && python -m tarfile -e /tmp/python.tgz /tmp && clang -shared -fPIC $(python3-config --includes) -I/tmp/Python-3.14.11/Include/internal -I/usr/include/tcl8.6 -I/usr/include/tk8.6 /tmp/Python-3.14.11/Modules/_tkinter.c -ltk8.6 -ltcl8.6 -o /usr/lib/python3.14/lib-dynload/_tkinter.so && cp -R /tmp/Python-3.14.11/Lib/tkinter /usr/lib/python3.14/
+# Match the interpreter installed by the reference package lock.
+RUN version=$(python -c 'import platform; print(platform.python_version())') && \
+    stdlib=$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))') && \
+    curl -fL "https://www.python.org/ftp/python/$version/Python-$version.tgz" -o /tmp/python.tgz && \
+    python -c "import hashlib; from pathlib import Path; assert hashlib.sha256(Path('/tmp/python.tgz').read_bytes()).hexdigest() == 'c2ff884704a084b8c9ef7b63f4ab2f1c533901fad36be52cfac6835be8e6baf6'" && \
+    python -m tarfile -e /tmp/python.tgz /tmp && \
+    cd "/tmp/Python-$version" && \
+    clang -shared -fPIC $(python3-config --includes) -IInclude/internal -I/usr/include/tcl8.6 \
+        Modules/_tkinter.c -ltk8.6 -ltcl8.6 -o "$stdlib/lib-dynload/_tkinter.so" && \
+    cp -R Lib/tkinter "$stdlib/"
 WORKDIR /workspace
 COPY . .
 CMD ["sh", "-c", "Xvfb :99 -screen 0 1366x768x24 & display_pid=$!; trap 'kill $display_pid' EXIT; export DISPLAY=:99; python tests/manager_frontend.py"]

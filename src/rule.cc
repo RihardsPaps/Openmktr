@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Split prerequisites at the first unquoted order-only separator.
+// Parse the complete second expansion in its original prerequisite order.
 // Handle escaped spaces and colons in ordinary and deferred path lists.
 // Stream ordinary prerequisites without an intermediate word vector.
 // Intern ordinary prerequisites directly from their expanded text.
@@ -120,89 +122,20 @@ Rule::Rule()
       has_wait(false),
       cmd_lineno(0) {}
 
-void Rule::ParseSecondaryInputs(
-    Evaluator* ev,
-    std::vector<Symbol>* inputs_out,
-    std::vector<Symbol>* order_only_inputs_out,
-    std::vector<std::vector<Symbol>>* wait_groups_out) const {
-  if (!secondary_expansion)
-    return;
-
-  // The first pass performed by EvalRule has already expanded ordinary
-  // references and converted escaped $$ references to literal '$' text.
-  // Parsing that result again is the second expansion pass.  Use a temporary
-  // Rule so path normalization, wildcard handling, and the order-only '|'
-  // separator remain identical to ordinary prerequisites.
-  Loc secondary_loc = loc;
-  std::string_view prerequisites = secondary_prerequisites;
-  const size_t static_pattern_colon = RuleColon(prerequisites);
-  if (static_pattern_colon != std::string_view::npos)
-    prerequisites = prerequisites.substr(static_pattern_colon + 1);
-  bool is_order_only = false;
-  bool saw_wait = false;
-  std::vector<Symbol> wait_group;
-  auto finish_group = [&]() {
-    if (wait_groups_out)
-      wait_groups_out->push_back(std::move(wait_group));
-    wait_group.clear();
-  };
-  for (std::string_view input : DeferredPrerequisiteWords(prerequisites)) {
-    if (input == "|") {
-      is_order_only = true;
-      continue;
+void Rule::ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const {
+  // A deferred list is one expression. Parsing its words independently
+  // loses the positions of literal inputs, separators and .WAIT barriers.
+  if (!secondary_expr_) {
+    std::string_view prerequisites = secondary_prerequisites;
+    if (!outputs.empty() && !output_patterns.empty()) {
+      const size_t colon = RuleColon(prerequisites);
+      if (colon != prerequisites.npos)
+        prerequisites.remove_prefix(colon + 1);
     }
-    // Ordinary prerequisites were already retained from the first pass.
-    // Only escaped expressions need the second pass; parsing every word here
-    // would duplicate ordinary prerequisites and corrupt $+/dependency order.
-    if (input == ".WAIT") {
-      saw_wait = true;
-      finish_group();
-      continue;
-    }
-    if (input.find('$') == std::string_view::npos) {
-      wait_group.push_back(Intern(std::string(input)));
-      continue;
-    }
-    std::string expanded;
-    const std::string expression(input);
-    if (!secondary_exprs_)
-      secondary_exprs_ = std::make_shared<SecondaryExpressions>();
-    auto cached = secondary_exprs_->find(expression);
-    if (cached == secondary_exprs_->end()) {
-      Value* parsed_expr = ParseExpr(&secondary_loc, input);
-      cached = secondary_exprs_->emplace(expression, parsed_expr).first;
-    }
-    cached->second->Eval(ev, &expanded);
-    Rule parsed;
-    parsed.ParseInputs(expanded);
-    if (parsed.has_wait) {
-      saw_wait = true;
-      for (const std::vector<Symbol>& group : parsed.wait_groups) {
-        wait_group.insert(wait_group.end(), group.begin(), group.end());
-        finish_group();
-      }
-    } else {
-      wait_group.insert(wait_group.end(), parsed.inputs.begin(),
-                        parsed.inputs.end());
-      wait_group.insert(wait_group.end(), parsed.order_only_inputs.begin(),
-                        parsed.order_only_inputs.end());
-    }
-    if (is_order_only) {
-      order_only_inputs_out->insert(order_only_inputs_out->end(),
-                                    parsed.inputs.begin(), parsed.inputs.end());
-      order_only_inputs_out->insert(order_only_inputs_out->end(),
-                                    parsed.order_only_inputs.begin(),
-                                    parsed.order_only_inputs.end());
-    } else {
-      inputs_out->insert(inputs_out->end(), parsed.inputs.begin(),
-                         parsed.inputs.end());
-      order_only_inputs_out->insert(order_only_inputs_out->end(),
-                                    parsed.order_only_inputs.begin(),
-                                    parsed.order_only_inputs.end());
-    }
+    Loc secondary_loc = loc;
+    secondary_expr_ = ParseExpr(&secondary_loc, Intern(prerequisites).str());
   }
-  if (saw_wait)
-    finish_group();
+  expanded->ParseInputs(secondary_expr_->Eval(ev));
 }
 
 void Rule::ParseInputs(const std::string_view& inputs_str) {
@@ -215,11 +148,7 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
       wait_group.push_back(input);
   };
   std::string scratch;
-  auto parse = [&](std::string_view input) {
-    if (input == "|") {
-      is_order_only = true;
-      return;
-    }
+  auto parse_path = [&](std::string_view input) {
     if (input == ".WAIT") {
       has_wait = true;
       wait_groups.push_back(std::move(wait_group));
@@ -250,6 +179,37 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
 
     Symbol input_sym = Intern(trimmed);
     add_input(input_sym);
+  };
+  auto parse = [&](std::string_view word) {
+    // Only the first unquoted pipe is syntax, even without surrounding
+    // spaces. Subsequent pipes are part of order-only file names.
+    if (is_order_only || word.find('|') == word.npos ||
+        (secondary_expansion && word.find('$') != word.npos)) {
+      parse_path(word);
+      return;
+    }
+    std::string unquoted;
+    for (size_t pipe = word.find('|'); pipe != word.npos;
+         pipe = word.find('|')) {
+      size_t start = pipe;
+      while (start && word[start - 1] == '\\')
+        --start;
+      unquoted.append(word.substr(0, start));
+      unquoted.append((pipe - start) / 2, '\\');
+      word.remove_prefix(pipe + 1);
+      if ((pipe - start) % 2) {
+        unquoted += '|';
+        continue;
+      }
+      if (!unquoted.empty())
+        parse_path(unquoted);
+      is_order_only = true;
+      if (!word.empty())
+        parse_path(word);
+      return;
+    }
+    unquoted.append(word);
+    parse_path(unquoted);
   };
   if (inputs_str.find('\\') != inputs_str.npos) {
     for (const auto& word : QuotedPaths(inputs_str, secondary_expansion))

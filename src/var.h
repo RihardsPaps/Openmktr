@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Restore scoped bindings by name across variable table growth.
+// Distinguish computed recipe variables from ordinary scoped bindings.
 // Keep private bindings and their export attributes local to one target.
 // Keep visibility and diagnostic text only on annotated variables.
 // Invalidate scope revision before fallible mutation bookkeeping.
@@ -63,6 +65,7 @@ enum struct VarOrigin : char {
 };
 
 const char* GetOriginStr(VarOrigin origin);
+std::string AutomaticPathDefinition(char base, char suffix);
 
 class Var : public Evaluable, public SessionAllocated<Var> {
  public:
@@ -71,6 +74,9 @@ class Var : public Evaluable, public SessionAllocated<Var> {
   Var& operator=(const Var&) = delete;
 
   virtual const char* Flavor() const = 0;
+  // Recipe placeholders are evaluated against the current target. Their
+  // reported Make origin is independent of global assignment precedence.
+  virtual bool IsRecipeAutomatic() const { return false; }
 
   VarOrigin Origin() const { return origin_; }
   void SetOrigin(VarOrigin origin) {
@@ -469,7 +475,7 @@ class ScopedVar {
  private:
   Vars* vars_;
   Var* orig_;
-  Vars::iterator iter_;
+  Symbol name_;
 };
 
 #endif  // VAR_H_

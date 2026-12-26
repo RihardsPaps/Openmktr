@@ -1,11 +1,9 @@
 # Optional compatibility environments
 
-Run **Optional external compatibility and benchmarks** with Actions' manual
-workflow dispatch on the branch to test. It supplements the required Chimera
-correctness, sanitizer, and external incremental comparison gates. It does not
-relax them or claim compatibility with every third-party Makefile.
-Pull requests that change this workflow, its environment files, the jobserver
-test, or the benchmark harness also run the lanes to validate those changes.
+**Optional external compatibility and benchmarks** runs on pushes to `main`.
+Use manual workflow dispatch to test a branch before merging. These checks
+supplement the Chimera correctness, sanitizer and incremental suites. The
+pull-request workflow runs a shorter set of tests in Chimera.
 
 The pinned Alpine 3.24.3 lane builds with Clang, LLD, musl, libc++, and BusyBox. Alpine's
 LLVM packages also pull in GNU toolchain components as distribution dependencies.
@@ -38,8 +36,10 @@ describes the no-`-j`, `MAKEFLAGS`, and FIFO conditions. A version below 1.13.2
 fails the check rather than silently omitting coverage. Interruption tests verify
 token return and successful recovery through the generated launcher.
 
-The separate GNU reference job runs the existing differential incremental
-fixtures at both `-j1` and `-j4`, using the
+Pushes to `main` run the differential incremental fixtures once in
+the portable workflow and save the results in `incremental-evidence`.
+Manual compatibility runs include a separate GNU
+reference job. Both paths test `-j1` and `-j4` using the
 [external comparison image](../incremental/README.md). GNU Make is installed
 only in that comparison image. Excessive work emits a warning and retains
 evidence; stale outputs, missed work, and incomplete comparisons fail the job.
@@ -59,16 +59,19 @@ and candidate on the same host and toolchain before drawing conclusions.
 
 ## Opt-in Portage integration
 
-Changes to the Gentoo packaging, adapter, and load-limit paths also trigger
-these lanes. Both environments run the portable `tests/portage.py` and
-`tests/load_limits.py` suites. The Gentoo job additionally runs:
+Both environments run the portable `tests/portage.py` and
+`tests/load_limits.py` suites. A parallel Gentoo job uses the `portage`
+Docker stage because the ebuild compiles the candidate from source. The
+`compatibility-portage` artifact holds its build log and lifecycle evidence.
+To reproduce that job locally, run the following commands.
 
 ```sh
+docker build --target portage -f validation/compatibility/Dockerfile.gentoo -t openmktr-portage-test .
 docker run --rm --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -e OMKTR_PORTAGE_VALIDATION=1 \
-  -e OMKTR_VALIDATION_IMAGE_ID="$(docker image inspect --format '{{.Id}}' openmktr-gentoo)" \
-  -v "$PWD/portage-evidence:/portage-evidence" openmktr-gentoo \
+  -e OMKTR_VALIDATION_IMAGE_ID="$(docker image inspect --format '{{.Id}}' openmktr-portage-test)" \
+  -v "$PWD/portage-evidence:/portage-evidence" openmktr-portage-test \
   python3 validation/compatibility/portage.py --real-packages
 ```
 
