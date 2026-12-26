@@ -51,6 +51,161 @@ class Reliability(unittest.TestCase):
             return result
         return self.run_tool(*command)
 
+    def test_switch_to_ninja_rebuilds_unknown_configuration_then_settles(self):
+        for mode in MODES[1:]:
+            for features in ((), ("--enable_graph_optimization=pinned_recipes",)):
+                with self.subTest(mode=mode, features=features):
+                    self.fixture("all: result\nresult: source\n"
+                                 "\t@echo $(MODE) > $@; echo $(MODE) >> log\n")
+                    self.put("source", "data")
+                    self.build((), "MODE=A", "all")
+                    for value in ("B", "B", "C"):
+                        self.build(mode, *features, f"MODE={value}", "all")
+                        self.assertEqual(self.read("result").strip(), value)
+                    self.assertEqual(self.read("log"), "A\nB\nC\n")
+
+    def test_require_inputs_after_remake_before_recipes_or_inventory(self):
+        for mode in (*MODES, ("--targets", "--json")):
+            for flags in ((), ("--strict-compat",)):
+                with self.subTest(mode=mode, flags=flags):
+                    self.fixture("include settings.mk\nall:\n\t@touch ran\n")
+                    result = self.run_tool(BIN, *mode, *flags, status=1)
+                    self.assertIn("settings.mk", result.stderr)
+                    self.put("Makefile", "-include optional.mk\nsinclude local.mk\nall:\n\t@touch ran\n")
+                    result = self.run_tool(BIN, *mode, *flags, "-f", "Makefile", "-f", "absent.mk", status=1)
+                    self.assertIn("absent.mk", result.stderr)
+                    self.assertFalse((self.root / "ran").exists())
+                    self.run_tool(BIN, *mode, *flags)
+        self.fixture("include settings.mk\nall:\n\t@echo $(NAME) > ran\n"
+                     "settings.mk:\n\t@echo NAME=ready > $@\n")
+        self.run_tool(BIN, "all")
+        self.assertEqual(self.read("ran"), "ready\n")
+
+    def test_empty_header_rules_only_resolve_matching_missing_inputs(self):
+        for mode in (*MODES, ("--targets", "--json")):
+            with self.subTest(mode=mode):
+                self.fixture("all:\n\t@touch ran\n-include optional.d\n"
+                             "include ./declared.mk need.mk\ninclude deps.mk\n")
+                headers = "".join(f"header{i}.h:\n" for i in range(512))
+                self.put("deps.mk", headers + "declared.mk:\n")
+                failure = self.run_tool(BIN, *mode, status=1)
+                self.assertIn("need.mk", failure.stderr)
+                self.assertFalse((self.root / "ran").exists())
+                self.put("deps.mk", headers + "declared.mk ./need.mk:\n")
+                self.run_tool(BIN, *mode)
+
+    def test_managed_collisions_preserve_all_public_paths(self):
+        for directory in (".", ".openmktr"):
+            for name in ("env.sh", "ninja.sh", ".kati_stamp", "build.ninja"):
+                with self.subTest(directory=directory, name=name):
+                    self.fixture("all:\n\t@touch ran\n")
+                    original = self.put(f"{directory}/{name}", "handwritten")
+                    flags = ("--ninja_dir", ".") if directory == "." else ()
+                    error = self.run_tool(BIN, "build", *flags, "all", status=1)
+                    self.assertIn(name, error.stderr)
+                    self.assertFalse(original.is_symlink())
+                    self.assertEqual(original.read_text(), "handwritten")
+                    self.assertFalse((self.root / "ran").exists())
+                    self.assertFalse(any(p.is_symlink() for p in original.parent.iterdir()))
+
+    def test_question_pending_current_and_errors(self):
+        self.fixture("")
+        (self.root / "Makefile").unlink()
+        self.run_tool(BIN, "-q", status=2)
+        for source in ("$(error broken)", "all:\n    echo wrong", "all: missing", "include absent"):
+            self.put("Makefile", source + "\n")
+            result = self.run_tool(BIN, "-q", "all", status=2)
+            self.assertNotIn("Nothing to be done", result.stdout + result.stderr)
+            if "wrong" in source:
+                self.assertIn("tab", result.stderr)
+        self.put("Makefile", "result:\n\t@echo run > result\n")
+        for flag, code in (("-q", 1), ("-t", 0), ("-q", 0)):
+            result = self.run_tool(BIN, flag, "result", status=code)
+            self.assertEqual(result.stdout, "")
+        self.assertEqual(self.read("result"), "")
+
+    def test_ninja_flags_help_and_missing_executable(self):
+        self.fixture("all:\n\t@echo ran > log\nworkspace:\n\t@echo literal > log\n")
+        for args in (("--regen",), ("--regen_debug",), ("--ninja_dir", "graphs"), ("--adopt-current",)):
+            self.assertIn("--ninja", self.run_tool(BIN, *args, status=1).stderr)
+            self.assertFalse((self.root / "log").exists())
+        help_text = self.run_tool(BIN, "--help").stdout
+        for phrase in ("workspace --help", "monitor", "write-if-changed", "--why", "--ninja_dir", "--adopt-current"):
+            self.assertIn(phrase, help_text)
+        managed = self.run_tool(BIN, "build", "--help").stdout
+        self.assertIn("omktr build -C", managed)
+        self.assertNotEqual(help_text, managed)
+        self.assertIn("--help", self.run_tool(BIN, "--proifle", status=1).stderr)
+        self.run_tool(BIN, "workspace")
+        self.assertEqual(self.read("log"), "literal\n")
+        self.env["PATH"] = str(self.root)
+        result = subprocess.run([BIN, "build", "all"], cwd=self.root, env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        if result.returncode:  # An absolute configured Ninja can still execute.
+            self.assertIn("ninja --version", result.stderr)
+            self.assertIn("1.13.2", result.stderr)
+            self.assertEqual(self.read("log"), "literal\n")
+        else:
+            self.assertEqual(self.read("log"), "ran\n")
+
+    def test_everyday_make_cli(self):
+        # A portable user project. Exercise the public CLI without internal
+        # switches, relying only on the supported build image's own tools.
+        for mode in ((), ("build",)):
+            with self.subTest(mode=mode):
+                self.fixture("")
+                project = "small project"
+                self.put(project + "/project.mk",
+                         "include config.mk\nexport FLAVOR\n"
+                         ".PHONY: all test install uninstall clean sub broken independent\n"
+                         "all: app\napp: main.o value.o\n\t@$(CC) $^ -o $@\n"
+                         "%.o: %.c\n\t@$(CC) $(CFLAGS) -MMD -MP -c $< -o $@\n"
+                         "test: app\n\t@./app > tested\n"
+                         "sub:\n\t@$(MAKE) -C child record\n"
+                         "install: app\n\t@mkdir -p $(DESTDIR)/bin; cp app $(DESTDIR)/bin/app\n"
+                         "uninstall:\n\t@rm -f $(DESTDIR)/bin/app\n"
+                         "clean:\n\t@rm -f app *.o *.d tested child/env\n"
+                         "broken:\n\t@false\nindependent:\n\t@echo kept > independent.log\n"
+                         "-include main.d value.d\n")
+                self.put(project + "/config.mk", "FLAVOR ?= default\nCFLAGS ?= -O0\n")
+                self.put(project + "/child/Makefile", 'record:\n\t@echo "$$FLAVOR" > env\n')
+                self.put(project + "/main.c", '#include <stdio.h>\nint value(void);\n'
+                         'int main(void){printf("%d\\n",value());return 0;}\n')
+                self.put(project + "/value.c", '#include "value.h"\nint value(void){return VALUE+EXTRA;}\n')
+                header = self.put(project + "/value.h", "#define VALUE 1\n")
+                root = self.root / project
+                def make(*args, status=0):
+                    return self.run_tool(BIN, *mode, "-C", project, "-f", "project.mk", "-j2",
+                                         "CC=clang", "CFLAGS=-DEXTRA=3", "FLAVOR=debug", *args, status=status)
+                self.assertIn("main", make("-n").stdout)
+                self.assertFalse((root / "app").exists())
+                if not mode:
+                    make("-q", "app", status=1)
+                make()
+                self.assertEqual(self.run_tool(root / "app").stdout, "4\n")
+                before = [(root / p).stat().st_mtime_ns for p in ("main.o", "value.o", "app")]
+                make()
+                self.assertEqual(before, [(root / p).stat().st_mtime_ns for p in ("main.o", "value.o", "app")])
+                if not mode:
+                    make("-q", "app")
+                header.write_text("#define VALUE 7\n")
+                if not mode:
+                    make("-q", "app", status=1)
+                make("test", "sub")
+                self.assertEqual((root / "tested").read_text(), "10\n")
+                self.assertEqual((root / "child/env").read_text(), "debug\n")
+                self.assertEqual((root / "main.o").stat().st_mtime_ns, before[0])
+                make("DESTDIR=stage", "install")
+                self.assertEqual(self.run_tool(root / "stage/bin/app").stdout, "10\n")
+                make("DESTDIR=stage", "uninstall")
+                self.assertFalse((root / "stage/bin/app").exists())
+                make("-k", "broken", "independent", status=1)
+                self.assertEqual((root / "independent.log").read_text(), "kept\n")
+                make("clean")
+                self.assertFalse((root / "app").exists())
+                make("test")
+                self.assertEqual((root / "tested").read_text(), "10\n")
+
     def test_config_change_is_visible_in_executable(self):
         for mode in MODES:
             with self.subTest(mode=mode):
@@ -117,16 +272,17 @@ class Reliability(unittest.TestCase):
                 self.fixture("result: dir/src\n\t@echo run >> log; cp $< $@\n")
                 self.put("dir/src", "new")
                 self.put("result", "old")
-                self.build(mode, "result")
+                trust = ("--adopt-current",) if mode else ()
+                self.build(mode, *trust, "result")
                 for option in ("-W", "--assume-new"):
-                    self.build(mode, option, "./dir/src", "result")
-                self.build(mode, "result")
+                    self.build(mode, *trust, option, "./dir/src", "result")
+                self.build(mode, *trust, "result")
                 self.assertEqual(self.read("log"), "run\nrun\n")
                 self.put("dir/src", "newer")
                 for option in ("-o", "--assume-old"):
-                    self.build(mode, option, "dir/src", "result")
+                    self.build(mode, *trust, option, "dir/src", "result")
                     self.assertEqual(self.read("result"), "new")
-                self.build(mode, "result")
+                self.build(mode, *trust, "result")
                 self.assertEqual(self.read("result"), "newer")
 
     def test_virtual_missing_rule_and_ignored_subtree(self):

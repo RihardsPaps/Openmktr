@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep required and optional includes separate through the remake pass.
 // Preserve the position of a directory spelling during goal selection.
 // Expose the active rule when resuming a partially evaluated makefile.
 // Record private scope semantics for graph reuse admission.
@@ -213,6 +214,7 @@ class Evaluator {
   struct MissingInclude {
     std::string filename;
     Loc loc;
+    bool required;
   };
 
   const std::vector<MissingInclude>& missing_includes() const {

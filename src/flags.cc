@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose timestamp adoption for trusted prebuilt outputs.
 // Keep goal spellings intact until rule path normalization at interning.
 // Expose opt-in Perfetto build timeline output.
 // Parse inspection policies and familiar trace and timestamp options.
@@ -312,6 +313,8 @@ bool Flags::AdaptiveRecursiveImport() const {
 std::string Flags::GraphOptimizationIdentity(
     bool include_capsule_admission_mode) const {
   std::string result = "graph-v1";
+  if (adopt_current)
+    result += " adopt-current";
   if (emission_shards)
     result += " emission_shards=force-v2";
   if (ArenaCapsules()) {
@@ -841,12 +844,29 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       continue;
     }
     if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+      if (pinned_recipe_dispatch)
+        puts(
+            "Usage: omktr build [OPTIONS] [NAME=VALUE] [TARGET ...]\n"
+            "Generate and run Ninja 1.13.2+ in .openmktr. Use Direct for -q "
+            "and -t.\n"
+            "Example: omktr build -C project -j4 all");
+      else
+        puts(
+            "Usage: omktr [OPTIONS] [NAME=VALUE] [TARGET ...]\n"
+            "Direct mode reads the Makefile in the current directory.\n"
+            "Example: omktr -C project -j4 all");
       puts(
-          "Usage: omktr [OPTIONS] [NAME=VALUE] [TARGET ...]\n"
           "       omktr build [OPTIONS] [TARGET ...]   Build with Ninja in "
           ".openmktr\n"
           "       omktr -- build                       Select a literal build "
           "target\n"
+          "       omktr build -C project all             Put build before "
+          "options\n"
+          "       omktr workspace --help                Manage reusable "
+          "builds\n"
+          "       omktr monitor start|status|stop       Manage the file "
+          "monitor\n"
+          "       omktr write-if-changed FILE -- COMMAND [ARG ...]\n"
           "  -f, --file FILE       Read a Makefile       -C, --directory DIR\n"
           "  -j, --jobs N          Parallel jobs         -O[MODE]  Output "
           "sync\n"
@@ -857,6 +877,11 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
           "  -rR                   Disable built-in rules and variables\n"
           "  -p, --print-data-base Print target database -s  Silent\n"
           "  --ninja --regen       Generate a reusable Ninja graph\n"
+          "  --ninja_dir DIR       Graph directory for build or --ninja\n"
+          "  --regen_debug         Explain regeneration in build or --ninja\n"
+          "  --adopt-current       Trust existing outputs by time on first "
+          "Ninja run\n"
+          "  --why                 Alias for --explain\n"
           "  --strict-compat       Diagnose known compatibility limits\n"
           "  --completion=fish|zsh Print shell completion definitions\n"
           "  --targets [--json]    List declared targets\n"
@@ -1136,6 +1161,8 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         capsule_full_context = false;
       else
         ERROR("Invalid capsule recipe identity mode: %s", arg);
+    } else if (!strcmp(arg, "--adopt-current")) {
+      adopt_current = true;
     } else if (!strcmp(arg, "--internal-pinned-recipes")) {
       pinned_recipe_dispatch = true;
     } else if (!strcmp(arg, "--recursive_cache")) {
@@ -1330,7 +1357,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--emit_sandbox_disabled")) {
       emit_sandbox_disabled = true;
     } else {
-      ERROR("Unknown flag: %s", arg);
+      ERROR("Unknown flag: %s. Try omktr --help.", arg);
     }
   }
 
@@ -1390,6 +1417,14 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         "coverage and response file options require --check-deps or --compdb");
   if (fresh_scan && !check_deps)
     ERROR("--fresh-scan requires --check-deps");
+  if (!generate_ninja && !dump_kati_stamp &&
+      (regen || regen_debug || ninja_dir || adopt_current || ninja_suffix))
+    ERROR("%s requires omktr build or --ninja. Try omktr build --help.",
+          regen           ? "--regen"
+          : regen_debug   ? "--regen_debug"
+          : ninja_dir     ? "--ninja_dir"
+          : adopt_current ? "--adopt-current"
+                          : "--ninja_suffix");
   if (ninja_missingdeps && (!check_deps || !generate_ninja))
     ERROR(
         "--ninja-missingdeps requires omktr build --check-deps or --ninja "

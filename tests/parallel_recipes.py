@@ -103,7 +103,7 @@ class PackedInputs(unittest.TestCase):
         (self.root / "Makefile").write_text(
             ".PHONY: all\nall: a b\na b: " + " ".join(inputs) +
             "\n\t@echo $@ >> visits && touch $@\n")
-        self.run_command(BINARY, "--ninja", "-j2", "all")
+        self.run_command(BINARY, "--ninja", "--adopt-current", "-j2", "all")
         self.descriptors = list((self.root / ".kati-inputs").glob("inputs.packed-*"))
         self.assertEqual(len(self.descriptors), 2)
         self.assertEqual(len({os.readlink(d).split(":")[1] for d in self.descriptors}), 1)
@@ -137,7 +137,7 @@ class PackedInputs(unittest.TestCase):
             stream.write(b"0")
         self.run_command("ninja", "-j2")
         self.assertEqual(len((self.root / "visits").read_text().splitlines()), 1)
-        self.run_command(BINARY, "--ninja", "-j2", "all")
+        self.run_command(BINARY, "--ninja", "--adopt-current", "-j2", "all")
         self.assertIn(descriptor.name + ".1", (self.root / "build.ninja").read_text())
         self.run_command("ninja", "-j2")
         self.assertEqual(len((self.root / "visits").read_text().splitlines()), 1)

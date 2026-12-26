@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 BEGIN = '# BEGIN openmktr-manager\n'
 END = '# END openmktr-manager\n'
@@ -29,7 +30,7 @@ OPTIONS = {
     'build_stats': (False, 'boolean', 'Print build timing and optimization statistics; may increase log output.'),
     'regen_debug': (False, 'boolean', 'Explain Ninja regeneration decisions; useful for diagnosing repeated builds.'),
     'mode': ('direct', 'direct|ninja', 'Build mode; Ninja applies to compilation only.'),
-    'jobs': ('', 'positive integer', 'Empty inherits Portage MAKEOPTS at build time (unresolved here). Jobs control build recipes, not browsing; use cpus in the TUI for available CPUs.'),
+    'jobs': ('', 'positive integer', 'Inherit Portage MAKEOPTS or set a fixed job count. The CPU shortcut overrides inheritance using the current CPU limit.'),
     'load': ('', 'nonnegative number', 'Empty inherits the load limit; zero serializes.'),
     'graph': ('default', 'default|off', 'Default selects graph optimizations automatically. Off disables all graph optimizations, including opt-ins.'),
     'recursive_cache': (False, 'boolean', 'Conservative recursive no-op certificates.'),
@@ -686,8 +687,8 @@ def gui(backend):
     style.configure('Treeview', background='white', fieldbackground='white', rowheight=27)
     style.map('Treeview', background=[('selected', '#d9eafa')], foreground=[('selected', '#173b61')])
     style.map('TNotebook.Tab', background=[('selected', 'white')])
-    style.configure('TButton', padding=(10, 6))
-    style.configure('TNotebook.Tab', padding=(14, 8))
+    style.configure('TButton', padding=(5, 4))
+    style.configure('TNotebook.Tab', padding=(7, 5))
     style.configure('Heading.TLabel', font=(family, 17, 'bold'))
     style.configure('Title.TLabel', font=(family, 11, 'bold'))
     controller = Controller(backend)
@@ -695,6 +696,7 @@ def gui(backend):
     draft = SettingsDraft(settings({}))
     loading = False
     rendering = False
+    result_count = 0
     busy = False
     auxiliary_buttons = []
     cpu_button = None
@@ -702,50 +704,58 @@ def gui(backend):
         button = ttk.Button(parent, **options)
         auxiliary_buttons.append(button)
         return button
-    shell = ttk.Frame(app, padding=18)
+    shell = ttk.Frame(app, padding=8)
     shell.pack(fill='both', expand=True)
-    ttk.Label(shell, text='Openmktr', style='Heading.TLabel').pack(anchor='w')
-    ttk.Label(shell, text='Portage Manager  /  Select packages, adjust settings, review and save.').pack(anchor='w', pady=(4, 16))
-    ttk.Button(shell, text='Fullscreen (F11)', command=fullscreen).pack(anchor='e')
+    header = ttk.Frame(shell)
+    header.pack(fill='x', pady=(0, 4))
+    ttk.Label(header, text='Openmktr Portage Manager', style='Heading.TLabel').pack(side='left')
+    ttk.Button(header, text='Fullscreen (F11)', command=fullscreen).pack(side='right')
     navigation = ttk.Notebook(shell)
     navigation.pack(fill='both', expand=True)
-    package_page = ttk.Frame(navigation, padding=14)
-    workspace_page = ttk.Frame(navigation, padding=18)
+    package_page = ttk.Frame(navigation, padding=6)
+    workspace_page = ttk.Frame(navigation, padding=6)
     navigation.add(package_page, text='Packages')
     navigation.add(workspace_page, text='Workspace manager')
     split = ttk.Panedwindow(package_page, orient='horizontal')
     split.pack(fill='both', expand=True)
-    browser = ttk.Frame(split, padding=(0, 0, 16, 0))
-    editor = ttk.Frame(split, padding=(16, 0, 0, 0))
+    browser = ttk.Frame(split, padding=(0, 0, 6, 0))
+    editor = ttk.Frame(split, padding=(6, 0, 0, 0))
+    # Let the pane weights determine initial widths, independent of the
+    # catalog column widths and the longest package in the selection.
+    browser.pack_propagate(False)
+    editor.pack_propagate(False)
     split.add(browser, weight=2)
     split.add(editor, weight=3)
     ttk.Label(browser, text='Package catalog', style='Title.TLabel').pack(anchor='w')
     query = tk.StringVar(app)
     scope = tk.StringVar(app, value='all')
-    ttk.Label(browser, text='Search category or package').pack(anchor='w', pady=(12, 4))
+    ttk.Label(browser, text='Search category or package').pack(anchor='w', pady=(4, 2))
     search = ttk.Entry(browser, textvariable=query)
     search.pack(fill='x')
     ttk.Combobox(browser, textvariable=scope, values=('all', 'installed', 'available', 'configured'), state='readonly').pack(fill='x', pady=8)
     holder = ttk.Frame(browser)
-    holder.pack(fill='both', expand=True)
     table = ttk.Treeview(holder, columns=('installed', 'state'), selectmode='extended')
     for key, label, width in (('#0', 'Package', 205), ('installed', 'Installed', 65), ('state', 'Configuration', 100)):
         table.heading(key, text=label)
-        table.column(key, width=width, minwidth=40, stretch=key == '#0')
+        table.column(key, width=width, minwidth=165 if key == '#0' else 40, stretch=key == '#0')
     scrollbar = ttk.Scrollbar(holder, command=table.yview)
-    table.configure(yscrollcommand=scrollbar.set)
-    table.pack(side='left', fill='both', expand=True)
+    horizontal = ttk.Scrollbar(holder, orient='horizontal', command=table.xview)
+    horizontal.pack(side='bottom', fill='x')
+    table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
     scrollbar.pack(side='right', fill='y')
+    table.pack(side='left', fill='both', expand=True)
     count = tk.StringVar(app, value='Loading catalog...')
-    ttk.Label(browser, textvariable=count).pack(anchor='w', pady=8)
+    filters = ttk.Frame(browser)
+    filters.pack(fill='x')
+    filters.columnconfigure((0, 1), weight=1, uniform='filters')
+    ttk.Label(browser, textvariable=count).pack(anchor='w', pady=3)
     title = tk.StringVar(app, value='Select a package')
     hint = tk.StringVar(app, value='Use Ctrl or Shift to select multiple packages.')
     ttk.Label(editor, textvariable=title, style='Title.TLabel').pack(anchor='w')
     hint_label = ttk.Label(editor, textvariable=hint, wraplength=510)
-    hint_label.pack(anchor='w', pady=(8, 12))
+    hint_label.pack(anchor='w', pady=(2, 4))
     editor.bind('<Configure>', lambda e: hint_label.configure(wraplength=max(80, e.width-32)))
     tabs = ttk.Notebook(editor)
-    tabs.pack(fill='both', expand=True)
     variables, fields, inherits, pages = {}, {}, {}, {}
     inherit_fields = {}
     reset_buttons = []
@@ -831,6 +841,8 @@ def gui(backend):
     summary = tk.StringVar(app, value='Review changes to see the affected packages and exact file diff.')
     ttk.Label(review, textvariable=summary, wraplength=510).pack(anchor='w', pady=(0, 8))
     diff_frame = ttk.Frame(review)
+    review_buttons = ttk.Frame(review)
+    review_buttons.pack(side='bottom', fill='x', pady=(4, 0))
     diff_frame.pack(fill='both', expand=True)
     preview = tk.Text(diff_frame, wrap='none', height=14, width=45, font='TkFixedFont', state='disabled')
     xbar = ttk.Scrollbar(diff_frame, orient='horizontal', command=preview.xview)
@@ -838,9 +850,12 @@ def gui(backend):
     preview.configure(xscrollcommand=xbar.set, yscrollcommand=ybar.set)
     xbar.pack(side='bottom', fill='x'); ybar.pack(side='right', fill='y')
     preview.pack(fill='both', expand=True)
-    ttk.Label(editor, textvariable=error, foreground='#a32b26', wraplength=510).pack(anchor='w', pady=8)
-    actions = ttk.Frame(editor); actions.pack(fill='x')
-    ttk.Label(shell, textvariable=status).pack(anchor='w', pady=(12, 0))
+    # Pack the actions before the expanding notebook so they stay reachable.
+    actions = ttk.Frame(editor)
+    actions.pack(side='bottom', fill='x')
+    ttk.Label(editor, textvariable=error, foreground='#a32b26', wraplength=300).pack(side='bottom', anchor='w')
+    tabs.pack(fill='both', expand=True)
+    ttk.Label(shell, textvariable=status).pack(before=navigation, side='bottom', anchor='w', pady=(4, 0))
 
     def write_preview(text):
         preview.configure(state='normal'); preview.delete('1.0', 'end'); preview.insert('1.0', text); preview.configure(state='disabled')
@@ -868,40 +883,59 @@ def gui(backend):
         for key in variables: reset(key)
         write_preview(''); error.set(''); controls()
 
-    def selection(event=None):
+    def counts(visible_selected):
+        hidden = len(selected) - visible_selected
+        suffix = f' ({hidden} hidden)' if hidden else ''
+        noun = 'result' if result_count == 1 else 'results'
+        count.set(f'{result_count} {noun} / {len(selected)} selected' + suffix)
+        title.set('Select a package' if not selected else
+                  selected[0] if len(selected) == 1 and not hidden else
+                  f'{len(selected)} selected' + suffix)
+
+    def selection(event=None, *, clear_all=False):
         nonlocal selected, draft
         if loading or rendering: return
         if busy:
             table.selection_set([p for p in selected if table.exists(p)])
             return
-        upcoming = [p for p in selected if not table.exists(p)] + list(table.selection())
+        visible = table.selection()
+        upcoming = [] if clear_all else [p for p in selected if not table.exists(p)] + list(visible)
         if set(upcoming) == set(selected): return
         if not permit_discard():
             table.selection_set([p for p in selected if table.exists(p)]); return
         selected = upcoming
+        if clear_all:
+            table.selection_remove(*visible)
+            tabs.select(pages['Build'].tab_container)
         controller.pending = None
         write_preview('')
         try:
             draft = SettingsDraft(controller.initial_settings(selected, information) if selected else settings({}))
-            hint.set('Mixed values stay unchanged until edited.' if len(selected) > 1 else 'Edit settings below, then review changes before saving.')
+            if not selected:
+                hint.set('Use Ctrl or Shift to select multiple packages.')
+            elif any(value is None for value in draft.initial.values()):
+                hint.set('Mixed values stay unchanged until edited.')
+            else:
+                hint.set('Edit settings, then review changes before saving.')
         except (RuntimeError, ValueError, OSError) as exc:
             draft = SettingsDraft(settings({}))
             hint.set(str(exc))
         for key in variables: reset(key)
-        title.set(selected[0] if len(selected) == 1 else str(len(selected)) + ' packages selected')
-        count.set(str(len(table.get_children())) + ' results / ' + str(len(selected)) + ' selected')
+        counts(0 if clear_all else len(visible))
         error.set(''); controls()
 
     render_generation = [0]
     search_timer = []
     def refresh(*args):
-        nonlocal rendering
+        nonlocal rendering, result_count
         if busy: return
         render_generation[0] += 1
         generation = render_generation[0]
         rendering = True
         table.delete(*table.get_children())
         filtered = visible_packages(information, query.get(), scope.get())
+        # Keep selection changes independent of the number of rows in Tk.
+        result_count = len(filtered)
         def batch(offset=0):
             nonlocal rendering
             if generation != render_generation[0]: return
@@ -910,9 +944,10 @@ def gui(backend):
                 table.insert('', 'end', iid=p, text=p, values=('Yes' if row['installed'] else 'No', row['state']))
             if offset+100 < len(filtered): app.after(1, lambda: batch(offset+100))
             else:
-                table.selection_set([p for p in selected if table.exists(p)])
+                visible = [p for p in selected if table.exists(p)]
+                table.selection_set(visible)
                 rendering = False
-                count.set(str(len(filtered)) + ' results / ' + str(len(selected)) + ' selected')
+                counts(len(visible))
         batch()
 
     def search_changed(*args):
@@ -924,8 +959,14 @@ def gui(backend):
         try:
             values = draft.edits if action in ('configure', 'adopt') else {'root': variables['root'].get()} if action == 'setup-workspaces' else {}
             text = controller.stage(action, selected, values)
-            summary.set(action.title() + ': ' + (', '.join(selected) if action != 'setup-workspaces' else 'Portage hooks') + '\n' + ', '.join(labels[k] + ': ' + str(v) for k, v in values.items()))
-            write_preview(text); tabs.select(review); controls()
+            scope_label = 'Portage hooks' if action == 'setup-workspaces' else f'{len(selected)} selected'
+            summary.set(f'{action.title()} · {scope_label}')
+            details = ', '.join(labels[k] + ' = ' + str(v) for k, v in values.items())
+            if action != 'setup-workspaces':
+                details += '\n' + '\n'.join(selected)
+            write_preview(text + '\n\n' + details)
+            tabs.select(review)
+            controls()
         except (ValueError, RuntimeError, OSError) as exc:
             error.set(str(exc))
             key = next((k for k in fields if k in str(exc)), next(iter(draft.edits), 'mode'))
@@ -985,24 +1026,31 @@ def gui(backend):
     configure = ttk.Button(actions, text='Review changes', command=lambda: stage('configure')); configure.pack(side='left')
     adopt = ttk.Button(actions, text='Adopt', command=lambda: stage('adopt')); adopt.pack(side='left', padx=8)
     disable = ttk.Button(actions, text='Disable', command=lambda: stage('disable')); disable.pack(side='left')
-    auxiliary(review, text='Back to settings', command=back).pack(side='left', pady=10)
-    save_button = ttk.Button(review, text='Save changes', command=commit); save_button.pack(side='left', padx=8)
-    auxiliary(review, text='Discard changes', command=lambda: clear() if permit_discard() else None).pack(side='left')
+    auxiliary(review_buttons, text='Back', command=back).pack(side='left')
+    save_button = ttk.Button(review_buttons, text='Save changes', command=commit); save_button.pack(side='left', padx=3)
+    auxiliary(review_buttons, text='Discard', command=lambda: clear() if permit_discard() else None).pack(side='left')
     ttk.Label(pages['Workspaces'], text='Persistent workspaces require Ninja mode and installed Portage hooks.', wraplength=440).grid(row=9, column=0, columnspan=2, sticky='w', pady=16)
     auxiliary(pages['Workspaces'], text='Review workspace setup', command=lambda: stage('setup-workspaces')).grid(row=10, column=0, sticky='w')
     ttk.Label(workspace_page, text='Retained workspaces', style='Title.TLabel').pack(anchor='w')
-    ttk.Label(workspace_page, text='Private operations may require authentication. Compress idle retains all data.').pack(anchor='w', pady=12)
+    ttk.Label(workspace_page, text='Private operations may require authentication. Compress idle retains all data.').pack(anchor='w', pady=3)
     form = ttk.Frame(workspace_page); form.pack(fill='x')
     workspace_vars = {}
     for row, (key, label, default) in enumerate((('root', 'Cache root', OPTIONS['root'][0]), ('name', 'Workspace name (from List)', ''), ('profile', 'Profile (empty selects current)', ''), ('compression', 'Compression', 'xz'), ('idle_seconds', 'Idle age in seconds', '3600'), ('max_bytes', 'Cleanup budget in bytes', ''))):
-        ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 16), pady=6)
+        ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 16), pady=1)
         workspace_vars[key] = tk.StringVar(app, value=default)
         field = ttk.Combobox(form, textvariable=workspace_vars[key], values=('xz', 'zstd'), state='readonly') if key == 'compression' else ttk.Entry(form, textvariable=workspace_vars[key])
         field.grid(row=row, column=1, sticky='ew')
     form.columnconfigure(1, weight=1)
-    toolbar = ttk.Frame(workspace_page); toolbar.pack(fill='x', pady=14)
+    toolbar = ttk.Frame(workspace_page); toolbar.pack(fill='x', pady=4)
+    toolbar.columnconfigure(tuple(range(6)), weight=1)
     cleanup_bar = ttk.Frame(workspace_page); cleanup_bar.pack(fill='x', pady=(0, 8))
-    output = tk.Text(workspace_page, wrap='word', height=15, state='disabled'); output.pack(fill='both', expand=True)
+    results = ttk.Frame(workspace_page)
+    results.pack(fill='both', expand=True)
+    output = tk.Text(results, wrap='word', height=1, state='disabled')
+    scroll = ttk.Scrollbar(results, command=output.yview)
+    output.configure(yscrollcommand=scroll.set)
+    scroll.pack(side='right', fill='y')
+    output.pack(fill='both', expand=True)
     cleanup_plan = None
     def operation(action):
         nonlocal cleanup_plan
@@ -1011,6 +1059,7 @@ def gui(backend):
         if apply: action = 'prune'
         keys = ['root']
         if action in ('status', 'pack', 'unpack'): keys += ['name', 'profile']
+        if action in ('list', 'storage', 'gc'): keys.append('name')
         if action in ('pack', 'gc'): keys.append('compression')
         if action == 'gc': keys.append('idle_seconds')
         if action == 'prune': keys += ['max_bytes', 'idle_seconds', 'name']
@@ -1040,8 +1089,8 @@ def gui(backend):
                 result = cleanup_preview(plan)
             output.configure(state='normal'); output.delete('1.0', 'end'); output.insert('1.0', result.strip() or ('No workspaces found.' if action == 'list' else 'Operation completed without output.')); output.configure(state='disabled')
         background(lambda: workspace(request), done)
-    for label, action in (('Refresh / List', 'list'), ('Storage', 'storage'), ('Status', 'status'), ('Pack', 'pack'), ('Unpack', 'unpack'), ('Compress idle', 'gc')):
-        auxiliary(toolbar, text=label, command=lambda a=action: operation(a)).pack(side='left', padx=(0, 8))
+    for column, (label, action) in enumerate((('Refresh / List', 'list'), ('Storage', 'storage'), ('Status', 'status'), ('Pack', 'pack'), ('Unpack', 'unpack'), ('Compress idle', 'gc'))):
+        auxiliary(toolbar, width=-1, text=label, command=lambda a=action: operation(a)).grid(row=0, column=column, sticky='ew')
     for label, action in (('Preview cleanup', 'prune'), ('Apply reviewed cleanup', 'apply-prune')):
         auxiliary(cleanup_bar, text=label, command=lambda a=action: operation(a)).pack(side='left', padx=(0, 8))
     def tab_changed(event=None):
@@ -1056,18 +1105,22 @@ def gui(backend):
     table.bind('<<TreeviewSelect>>', selection)
     query.trace_add('write', search_changed); scope.trace_add('write', refresh)
     search.bind('<Return>', refresh)
-    auxiliary(browser, text='Search', command=refresh).pack(fill='x')
-    auxiliary(browser, text='Clear', command=lambda: (query.set(''), refresh())).pack(fill='x')
+    auxiliary(filters, text='Search', command=refresh).grid(row=0, column=0, sticky='ew')
+    auxiliary(filters, text='Clear', command=lambda: (query.set(''), refresh())).grid(row=0, column=1, sticky='ew')
+    auxiliary(filters, text='Clear selection', command=lambda: selection(clear_all=True)).grid(row=1, column=0, sticky='ew')
     def reload_catalog():
         if busy: return
         if permit_discard():
             clear(); background(backend.discover, loaded, 'Refreshing package catalog...')
-    auxiliary(browser, text='Refresh catalog', command=reload_catalog).pack(fill='x')
-    cpu_button = ttk.Button(pages['Performance'], text='Use available CPUs', command=lambda: (inherits['jobs'].set(False), variables['jobs'].set(str(available_cpus()))))
-    cpu_button.grid(row=40, column=0, sticky='w')
+    auxiliary(filters, text='Refresh catalog', command=reload_catalog).grid(row=1, column=1, sticky='ew')
+    holder.pack(fill='both', expand=True)
+    cpu_limit = available_cpus()
+    cpu_button = ttk.Button(pages['Performance'], text=f'Set {cpu_limit} jobs',
+                            command=lambda: (inherits['jobs'].set(False), variables['jobs'].set(str(cpu_limit))))
+    cpu_button.grid(row=3, column=1, sticky='e')
     app.bind('<Control-f>', lambda event: search.focus_set())
     app.protocol('WM_DELETE_WINDOW', lambda: app.destroy() if not busy and permit_discard() else None)
-    app.manager = dict(table=table, variables=variables, inherits=inherits, tabs=tabs, pages=pages, review=review, stage=stage, back=back, clear=clear, commit=commit, controller=controller, query=query, navigation=navigation, workspace_vars=workspace_vars, operation=operation, error=error, hint=hint)
+    app.manager = dict(table=table, variables=variables, inherits=inherits, tabs=tabs, pages=pages, review=review, stage=stage, back=back, clear=clear, commit=commit, controller=controller, query=query, navigation=navigation, workspace_vars=workspace_vars, count=count, preview=preview, output=output, operation=operation, error=error, hint=hint)
     controls()
     def destroyed(event):
         if event.widget is app:
@@ -1077,8 +1130,39 @@ def gui(backend):
     app.mainloop()
 
 def available_cpus():
-    try: return max(1, len(os.sched_getaffinity(0)))
-    except (AttributeError, OSError): return max(1, (getattr(os, 'process_cpu_count', os.cpu_count)() or 1))
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+    # Match Direct's Linux policy, including tighter ancestor limits.
+    root = Path('/sys/fs/cgroup')
+    limits = {(root, True)}
+    try:
+        for line in Path('/proc/self/cgroup').read_text().splitlines():
+            _, controllers, path = line.split(':', 2)
+            if controllers and 'cpu' not in controllers.split(','):
+                continue
+            base = root if not controllers else root / ('cpu' if (root / 'cpu').is_dir() else 'cpu,cpuacct')
+            if path.startswith('/') and '..' not in Path(path).parts:
+                directory = base
+                limits.add((directory, not controllers))
+                for part in Path(path.lstrip('/')).parts:
+                    directory /= part
+                    limits.add((directory, not controllers))
+    except (OSError, ValueError):
+        pass
+    for directory, unified in limits:
+        try:
+            if unified:
+                quota, period = (directory / 'cpu.max').read_text().split()
+            else:
+                quota = (directory / 'cpu.cfs_quota_us').read_text()
+                period = (directory / 'cpu.cfs_period_us').read_text()
+            if quota != 'max' and int(quota) > 0 and int(period) > 0:
+                available = min(available, math.ceil(int(quota) / int(period)))
+        except (OSError, ValueError):
+            pass
+    return max(1, available)
 
 
 def tui(backend):
@@ -1096,19 +1180,30 @@ def tui(backend):
             screen.refresh()
             return executor.submit(function).result()
         information = work(backend.discover)
+        def wrapped(text, width):
+            for line in text.splitlines():
+                yield from textwrap.wrap(line, max(1, width-1), drop_whitespace=False) or ['']
+
         def ask(prompt):
             screen.clear()
-            screen.addstr(0, 0, prompt[:max(1, screen.getmaxyx()[1]-1)])
+            h, w = screen.getmaxyx()
+            lines = list(wrapped(prompt, w))[:max(0, h-1)]
+            for row, line in enumerate(lines):
+                screen.addstr(row, 0, line)
             curses.echo()
             try:
-                return screen.getstr(1, 0).decode()
+                return screen.getstr(len(lines), 0).decode()
             finally:
                 curses.noecho()
         def pager(text):
-            lines, offset = text.splitlines(), 0
+            offset, width = 0, None
             while True:
                 screen.erase()
                 h, w = screen.getmaxyx()
+                if width != w:
+                    width = w
+                    lines = list(wrapped(text, w))
+                    offset = min(offset, max(0, len(lines)-1))
                 for n, line in enumerate(lines[offset:offset+max(1,h-2)]):
                     screen.addnstr(n, 0, line, max(1,w-1))
                 screen.addnstr(h-1, 0, 'Up/Down scroll; Enter returns', max(1,w-1))
@@ -1124,12 +1219,17 @@ def tui(backend):
             index = max(0, min(index, len(visible)-1))
             screen.erase()
             height, width = screen.getmaxyx()
-            lines = ['Openmktr: arrows navigate; space selects; / search; f filter; c configure; a adopt; d disable', 'w workspace setup; x workspace maintenance; r review; s save; z discard; q quit; R refresh; ? help']
-            for p in visible[max(0, index-height+5):index+height-4]:
-                lines.append(('> ' if visible[index] == p else '  ') + ('[x] ' if p in selected else '[ ] ') + p + ' [' + information[p]['state'] + ']')
-            lines.append(message)
-            for n, line in enumerate(lines[:height-1]):
+            keys = ['Openmktr: arrows move  Space select  / search  f filter  c configure  a adopt',
+                    'd disable w setup x caches r review s save z discard R reload ? help q quit']
+            header = list(wrapped('\n'.join(keys), width))[:max(0, height-2)]
+            room = max(1, height-len(header)-1)
+            start = max(0, index-room+1)
+            for n, line in enumerate(header):
                 screen.addnstr(n, 0, line, max(1, width-1))
+            for n, p in enumerate(visible[start:start+room]):
+                line = ('> ' if visible[index] == p else '  ') + ('[x] ' if p in selected else '[ ] ') + p + ' [' + information[p]['state'] + ']'
+                screen.addnstr(len(header)+n, 0, line, max(1, width-1))
+            screen.addnstr(height-1, 0, message, max(1, width-1))
             key = screen.getch()
             try:
                 if key == curses.KEY_DOWN: index += 1
@@ -1144,9 +1244,17 @@ def tui(backend):
                     values = {}
                     if action in ('configure', 'adopt'):
                         initial = controller.initial_settings(sorted(selected), information)
-                        for name, (default, kind, help_text) in OPTIONS.items():
+                        order = ['mode', 'jobs', 'load', 'strict', 'graph', 'recursive_cache',
+                                 'enabled_graph_optimizations', 'disabled_graph_optimizations',
+                                 'build_stats', 'regen_debug', 'workspace', 'root']
+                        for name in order:
+                            _, kind, help_text = OPTIONS[name]
                             current = initial[name] if initial[name] is not None else '<mixed>'
-                            value = ask(f'{name}: {help_text} ({kind}; current {current}; Enter keeps; inherit clears jobs/load; jobs=cpus uses available CPUs)')
+                            extra = ' Type inherit to clear.' if name in ('jobs', 'load') else ''
+                            if name == 'jobs': extra += ' Type cpus for available CPUs.'
+                            if current == '':
+                                current = 'inherited' if name in ('jobs', 'load') else 'none'
+                            value = ask(f'{name}: {kind} (current {current}, Enter keeps).{extra}\n{help_text}')
                             if value == 'cpus' and name == 'jobs': value = str(available_cpus())
                             if value:
                                 values[name] = option_value(name, value)
@@ -1158,6 +1266,8 @@ def tui(backend):
                     if action in ('status', 'pack', 'unpack'):
                         request['name'] = ask('Workspace name:')
                         request['profile'] = ask('Profile (empty = current):')
+                    if action in ('gc', 'list', 'storage'):
+                        request['name'] = ask('Workspace name (Enter for all)')
                     if action in ('pack', 'gc'): request['compression'] = ask('Compression: xz or zstd') or 'xz'
                     if action in ('gc', 'prune'): request['idle_seconds'] = ask('Idle seconds (default 3600):') or 3600
                     if action == 'prune':
@@ -1175,7 +1285,7 @@ def tui(backend):
                     controller.reviewed = True
                 elif key in (ord('s'), ord('R')):
                     if key == ord('s'):
-                        if not controller.reviewed: raise RuntimeError('Press r to review before saving')
+                        if not controller.pending or not controller.reviewed: raise RuntimeError('Press r to review before saving')
                         work(controller.save)
                         message = 'Saved.'
                     else:
@@ -1188,7 +1298,9 @@ def tui(backend):
                     previous_filter = None
                 elif key == ord('?'): pager('\n'.join(k + ': ' + v[2] for k, v in OPTIONS.items()))
                 elif key == ord('z'):
-                    if ask('Discard pending edits? type yes:') == 'yes': controller.pending = None
+                    if ask('Discard pending edits? type yes:') == 'yes':
+                        controller.pending = None
+                        message = 'Discarded.'
                 elif key == ord('q'):
                     if not controller.pending or ask('Discard pending edits? type yes:') == 'yes': return
             except (RuntimeError, ValueError, OSError) as error:
@@ -1217,6 +1329,8 @@ def main():
     parser.add_argument('--compression', choices=('xz', 'zstd'), default='xz')
     parser.add_argument('--idle-seconds', type=float, default=3600)
     args = parser.parse_args()
+    if args.dry_run and args.action == 'workspaces' and args.workspace_action in ('pack', 'unpack', 'gc'):
+        parser.error('--dry-run cannot preview workspace changes. Use list, status or storage to inspect the cache.')
     if args.action == 'trial' and (not args.source or len(args.packages) != 1 or args.dry_run):
         parser.error('trial requires one package and --source, and runs builds on a disposable copy')
     if args.action != 'trial' and (args.source or args.phase):

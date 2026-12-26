@@ -1,5 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
-// Normalize requested goals using the same paths as rule declarations.
+// Limit remake diagnostics to unresolved required inputs on large depfile
+// trees. Require recipe evidence, validate parser inputs and distinguish query
+// errors. Normalize requested goals using the same paths as rule declarations.
 // Keep the original command-line values for recursion after local overrides.
 // Supply implicit tool variables and carry multiline assignments to children.
 // Trace Direct and managed Ninja builds without modifying generator identity.
@@ -259,7 +261,10 @@ static pid_t StartBuildChild(char** args,
       _exit(status);
     }
     execvp(args[0], args);
-    PERROR("execute build subprocess");
+    PERROR(
+        "cannot run Ninja executable '%s'. Check ninja --version "
+        "(1.13.2+) or use omktr TARGET for Direct mode",
+        args[0]);
   }
   // The child may reach exec before the parent; either side can establish the
   // same group. Signals target the whole build, including parse-time shells.
@@ -471,6 +476,7 @@ static int HandleBuild(int argc, char** argv) {
     PERROR("read existing build graph");
   }
 
+  CheckManagedOutputs();
   InstallBuildSignals("build");
 
   int status;
@@ -788,9 +794,7 @@ int HandleIntermediateCurrent(const char* output,
       std::string expected, successful;
       if (!ReadNinjaRecipeState(state->second, &expected))
         return false;
-      // As in the ordinary recipe guard, a prebuilt tree can be current
-      // before its first successful receipt. Only an absent receipt permits
-      // timestamp-only adoption. Reject unreadable or changed records.
+      // Intermediate proofs follow the same adoption policy as normal edges.
       const std::string receipt =
           NinjaRecipeStateOwner(state->second) + ".success";
       struct stat st;
@@ -798,7 +802,7 @@ int HandleIntermediateCurrent(const char* output,
         if (!ReadNinjaRecipeState(receipt, &successful) ||
             expected != successful)
           return false;
-      } else if (errno != ENOENT) {
+      } else if (errno != ENOENT || !AdoptsCurrentOutput(expected)) {
         return false;
       }
     }
@@ -1306,6 +1310,7 @@ static int Run(char** argv,
       ERROR("Invalid Makefile restart counter");
     unsetenv("OMKTR_FORCE_RESTART");
   }
+  g_flags.restarted_after_remake = restarts != 0;
   const bool restarted = g_flags.always_make && restarts;
   if (g_flags.generate_ninja && !g_flags.pinned_recipe_dispatch &&
       !g_flags.explain &&
@@ -1458,6 +1463,7 @@ static int Run(char** argv,
     UpdateMakeFlags(&ev, command_line_overrides);
 
     ev.in_toplevel_makefile();
+    std::vector<const char*> missing_makefiles;
 
     {
       ScopedFrame eval_frame(ev.Enter(FrameType::PHASE, "*parse*", Loc()));
@@ -1479,6 +1485,8 @@ static int Run(char** argv,
             strcmp(makefile, "-") == 0
                 ? MakefileCacheManager::Get().ReadStdinMakefile()
                 : MakefileCacheManager::Get().ReadMakefile(makefile);
+        if (!mk.Exists())
+          missing_makefiles.push_back(makefile);
         EvalMakefile(mk, &ev);
       }
     }
@@ -1493,7 +1501,40 @@ static int Run(char** argv,
                err->msg.c_str());
     }
 
+    // Track only missing required names. Compiler -MP depfiles can declare
+    // thousands of empty header rules unrelated to Makefile remaking.
+    std::unordered_set<std::string_view> unresolved;
+    for (const char* path : missing_makefiles)
+      unresolved.insert(TrimLeadingCurdir(path));
+    for (const auto& include : ev.missing_includes()) {
+      if (include.required)
+        unresolved.insert(TrimLeadingCurdir(include.filename));
+    }
+    // Report in input order after any generators have had a chance to run.
+    auto check_required_inputs = [&] {
+      if (unresolved.empty())
+        return;
+      for (const char* path : missing_makefiles)
+        if (unresolved.count(TrimLeadingCurdir(path)))
+          ERROR("*** Cannot read required Makefile '%s'.", path);
+      for (const auto& include : ev.missing_includes()) {
+        if (include.required &&
+            unresolved.count(TrimLeadingCurdir(include.filename)))
+          ERROR_LOC(include.loc, "*** Cannot read required include '%s'.",
+                    include.filename.c_str());
+      }
+    };
     if (g_flags.list_targets) {
+      // Target inventory does not run generators.
+      if (!unresolved.empty()) {
+        for (const Rule* rule : ev.rules()) {
+          for (Symbol output : rule->outputs)
+            unresolved.erase(TrimLeadingCurdir(output.str()));
+          if (unresolved.empty())
+            break;
+        }
+      }
+      check_required_inputs();
       PrintTargets(&ev);
       ev.Finish();
       return 0;
@@ -1538,11 +1579,17 @@ static int Run(char** argv,
       for (const Rule* rule : ev.rules()) {
         const bool empty =
             rule->inputs.empty() && rule->order_only_inputs.empty();
-        if (empty && rule->cmds.empty())
+        if (empty && rule->cmds.empty()) {
+          if (!unresolved.empty()) {
+            for (Symbol output : rule->outputs)
+              unresolved.erase(TrimLeadingCurdir(output.str()));
+          }
           continue;
+        }
         for (Symbol output : rule->outputs) {
           const auto name = TrimLeadingCurdir(output.str());
           if (empty && rule->is_double_colon) {
+            unresolved.erase(name);
             unconditional_outputs.insert(name);
           } else if (auto it = named.find(name); it != named.end()) {
             it->second = true;
@@ -1617,6 +1664,9 @@ static int Run(char** argv,
       for (const auto& include : include_nodes) {
         if (!include.second->has_rule)
           continue;
+        // Phony includes and empty declarations need not leave a file.
+        if (!unresolved.empty())
+          unresolved.erase(TrimLeadingCurdir(include.first.str()));
         // The next invocation must remake includes before it can establish
         // graph validity, even if the include itself has not changed yet.
         MakefileCacheManager::Get().RequireIncludeEvaluation();
@@ -1706,7 +1756,7 @@ static int Run(char** argv,
           g_flags.is_touch = touch_mode;
           if (include_result.failed && !g_flags.keep_going) {
             ev.Finish();
-            return 1;
+            return g_flags.is_question && !g_flags.explain ? 2 : 1;
           }
         }
 
@@ -1862,7 +1912,7 @@ static int Run(char** argv,
             g_flags.is_touch = touch_mode;
             if (deferred_result.failed && !g_flags.keep_going) {
               ev.Finish();
-              return 1;
+              return g_flags.is_question && !g_flags.explain ? 2 : 1;
             }
           }
           goto includes_done;
@@ -1924,6 +1974,7 @@ static int Run(char** argv,
     }
 
   includes_done:
+    check_required_inputs();
     if (g_flags.print_database)
       PrintTargets(&ev);
 
@@ -2210,7 +2261,10 @@ static int HandleRunNinja(const char* load,
       !jobserver.owned() && resources.lease < 0) {
     // The ordinary path needs no additional supervisor or process boundary.
     execvp(arguments.front(), arguments.data());
-    PERROR("exec Ninja failed");
+    PERROR(
+        "cannot run Ninja executable '%s'. Check ninja --version "
+        "(1.13.2+) or use omktr TARGET for Direct mode",
+        arguments.front());
   }
   return BuildSubprocess(arguments.data(), nullptr);
 }
@@ -2442,6 +2496,12 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       return WriteIfChanged(argc - 2, argv + 2);
     // Keep `omktr workspace` available as an ordinary Make target. The
     // frontend is selected only by an explicit workspace action or help.
+    if (argc >= 3 && !strcmp(argv[1], "workspace") && argv[2][0] != '-' &&
+        !strchr(argv[2], '=') && !IsWorkspaceAction(argv[2]))
+      fprintf(stderr,
+              "Treating workspace and %s as Make goals. For workspace "
+              "commands try omktr workspace --help.\n",
+              argv[2]);
     const bool compare = !strcmp(argv[1], "--compare");
     if (compare || (argc >= 3 && !strcmp(argv[1], "workspace") &&
                     IsWorkspaceAction(argv[2]))) {
@@ -2514,11 +2574,11 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
           ERROR(
               "invalid successful workspace recipe state; regenerate the "
               "workspace");
-        const bool changed = recorded && previous != recipe_state;
+        const bool changed = recorded ? previous != recipe_state
+                                      : !AdoptsCurrentOutput(recipe_state);
         if (guard_argc) {
           // Use the same checked manifest and timestamp semantics as the
-          // standalone guard. A changed recipe must always run. Adopt a
-          // current prebuilt file with a receipt on the first traversal.
+          // standalone guard. Only --adopt-current can trust an unknown output.
           const bool manifest =
               !strcmp(argv[7], "--internal-low-resolution-manifest-current");
           const bool low =
@@ -2685,7 +2745,10 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       std::none_of(
           g_flags.cl_vars.begin(), g_flags.cl_vars.end(),
           [](auto var) { return CommandLineVariableName(var) == "MAKEFILES"; }))
-    ERROR("*** No targets specified and no makefile found.");
+    ERROR("*** No targets specified and no makefile found.%s",
+          argc == 2 && !strcmp(argv[1], "workspace")
+              ? " Try omktr workspace --help for workspace commands."
+              : "");
 
   // This depends on command line flags.
   if (g_flags.use_find_emulator)
@@ -2724,7 +2787,8 @@ static int RunMain(int argc,
     return e.status;
   } catch (const std::exception& e) {
     fprintf(stderr, "%s\n", e.what());
-    return 1;
+    return g_flags.is_question && !g_flags.explain && !g_flags.list_targets ? 2
+                                                                            : 1;
   }
 }
 

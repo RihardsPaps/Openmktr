@@ -30,7 +30,7 @@ class RecipeExports(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def modes(self, source, before=None, environment=None, assignments=(),
-              unset_environment=()):
+              unset_environment=(), adopt=False):
         for name, options in MODES:
             with self.subTest(mode=name):
                 root = self.root / name
@@ -43,6 +43,8 @@ class RecipeExports(unittest.TestCase):
                 env.pop("MAKEOVERRIDES", None)
                 for variable in unset_environment:
                     env.pop(variable, None)
+                if adopt and not name.startswith("direct"):
+                    options = (*options, "--adopt-current")
                 command = [str(BINARY), *options, "-j4", *assignments, "all"]
 
                 def invoke(environment_update=None):
@@ -107,7 +109,7 @@ class RecipeExports(unittest.TestCase):
             (root / "input").touch()
             (root / "all").write_text("original")
 
-        for root, invoke in self.modes(source, before):
+        for root, invoke in self.modes(source, before, adopt=True):
             self.assertFalse((root / "counter").exists())
             invoke()
             self.assertFalse((root / "counter").exists())

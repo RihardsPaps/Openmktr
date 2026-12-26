@@ -121,12 +121,17 @@ incremental workspaces and idle compression. The tested toolchain versions and
 reference image digest are included in tools/dependencies.json and
 tools/chimera-packages.lock; see docs/dependencies.md for the upgrade policy.
 
-For an optional local installation, run sh install.sh "$HOME/.local" from
-the extracted directory. To keep versions side by side, choose
-sh install.sh --versioned "$HOME/.local" from the first install onward.
+Inside the extracted directory, run ./bin/omktr --version.
+For use without installation, run export PATH="$PWD/bin:$PATH" before changing
+directories. Run ninja --version before trying omktr build.
+
+For an optional local installation, choose one command from the first install.
+  sh install.sh "$HOME/.local"
+  sh install.sh --versioned "$HOME/.local"  # keep versions side by side
+Then run export PATH="$HOME/.local/bin:$PATH" and omktr --version.
 See docs/switching.md for switching and removal, docs/build-tools.md for
 editor integration, profiles and optional comparison with external GNU Make.
-Extract this archive, then run ./{prefix}/bin/omktr --version. Keep the accompanying
+Keep the accompanying
 LICENSE, NOTICE, LICENSES/, and docs/LICENSING.md when redistributing it.
 Fork contributions use MPL 2.0; upstream material retains Apache 2.0 terms.
 Corresponding source is available alongside this binary at:

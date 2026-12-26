@@ -376,6 +376,10 @@ class GenerationReader {
   std::string directory_, previous_, recipe_manifest_identity_;
   std::map<std::string, std::string> artifact_identities_;
 };
+
+// Validate the complete managed alias set before reuse or publication.
+void CheckManagedOutputs();
+
 class GenerationTransaction {
  public:
   GenerationTransaction();

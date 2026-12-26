@@ -1,4 +1,5 @@
 > FORK MODIFICATION NOTICE (2026)
+> Clarify first use, managed output protection and Ninja timestamp adoption.
 > Describe the PR checks and full validation on main.
 > Document build reliability, comparison, editor and workspace controls.
 > Documented GNU switch changes, the static archive and build inspection.
@@ -90,7 +91,15 @@ musl archives, and SHA-256 checksums for
 Binary archives include licenses, notices, and a link to their corresponding
 source. Choose the static archive for a standalone executable. The dynamically
 linked archive requires musl and the listed shared libraries. After checking
-the digest, extract the archive and run `sh install.sh "$HOME/.local"` inside it.
+the digest, extract the archive and enter its directory. Try
+`./bin/omktr --version` first. To use it for this shell session, run
+`export PATH="$PWD/bin:$PATH"` before changing directories.
+
+For a local installation, run `sh install.sh "$HOME/.local"`. To keep multiple
+versions, choose `sh install.sh --versioned "$HOME/.local"` from the first
+install. Add the commands to your path with `export PATH="$HOME/.local/bin:$PATH"`.
+Run `ninja --version` before using `omktr build` or the generated launcher.
+These workflows require Ninja 1.13.2 or newer.
 See [installation, editor integration and migration](docs/build-tools.md).
 Consult `README.txt` and `runtime-dependencies.txt` inside the archive.
 Other platforms remain best effort.
@@ -176,9 +185,11 @@ checks listed above.
 
 ## Try it in five steps
 
-After building `omktr`, start in the repository root and run the five steps
-below in the same POSIX shell. The example creates a disposable workspace so
-conversion cannot replace the repository's own build graph.
+Run the five steps below in the same POSIX shell. Start in the repository
+root after a source build. For an extracted archive, start inside the extracted
+directory and use `omktr_binary="$PWD/bin/omktr"` as the first line instead.
+After installation use `omktr_binary="$HOME/.local/bin/omktr"`. The temporary
+directory protects your project's own build graph.
 
 **1. Save the executable path and enter a temporary directory.**
 
@@ -209,15 +220,14 @@ cat hello.txt
 
 The file contains `hello from omktr`.
 
-**4. Remove the result and build it through Ninja.**
+**4. Keep the result and build it through Ninja.**
 
 ```sh
-rm hello.txt
 "$omktr_binary" build -j4 -f Makefile all
 cat hello.txt
 ```
 
-You get the same file through the generated graph.
+The first Ninja build runs the recipe and records which command produced the file.
 
 **5. Run the build command again.**
 
@@ -270,8 +280,9 @@ Standard-input Makefiles always regenerate. A failed generation stops the build.
 
 This mode writes its graph, environment script, launcher, and stamp into
 `.openmktr/` by default. `--ninja_dir DIR` overrides that directory; recipes
-still run in the build working directory. Existing unrelated graphs at the
-selected output path are refused. `-jN` controls Ninja and recursive job limits;
+still run in the build working directory. Use a dedicated graph directory.
+Managed generation refuses to replace unrelated graphs, scripts and regular
+stamp files. `-jN` controls Ninja and recursive job limits;
 `-n` requests a dry run and `-k` continues independent work after failures.
 Question, touch, syntax-only, empty-graph, and stamp-dump modes are rejected.
 Without an explicit `-j`, a valid inherited GNU-protocol FIFO lets Ninja control
@@ -285,6 +296,15 @@ Generation runs with the current invocation's environment before the launcher
 loads the recorded recipe environment. The generated launcher remains an
 execution-only tool; use `omktr build` for automatic validation. Avoid mixing
 concurrent legacy generation or standalone Ninja invocations with this mode.
+
+When switching from Direct, the first Ninja build normally rebuilds file
+outputs without a recorded successful recipe. This prevents a recent file
+built with different flags from looking current. For a trusted prebuilt tree
+that relies on timestamps, add `--adopt-current` to `omktr build` or `omktr --ninja`.
+Keep using the same option on subsequent calls. A recipe change still triggers
+a rebuild. Use separate build directories when alternating configurations or
+engines. If another tool overwrote outputs in an existing Ninja tree, use
+`omktr build -B` to refresh them.
 
 Advanced users can keep generation and execution as two separate steps. Before
 a Ninja build, rerun the same generation command, including its targets and
@@ -444,15 +464,16 @@ and [LLVM and U-Boot configuration examples](docs/incremental-generators.md).
 | `-t` | In Direct mode, update timestamps in place of running ordinary recipes. |
 | `--ninja` | Generate a Ninja graph, environment script, and launcher. |
 | `build` | First argument: validate or generate a graph in `.openmktr/`, then run Ninja. |
-| `--regen` | Check recorded inputs before reusing a generated graph. |
+| `--regen` | With `--ninja`, check recorded inputs before reusing a graph. Automatic in `omktr build`. |
+| `--adopt-current` | With `build` or `--ninja`, trust timestamps for existing files without a recorded recipe. |
 | `--recursive_cache` | Cache validated no-op decisions for eligible recursive children. |
-| `--regen_debug` | Enable diagnostics for regeneration checks. |
+| `--regen_debug` | Explain regeneration checks in `build` or `--ninja`. |
 | `--graph_optimizations=PROFILE` | Select `default` or turn off graph optimizations with `off`. |
 | `--enable_graph_optimization=FEATURE` | Enable one feature. Repeat for additional features. |
 | `--disable_graph_optimization=FEATURE` | Disable one optimization for controlled comparisons; repeatable. |
 | `--explain TARGET` or `--why TARGET` | Explain resolved rules and Make freshness without running recipes. |
 | `--strict-compat` | Reject known constructs whose behavior cannot be preserved in the selected mode. |
-| `--ninja_dir DIR` | Write generated files into the specified directory. |
+| `--ninja_dir DIR` | Choose the graph directory for `build` or `--ninja`. |
 | `--version` | Print a Make compatibility banner and the Openmktr source revision. |
 
 ### Identify the binary

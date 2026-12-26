@@ -175,7 +175,7 @@ pid_t fork(void) {
                         "out: " + " ".join(p.name for p in inputs) +
                         "\n\t@printf '%s' '" + value + "' > out\n")
                     result = subprocess.run(
-                        [str(BINARY), "build", "-j4", "out"], cwd=root,
+                        [str(BINARY), "build", "--adopt-current", "-j4", "out"], cwd=root,
                         capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(output.read_text(), expected)

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Remember which missing Makefiles require a diagnostic after remaking.
 // Retain directory eligibility when inferring the goal from a ./ rule.
 // Preserve append precedence and accept tabs between target variable modifiers.
 // End included rules at the boundary of their own makefile.
@@ -621,7 +622,7 @@ static std::string_view ParseRuleTargets(const Loc& loc,
                                          bool* grouped) {
   size_t pos = Rule::RuleColon(before_term);
   if (pos == std::string::npos) {
-    ERROR_LOC(loc, "*** missing separator.");
+    ERROR_LOC(loc, "*** missing separator. Start recipe lines with a tab.");
   }
   *grouped = pos && before_term[pos - 1] == '&';
   std::string_view targets_string = before_term.substr(0, pos - *grouped);
@@ -1199,7 +1200,8 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
       // -include.  The latter suppresses an error only when no rule can
       // produce the file; it must not suppress the remake itself.  This is
       // required for generated metadata such as FFmpeg's *.version files.
-      missing_includes_.push_back({std::string(pat), stmt->loc()});
+      missing_includes_.push_back(
+          {std::string(pat), stmt->loc(), stmt->should_exist});
       return;
     }
 

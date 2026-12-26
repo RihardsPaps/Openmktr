@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid reporting a no-op for questions, errors and timestamp updates.
 // Check newly visited source leaves before queuing an unchanged consumer.
 // Record ready, admission, recipe and dependency events for opt-in timelines.
 // Account for all files produced by grouped recipes and virtual timestamps.
@@ -1443,8 +1444,8 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
       pending.push_back(dep.second);
   }
   const char* kati_verbose = getenv("KATI_VERBOSE");
-  if (announce_noop && !executor.SawCommand() && !g_flags.explain &&
-      !g_flags.is_silent_mode &&
+  if (announce_noop && !executor.SawCommand() && !executor.Failed() &&
+      !g_flags.is_question && !g_flags.is_touch && !g_flags.is_silent_mode &&
       !(kati_verbose != nullptr && std::string_view(kati_verbose) == "1")) {
     for (auto const& root : roots) {
       printf("kati: Nothing to be done for `%s'.\n", root.first.c_str());

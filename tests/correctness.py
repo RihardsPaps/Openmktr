@@ -2531,7 +2531,7 @@ class BuildCorrectness(unittest.TestCase):
             "prepare:\n\t@printf 'ready' > marker\n"
         )
         (self.directory / "output").write_text("current")
-        self.direct("--ninja")
+        self.direct("--ninja", "--adopt-current")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "marker").read_text(), "ready")
         self.assertEqual((self.directory / "output").read_text(), "current")
@@ -2644,7 +2644,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "generated").write_text("current")
         os.utime(self.directory / "source", (100, 100))
         os.utime(self.directory / "generated", (200, 200))
-        self.direct("--ninja")
+        self.direct("--ninja", "--adopt-current")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "generated").read_text(), "current")
         os.utime(self.directory / "source", (300, 300))

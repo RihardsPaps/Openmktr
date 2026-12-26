@@ -102,7 +102,10 @@ class ReleasePackagingTest(unittest.TestCase):
             self.assertIn(f'/releases/download/{VERSION}/{self.source.name}', readme)
             self.assertIn('dynamically linked', readme)
             command_path = re.search(r'run \./(\S+) --version', readme).group(1)
-            self.assertEqual(archive.getmember(command_path), binary)
+            self.assertEqual(command_path, "bin/omktr")
+            self.assertEqual(archive.getmember(f"openmktr-{VERSION}/{command_path}"), binary)
+            self.assertIn('export PATH="$PWD/bin:$PATH"', readme)
+            self.assertIn('sh install.sh --versioned', readme)
         checksums = (self.output / 'SHA256SUMS').read_text().splitlines()
         self.assertEqual(len(checksums), 2)
         for line in checksums:

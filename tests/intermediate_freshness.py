@@ -15,12 +15,12 @@ BINARY = Path(os.environ.get(
 
 
 class IntermediateFreshness(unittest.TestCase):
-    def build(self, root, jobs, fail=False, ninja=False):
+    def build(self, root, jobs, fail=False, ninja=False, adopt=False):
         env = dict(os.environ)
         for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL"):
             env.pop(name, None)
         result = subprocess.run(
-            [str(BINARY)] + (["build"] if ninja else []) +
+            [str(BINARY)] + (["build"] if ninja else []) + (["--adopt-current"] if adopt else []) +
             ["-r", "-k", f"-j{jobs}", "all"], cwd=root, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
         self.assertEqual(result.returncode != 0, fail, result.stdout)
@@ -56,13 +56,13 @@ class IntermediateFreshness(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             self.prepare(root, "test -d $(@D)")
-            self.build(root, 8, ninja=True)
+            self.build(root, 8, ninja=True, adopt=True)
             self.assertEqual((root / "log").read_text(), "order\nall\n")
             self.assertEqual((root / "out/a_brk.c").read_text(), "current")
             makefile = root / "Makefile"
             makefile.write_text(makefile.read_text().replace(
                 "echo parent >> log; cp $< $@", "echo changed > $@"))
-            self.build(root, 8, ninja=True)
+            self.build(root, 8, ninja=True, adopt=True)
             self.assertEqual((root / "out/a_brk.c").read_text(), "changed\n")
             self.assertIn("intermediate\n", (root / "log").read_text())
 
@@ -77,11 +77,11 @@ class IntermediateFreshness(unittest.TestCase):
                           "echo intermediate >> log; $(call $(selected))"))
             for suffix in ("", "# regenerate\n"):
                 makefile.write_text(recipe + suffix)
-                self.build(root, 8, ninja=True)
+                self.build(root, 8, ninja=True, adopt=True)
                 self.assertEqual((root / "out/a_brk.c").read_text(), "current")
             makefile.write_text(recipe.replace("action = cp $< $@",
                                                "action = echo changed > $@"))
-            self.build(root, 8, ninja=True)
+            self.build(root, 8, ninja=True, adopt=True)
             self.assertEqual((root / "out/a_brk.c").read_text(), "changed\n")
 
     def test_literal_and_deferred_rules_share_inherited_scope(self):

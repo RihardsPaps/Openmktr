@@ -2198,8 +2198,14 @@ print(sys.argv[1])
         for _ in range(3):
             self.run_tool("build", "-j4")
             self.assertNotIn("subninja ", graph.read_text())
+
+        def stamps():
+            return [(self.root / f"pkg{i}/output").stat().st_mtime_ns for i in range(8)]
+
+        before_import = stamps()
         self.run_tool("build", "-j4")
         self.assertEqual(graph.read_text().count("subninja "), 8)
+        self.assertEqual(stamps(), before_import, "import reran a Direct submake recipe")
         other = self.root / "pkg0/output"
         before = other.stat().st_mtime_ns
         source.write_text("changed")
@@ -2211,6 +2217,18 @@ print(sys.argv[1])
         (source.parent / "output").unlink()
         self.run_tool("build", "-j4")
         self.assertEqual((source.parent / "output").read_text(), "new")
+
+    def test_forced_import_respects_adoption_policy(self):
+        graph = self._recursive_fanout(2)
+        out = self.root / "pkg0/output"
+        out.write_text("prebuilt")
+        args = ("build", "-j4", "--enable_graph_optimization=recursive")
+        self.run_tool(*args, "--adopt-current")
+        self.assertEqual(graph.read_text().count("subninja "), 2)
+        self.assertEqual(out.read_text(), "prebuilt")
+        self.run_tool(*args)
+        self.assertEqual(graph.read_text().count("subninja "), 2)
+        self.assertEqual(out.read_text(), "ok:1:pkg0")
 
     def test_default_recursive_import_requires_repeated_same_generation(self):
         graph = self._recursive_fanout()
