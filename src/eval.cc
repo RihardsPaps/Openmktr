@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain directory eligibility when inferring the goal from a ./ rule.
 // Preserve append precedence and accept tabs between target variable modifiers.
 // End included rules at the boundary of their own makefile.
 // Choose goals during evaluation and load ordered MAKEFILES before normal
@@ -615,6 +616,7 @@ static std::string_view ParseRuleTargets(const Loc& loc,
                                          const std::string_view& before_term,
                                          const Rule* previous,
                                          std::vector<Symbol>* targets,
+                                         size_t* current_dir_index,
                                          bool* is_pattern_rule,
                                          bool* grouped) {
   size_t pos = Rule::RuleColon(before_term);
@@ -638,6 +640,11 @@ static std::string_view ParseRuleTargets(const Loc& loc,
     } else {
       targets->push_back(Intern(RulePath(word, &scratch)));
     }
+    // "./" and "." share one graph node, but only the former contains
+    // a slash for default-goal selection. Preserve its position in the rule.
+    if (targets->back().str() == "." && word.size() > 1 &&
+        *current_dir_index == std::string_view::npos)
+      *current_dir_index = i;
     if (Rule::IsPatternRule(targets->back().str())) {
       ++pattern_rule_count;
     }
@@ -875,9 +882,11 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   }
 
   std::vector<Symbol> targets;
+  size_t current_dir_index = std::string_view::npos;
   bool is_pattern_rule, grouped;
-  std::string_view after_targets = ParseRuleTargets(
-      loc_, before_term, previous, &targets, &is_pattern_rule, &grouped);
+  std::string_view after_targets =
+      ParseRuleTargets(loc_, before_term, previous, &targets,
+                       &current_dir_index, &is_pattern_rule, &grouped);
 
   // Comments were removed by the parser. A hash still present here came
   // from an escaped character or a variable and belongs to the path.
@@ -984,7 +993,7 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   if (!is_bootstrap_ &&
       (seeking_goal_ ||
        (!rule->outputs.empty() && rule->outputs[0].str() == ".SUFFIXES")))
-    ConsiderDefaultGoal(*rule);
+    ConsiderDefaultGoal(*rule, current_dir_index);
   rules_.push_back(rule);
   last_rule_ = rule;
   if (incremental_->RecordingStatement())
@@ -994,8 +1003,10 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
 // Make exposes the inferred goal while it reads subsequent declarations.
 // Keep it in the ordinary variable table so an explicit reset resumes the
 // search at the next eligible declaration, including one in an included file.
-void Evaluator::ConsiderDefaultGoal(const Rule& rule) {
-  for (Symbol output : rule.outputs) {
+void Evaluator::ConsiderDefaultGoal(const Rule& rule,
+                                    size_t current_dir_index) {
+  for (size_t i = 0; i < rule.outputs.size(); ++i) {
+    Symbol output = rule.outputs[i];
     const std::string_view name(output.str());
     if (name == ".SUFFIXES") {
       if (rule.inputs.empty())
@@ -1005,7 +1016,8 @@ void Evaluator::ConsiderDefaultGoal(const Rule& rule) {
                               rule.inputs.end());
     }
     if (preloading_ || !seeking_goal_ || name.empty() ||
-        (name.front() == '.' && name.find('/') == name.npos) ||
+        (name.front() == '.' && i != current_dir_index &&
+         name.find('/') == name.npos) ||
         Rule::IsPatternRule(name))
       continue;
     // A user may register suffixes without a leading dot.

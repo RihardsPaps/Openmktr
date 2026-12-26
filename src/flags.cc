@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep goal spellings intact until rule path normalization at interning.
 // Expose opt-in Perfetto build timeline output.
 // Parse inspection policies and familiar trace and timestamp options.
 // Normalize shell and immediate command-line assignments.
@@ -835,7 +836,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
           last_replacement[name] = cl_vars.size();
         cl_vars.push_back(arg);
       } else {
-        goals.push_back(TrimLeadingCurdir(arg));
+        goals.push_back(arg);
       }
       continue;
     }

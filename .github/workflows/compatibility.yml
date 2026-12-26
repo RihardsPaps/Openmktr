@@ -10,6 +10,21 @@ permissions:
   contents: read
 
 jobs:
+  kbuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare the Chimera source image
+        run: docker build --target source --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} -t openmktr-kbuild .
+      - name: Build, update and clean an external Linux module
+        run: |
+          docker run --rm openmktr-kbuild sh -ec '
+            apk add --no-cache linux-stable-devel pahole
+            ninja -j4 omktr
+            python validation/compatibility/kbuild.py --llvm /lib/modules/*/build
+          '
+
   environments:
     runs-on: ubuntu-latest
     timeout-minutes: 120

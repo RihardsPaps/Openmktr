@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve the position of a directory spelling during goal selection.
 // Expose the active rule when resuming a partially evaluated makefile.
 // Record private scope semantics for graph reuse admission.
 // Share bounded word indexes across repeated reads of simple variables.
@@ -367,7 +368,7 @@ class Evaluator {
                bool is_override,
                bool* needs_assign);
   void DoInclude(const std::string& fname);
-  void ConsiderDefaultGoal(const Rule& rule);
+  void ConsiderDefaultGoal(const Rule& rule, size_t current_dir_index);
 
   bool IsTraced(Symbol& name) const;
   void TraceVariableLookup(const char* operation, Symbol& name, Var* var);
