@@ -36,6 +36,12 @@ fi
 
 if [ "${OMKTR_PORTAGE_MODE:-direct}" = ninja ] &&
    [ "${EBUILD_PHASE:-}" = compile ]; then
+  # Portage prepares a package tree before compilation. Honor distributed
+  # files such as aclocal.m4 without requiring maintainer-only tools.
+  # Retained workspaces can contain outputs from an earlier configuration.
+  if [ -z "${OMKTR_WORKSPACE_BUILD:-}" ] && [ -z "${OMKTR_WORKSPACE_ROOT:-}" ]; then
+    set -- --adopt-current "$@"
+  fi
   exec "$MAKE" --ninja "$@"
 fi
 exec "$MAKE" "$@"
