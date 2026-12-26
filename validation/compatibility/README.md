@@ -57,6 +57,33 @@ test logs, raw benchmark JSON for each environment, and GNU comparison evidence.
 Timings are observations rather than pass/fail thresholds; compare baseline
 and candidate on the same host and toolchain before drawing conclusions.
 
+## External Linux module
+
+The separate Kbuild job installs Chimera's `linux-stable-devel` and `pahole`
+in a disposable container. It uses Clang and the packaged kernel build tree,
+independent of the runner's kernel. It never installs or loads a module.
+To repeat the job locally, run
+
+```sh
+docker build --target source -t openmktr-kbuild .
+docker run --rm openmktr-kbuild sh -ec '
+  apk add --no-cache linux-stable-devel pahole
+  ninja -j4 omktr
+  python validation/compatibility/kbuild.py --llvm
+'
+```
+
+The script automatically selects a kernel build tree only when it finds
+exactly one under `/lib/modules`. To select a prepared Linux 6.13 or later tree, run
+`python3 validation/compatibility/kbuild.py /path/to/kernel/build` with
+`--omktr /path/to/omktr` if needed. Add `--llvm` for an LLVM kernel.
+Each mode runs with `-j1` and `-j4` in fresh module directories using `M=`.
+Direct execution uses `-C`. Managed and standalone Ninja use Kbuild's `-f`
+entry point so their working files stay outside the headers. The test checks
+`modules.order`, a linked `smoke.ko`, unchanged object and module timestamps
+on a second invocation, an updated module description after a source edit,
+and removal of generated files by `clean`.
+
 ## Opt-in Portage integration
 
 Both environments run the portable `tests/portage.py` and

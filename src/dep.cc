@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resolve explicit default goals using the same paths as rule declarations.
 // Resolve each double-colon rule with its own implicit recipe and inputs.
 // Keep deferred and mixed prerequisites in declaration order.
 // Restore private target bindings before walking prerequisite scopes.
@@ -1486,7 +1487,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       const std::string default_goal = default_var->Eval(ev_);
       // Inferred goals contain the actual filename. Only split the value
       // when it does not directly name a declared target.
-      const Symbol declared = Intern(TrimLeadingCurdir(default_goal));
+      const Symbol declared = Intern(GoalPath(default_goal));
       if (rules_.count(declared)) {
         first_rule_ = declared;
       } else {
@@ -1494,7 +1495,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         if (goals.size() > 1 && require_default)
           ERROR("*** .DEFAULT_GOAL contains more than one target.");
         if (goals.size() == 1)
-          first_rule_ = Intern(TrimLeadingCurdir(goals[0]));
+          first_rule_ = Intern(GoalPath(goals[0]));
       }
     }
   }

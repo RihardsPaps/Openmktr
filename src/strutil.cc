@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Recognize directory goals even with repeated separators.
 // Normalize shell output in a single bounded pass over the retained text.
 // Scan long words, rule prefixes and makefile lines in bounded batches.
 // Share single-pattern filtering with filter-out.
@@ -456,6 +457,14 @@ std::string_view RulePath(std::string_view word,
   return *scratch;
 }
 
+std::string GoalPath(std::string_view word) {
+  std::string scratch;
+  const auto path = RulePath(word, &scratch);
+  // A parent component can cancel the entire path (e.g. "obj/..").
+  // Retain the requested name so the goal is still addressable.
+  return std::string(path.empty() ? TrimLeadingCurdir(word) : path);
+}
+
 bool IsCurrentDirectoryPath(std::string_view s) {
   if (s.empty())
     return false;
@@ -467,7 +476,8 @@ bool IsCurrentDirectoryPath(std::string_view s) {
       return true;
     if (s[i] != '/')
       return false;
-    ++i;
+    while (i < s.size() && s[i] == '/')
+      ++i;
   }
   return true;
 }

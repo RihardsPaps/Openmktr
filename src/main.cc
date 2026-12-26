@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Normalize requested goals using the same paths as rule declarations.
 // Keep the original command-line values for recursion after local overrides.
 // Supply implicit tool variables and carry multiline assignments to children.
 // Trace Direct and managed Ninja builds without modifying generator identity.
@@ -938,7 +939,7 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
   for (Symbol target : targets) {
     if (!goals.empty())
       goals += ' ';
-    goals += TrimLeadingCurdir(target.str());
+    goals += target.str();
   }
   bootstrap += "MAKECMDGOALS?=" + goals + "\n";
   bootstrap += StringPrintf("MAKELEVEL:=%d\n", g_flags.make_level);
@@ -1378,7 +1379,7 @@ static int Run(char** argv,
   auto& targets = g_flags.targets;
   targets.reserve(goals.size());
   for (auto goal : goals)
-    targets.push_back(Intern(goal));
+    targets.push_back(Intern(GoalPath(goal)));
   std::vector<std::string_view>().swap(goals);
   std::vector<Stmt*> bootstrap_asts;
   ReadBootstrapMakefile(targets, &bootstrap_asts);

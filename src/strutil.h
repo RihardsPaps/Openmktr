@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share goal path handling between execution and target inspection.
 // Support single-pattern exclusion without constructing a pattern list.
 // Expose single-pattern filtering with a literal prefix search.
 // Borrow already normalized rule targets and prerequisite names.
@@ -150,6 +151,7 @@ void NormalizeMakePath(std::string* o);
 std::string_view RulePath(std::string_view word,
                           std::string* scratch,
                           bool deferred = false);
+std::string GoalPath(std::string_view word);
 bool IsCurrentDirectoryPath(std::string_view s);
 void AbsPath(std::string_view s, std::string* o);
 

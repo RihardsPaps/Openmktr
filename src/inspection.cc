@@ -737,7 +737,7 @@ void PrintTargets(Evaluator* ev) {
     bool phony = false;
   };
   std::map<std::string, Entry> entries;
-  std::string goal = ev->EvalVar(Intern(".DEFAULT_GOAL"));
+  const std::string goal = GoalPath(ev->EvalVar(Intern(".DEFAULT_GOAL")));
   for (const auto* rule : ev->rules()) {
     if (rule->is_suffix_rule ||
         (rule->loc.filename &&

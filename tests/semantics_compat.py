@@ -31,7 +31,7 @@ class MakeSemantics(unittest.TestCase):
                     # subTest would otherwise swallow close() and yield again.
                     return
 
-    def invoke(self, *args, launch=True, cwd=None, fail=False, **extra):
+    def invoke(self, *args, launch=True, cwd=None, fail=False, jobs=4, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MAKE", "KATI_", "OMKTR_"))} | extra
         env = {k: v for k, v in env.items() if v is not None}
@@ -43,7 +43,7 @@ class MakeSemantics(unittest.TestCase):
 
         result = run([BINARY, *self.mode, *args], self.root)
         if self.mode == MODES[2] and launch and not fail:
-            run(["sh", "./ninja.sh", "-j4"], cwd or self.root)
+            run(["sh", "./ninja.sh", f"-j{jobs}"], cwd or self.root)
         return result
 
     def test_extra_prerequisite_alone_invalidates_existing_output(self):
@@ -333,6 +333,55 @@ class MakeSemantics(unittest.TestCase):
             self.invoke()
             self.assertEqual((root / "selected").read_text(), "first:.dir/ok\n")
             self.assertFalse((root / "wrong").exists())
+
+    def test_kbuild_directory_goal(self):
+        for root in self.cases(
+                "obj := .\n"
+                ".hidden:\n\t@touch wrong\n"
+                "$(obj)/:\n"
+                "early := $(.DEFAULT_GOAL)\n"
+                "include other.mk\n"
+                "$(obj)/: modules.order\n"
+                ".: extra\n"
+                "modules.order extra:\n"
+                "\t@echo '$(early):$(.DEFAULT_GOAL):$(MAKECMDGOALS)' > $@\n"
+                ".PHONY: $(obj)/ modules.order extra other .hidden\n",
+                {"other.mk": "other:\n\t@touch wrong\n"}):
+            for jobs in (1, 4):
+                for args in ((), ("-rR",), (".",), ("./",), ("././",), (".//",)):
+                    with self.subTest(jobs=jobs, args=args):
+                        self.invoke(f"-j{jobs}", *args, jobs=jobs)
+                        expected = "" if args in ((), ("-rR",)) else "."
+                        self.assertFalse((root / "wrong").exists())
+                        for name in ("modules.order", "extra"):
+                            self.assertEqual((root / name).read_text(), f".:.:{expected}\n")
+                            (root / name).unlink()
+
+    def test_directory_goal_order(self):
+        for root in self.cases(
+                ". .hidden .dir/ ./ other:\n"
+                "\t@echo '$@' > selected\n"
+                ".PHONY: . .hidden .dir/ other\n"):
+            self.invoke()
+            self.assertEqual((root / "selected").read_text(), ".dir/\n")
+
+    def test_normalized_directory_goals(self):
+        for spelling, goal in ((".", "."), ("./", "."), ("./obj/./sub/", "obj/sub/")):
+            for root in self.cases(
+                    f".DEFAULT_GOAL := {spelling}\n"
+                    "other:\n\t@touch wrong\n"
+                    f"{goal}: first\n"
+                    "\t@echo '$@:$^' > selected\n"
+                    f"{spelling}: second\n"
+                    f".PHONY: {goal} first second other\n"):
+                listing = self.invoke("--targets", "--json", launch=False)
+                self.assertEqual([x["name"] for x in json.loads(listing.stdout)["targets"]
+                                  if x["default"]], [goal])
+                for args in ((), (spelling,), (goal,)):
+                    self.invoke(*args)
+                    self.assertEqual((root / "selected").read_text(), f"{goal}:first second\n")
+                    (root / "selected").unlink()
+                    self.assertFalse((root / "wrong").exists())
 
     def test_shell_assignment_and_immediate_forms(self):
         for root in self.cases(
