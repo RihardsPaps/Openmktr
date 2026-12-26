@@ -7,9 +7,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
-#if defined(__linux__)
-#include <sys/inotify.h>
-#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -51,6 +48,8 @@ constexpr const char* kCache = ".openmktr/graph";
 constexpr std::string_view kGraphHeader = "OMKTR_NOOP1\n";
 constexpr std::string_view kCommandHeader = "OMKTR_RECIPE1\n";
 constexpr const char* kCommandDir = ".openmktr/commands";
+constexpr const char* kCommandCount = ".openmktr/command-count";
+constexpr std::string_view kCountHeader = "OMKTR_COMMAND_COUNT1\n";
 
 bool Directory(const char* path, bool create) {
   if (create && mkdir(path, 0700) && errno != EEXIST)
@@ -208,25 +207,26 @@ bool SafeFile(const Makefile& file,
 }
 
 // Publication is optional. Never truncate an existing record on a failed write.
-void Publish(const char* path,
+bool Publish(const char* path,
              const std::string& data,
              std::string_view magic) {
   struct stat st;
   if (lstat(path, &st) == 0) {
     if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
         !Owned(AT_FDCWD, path, magic))
-      return;
+      return false;
   } else if (errno != ENOENT) {
-    return;
+    return false;
   }
   char temporary[] = ".openmktr/.publish-XXXXXX";
   int fd = mkstemp(temporary);
   if (fd < 0)
-    return;
+    return false;
   const bool written = WriteGraphBytes(fd, data);
-  if (close(fd) == 0 && written)
-    rename(temporary, path);
+  if (close(fd) == 0 && written && rename(temporary, path) == 0)
+    return true;
   unlink(temporary);
+  return false;
 }
 
 struct Usage {
@@ -237,7 +237,7 @@ struct Usage {
 Usage VisitCommands(bool clear, bool inventory = true) {
   Usage usage;
   if (!Directory(kCommandDir, false))
-    return usage;
+    return {0, 0, !inventory};
   DIR* directory = opendir(kCommandDir);
   if (!directory)
     return {0, 0, true};
@@ -293,6 +293,9 @@ int ManageCache(bool clear) {
     return 2;
   }
   Usage usage = VisitCommands(clear);
+  if (clear && RecordFile(kCommandCount) &&
+      Owned(AT_FDCWD, kCommandCount, kCountHeader) && unlink(kCommandCount))
+    usage.failed = true;
   struct stat st;
   if (RecordFile(kCache) && Owned(AT_FDCWD, kCache, kGraphHeader) &&
       !lstat(kCache, &st)) {
@@ -317,50 +320,45 @@ bool ReadCommandRecord(std::string_view target, std::string* result) {
                                  result);
 }
 
-// Called with the commands directory locked. A scan per new output would
-// make a clean build quadratic. Count incoming names from all writers
-// between scans. Without a usable watch, scan under the same lock.
-bool CommandSlotAvailable() {
-#if defined(__linux__)
-  static ScopedFd events(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
-  static int watched = -1;
-  static size_t count = 0;
-  const int current =
-      inotify_add_watch(events.get(), kCommandDir,
-                        IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM |
-                            IN_ONLYDIR | IN_DONT_FOLLOW);
-  if (current >= 0 && current == watched) {
-    // A replacement can overcount, so recheck when we reach the limit.
-    // Lost events and deletions also force a scan.
-    alignas(inotify_event) char buffer[4096];
-    ssize_t length;
-    bool changed = false;
-    while ((length = read(events.get(), buffer, sizeof(buffer))) > 0) {
-      changed = true;
-      for (ssize_t offset = 0; offset < length;) {
-        const auto* event =
-            reinterpret_cast<const inotify_event*>(buffer + offset);
-        if (event->wd != current || !(event->mask & (IN_CREATE | IN_MOVED_TO)))
-          count = kMaxCommands;
-        else
-          ++count;
-        offset += sizeof(*event) + event->len;
-      }
-    }
-    if (length < 0 && errno == EAGAIN) {
-      if (changed && count < kMaxCommands)
-        return true;
-      if (!changed && count >= kMaxCommands)
-        return false;
-    }
+bool ReadCommandCount(uint32_t* count) {
+  ScopedFd fd(
+      open(kCommandCount, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  char bytes[kCountHeader.size() + 8];
+  struct stat st;
+  if (fd.get() < 0 || fstat(fd.get(), &st) || !S_ISREG(st.st_mode) ||
+      st.st_uid != geteuid() || st.st_size != sizeof(bytes) ||
+      read(fd.get(), bytes, sizeof(bytes)) != sizeof(bytes))
+    return false;
+  std::string_view data(bytes, sizeof(bytes));
+  if (!HasPrefix(data, kCountHeader))
+    return false;
+  data.remove_prefix(kCountHeader.size());
+  uint32_t check;
+  return GetInt(&data, count) && GetInt(&data, &check) && check == ~*count;
+}
+
+// The commands directory lock spans reservation and publication. Recount
+// once per process, then share reservations with concurrent writers. Reserve
+// first so a crash can only overcount until the next invocation's scan.
+bool ReserveCommandSlot() {
+  static bool initialized = false;
+  uint32_t count;
+  if (!initialized || !ReadCommandCount(&count)) {
+    const Usage usage = VisitCommands(false, false);
+    if (usage.failed)
+      return false;
+    count = std::min(usage.entries, kMaxCommands);
+  } else if (count >= kMaxCommands) {
+    return false;
   }
-  watched = current;
-#endif
-  const Usage usage = VisitCommands(false, false);
-#if defined(__linux__)
-  count = usage.failed ? kMaxCommands : usage.entries;
-#endif
-  return !usage.failed && usage.entries < kMaxCommands;
+  const bool available = count < kMaxCommands;
+  if (available)
+    ++count;
+  std::string next(kCountHeader);
+  PutInt(&next, count);
+  PutInt(&next, ~count);
+  initialized = Publish(kCommandCount, next, kCountHeader);
+  return initialized && available;
 }
 
 void WriteCommandRecord(std::string_view target, const std::string& data) {
@@ -379,7 +377,7 @@ void WriteCommandRecord(std::string_view target, const std::string& data) {
       open(kCommandDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
   if (dir.get() < 0 || flock(dir.get(), LOCK_EX))
     return;
-  if (!RecordFile(path.c_str()) && !CommandSlotAvailable())
+  if (!RecordFile(path.c_str()) && !ReserveCommandSlot())
     return;
   Publish(path.c_str(), data, kCommandHeader);
 }

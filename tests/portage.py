@@ -242,6 +242,8 @@ class PortageWrapper(unittest.TestCase):
                 for phase in ('configure', 'compile', 'test', 'install'):
                     self.assertEqual((work / (phase + '-phase')).read_text(), phase)
                 self.assertEqual((work / 'build.ninja').read_text(), 'unrelated graph\n')
+                # Testing and installation must preserve the selected compile layout.
+                self.assertEqual((work / '.openmktr/ninja').exists(), mode == 'ninja')
                 failure = run(['sh', str(self.wrapper), 'fail'], 'compile', success=False)
                 self.assertIn('intentional Portage fixture failure',
                               failure.stdout + failure.stderr)

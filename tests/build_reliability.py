@@ -883,9 +883,33 @@ class Reliability(unittest.TestCase):
         self.assertEqual(len(os.listdir(folder)), 65536)
         self.assertTrue((self.root / "last.o").is_file())
         self.run_tool(BIN, "-q", "last.o", status=1)
+        counter = folder.parent / "command-count"
+        at_limit = counter.read_bytes()
         self.run_tool(BIN, "-B", "first.o")
         self.run_tool(BIN, "-q", "first.o")
+        self.assertEqual(counter.read_bytes(), at_limit)
         self.assertEqual(len(os.listdir(folder)), 65536)
+        # A subsequent invocation repairs stale accounting from a real scan.
+        (folder / "v1-0").unlink()
+        self.run_tool(BIN, "last.o")
+        self.run_tool(BIN, "-q", "last.o")
+        self.assertEqual(len(os.listdir(folder)), 65536)
+        self.run_tool(BIN, "--cache-clear")
+        self.assertFalse(counter.exists())
+        self.assertFalse(os.listdir(folder))
+
+    def test_command_counter_preserves_unrelated_files(self):
+        self.fixture("unit.o: unit.c\n\t@clang -c $< -o $@\n")
+        self.put("unit.c", "int x;\n")
+        path = self.put(".openmktr/command-count", "unrelated")
+        for link in (False, True):
+            if link:
+                path.rename(self.root / "user-file")
+                path.symlink_to("../user-file")
+            self.run_tool(BIN, "-B")
+            self.run_tool(BIN, "--cache-clear")
+            self.assertEqual(path.is_symlink(), link)
+            self.assertEqual(path.read_text(), "unrelated")
 
     def test_cache_refuses_symlinked_directory(self):
         self.fixture("out: in\n\t@cp in out\n")
