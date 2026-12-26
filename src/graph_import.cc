@@ -986,6 +986,11 @@ static int GenerateImportedGraphAttempt(
     std::vector<std::string> arguments = argv;
     arguments.push_back("--ninja");
     arguments.push_back("--regen");
+    // Adaptive import replaces ordinary Direct submakes. Preserve their
+    // timestamp semantics on transition so enabling the optimization does
+    // not rerun every child recipe. Forced imports follow the caller's mode.
+    if (g_flags.adopt_current || g_flags.AdaptiveRecursiveImport())
+      arguments.push_back("--adopt-current");
     for (const auto& feature : g_flags.enabled_graph_optimizations)
       arguments.push_back("--enable_graph_optimization=" + feature);
     if (g_flags.use_ninja_phony_output)

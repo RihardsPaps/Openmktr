@@ -9,6 +9,13 @@
 #include <string_view>
 #include <vector>
 
+// The first field contains the target. An empty field before the shell
+// explicitly permits timestamp adoption. A shell path is never empty.
+inline bool AdoptsCurrentOutput(std::string_view state) {
+  const auto end = state.find('\0');
+  return end != state.npos && end + 1 < state.size() && state[end + 1] == '\0';
+}
+
 struct RecipePackProof {
   std::string path, identity;
 };

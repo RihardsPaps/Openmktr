@@ -46,6 +46,19 @@ def wide(tree, count):
         timestamp(tree / name, 1600000005)
 
 
+def wide_stamps(tree, count):
+    return [(tree / f"o{i}").stat().st_mtime_ns for i in range(count)]
+
+
+def depfiles(tree, count):
+    # Empty header rules like those emitted by Clang -MP.
+    (tree / "Makefile").write_text("all: result\nresult: input\n\t@cp $< $@\n"
+                                  "-include missing.d deps.mk\n")
+    (tree / "deps.mk").write_text("".join(f"header{i}.h:\n" for i in range(count)))
+    timestamp(tree / "input", 1600000000)
+    timestamp(tree / "result", 1600000005)
+
+
 def recursive(tree):
     dirs = [f"part{i}" for i in range(32)]
     names = " ".join(dirs)
@@ -84,6 +97,8 @@ def objects(tree):
 
 def benchmark(args):
     binaries = {"baseline": args.baseline.resolve(), "candidate": args.binary.resolve()}
+    supports_adoption = {k: b"--adopt-current" in subprocess.check_output(
+        [v, "--help"], stderr=subprocess.STDOUT) for k, v in binaries.items()}
     report = {"binaries": {label: digest(path) for label, path in binaries.items()},
               "jobs": args.jobs, "width": args.width, "samples_ms": {}, "profiles": {}}
     samples = report["samples_ms"]
@@ -91,13 +106,13 @@ def benchmark(args):
         commands = {k: [str(v), *(["build"] if mode == "managed" else []),
                         f"-j{args.jobs}", "all"] for k, v in binaries.items()}
 
-        def pair(test, paths, index):
+        def pair(test, paths, index, invocations=commands):
             times = {}
             order = list(commands)
             if index % 2:
                 order.reverse()
             for label in order:
-                times[label] = run(commands[label], paths[label])[0]
+                times[label] = run(invocations[label], paths[label])[0]
             if index >= 0:
                 samples.setdefault(mode + "/" + test, []).append(times)
             return times
@@ -109,13 +124,44 @@ def benchmark(args):
                 factory(tree, *options)
             return paths
 
+        if mode == "direct":
+            with tempfile.TemporaryDirectory() as root:
+                paths = setup(root, depfiles, 6 * args.width)
+                for i in range(-2, args.repeats):
+                    pair("depfile-current", paths, i)
+                for tree in paths.values():
+                    assert (tree / "result").stat().st_mtime == 1600000005
+        else:
+            # Older versions trust timestamps by default. Keep testing that
+            # contract explicitly on binaries supporting --adopt-current.
+            with tempfile.TemporaryDirectory() as root:
+                paths = setup(root, wide, args.width)
+                trusted = {k: cmd + (["--adopt-current"] if supports_adoption[k] else [])
+                           for k, cmd in commands.items()}
+                pair("wide-trusted", paths, 0, trusted)
+                for tree in paths.values():
+                    assert all(t == 1600000005_000_000_000 for t in wide_stamps(tree, args.width))
+
         with tempfile.TemporaryDirectory() as root:
             paths = setup(root, wide, args.width)
+            # Files supplied by the fixture have no prior recipe records.
+            # Report first contact separately from warm no-op invocations.
+            # Keep the timestamp checks for every subsequent invocation.
+            pair("wide-initial", paths, 0)
+            initial = {}
+            for label, tree in paths.items():
+                initial[label] = wide_stamps(tree, args.width)
+                changed = sum(t != 1600000005_000_000_000 for t in initial[label])
+                report["profiles"][mode + "/" + label] = {"initial_rewrites": changed}
+                expect_rebuild = mode == "managed" and supports_adoption[label]
+                assert changed == (args.width if expect_rebuild else 0), (mode, label, changed)
+                for n in range(args.width):
+                    assert (tree / f"o{n}").read_bytes() == b"old\n"
             for i in range(-2, args.repeats):
                 pair("wide-current", paths, i)
             for label, tree in paths.items():
-                assert all(p.stat().st_mtime == 1600000005 for p in tree.glob("o[0-9]*"))
-                profile = report["profiles"].setdefault(mode + "/" + label, {})
+                assert wide_stamps(tree, args.width) == initial[label], (mode, label)
+                profile = report["profiles"][mode + "/" + label]
                 profile["current"] = run([*commands[label], "--profile"], tree)[1]
                 if mode == "managed":
                     graph = ".openmktr/build.ninja"
@@ -133,9 +179,8 @@ def benchmark(args):
                 pair("wide-edited", paths, i + 1)
                 for tree in paths.values():
                     assert (tree / "o0").read_text() == f"{i}\n"
-            for tree in paths.values():
-                assert all((tree / f"o{i}").stat().st_mtime == 1600000005
-                           for i in range(1, args.width))
+            for label, tree in paths.items():
+                assert wide_stamps(tree, args.width)[1:] == initial[label][1:], (mode, label)
 
         for i in range(-1, args.repeats):
             with tempfile.TemporaryDirectory() as root:

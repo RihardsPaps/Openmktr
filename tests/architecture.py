@@ -265,7 +265,7 @@ class Architecture(unittest.TestCase):
                             for name in ("high", "low", "output", "force"):
                                 (self.root / name).write_text("old")
                             if mode == "legacy":
-                                self.run_tool("--ninja", "all")
+                                self.run_tool("--ninja", "--adopt-current", "all")
                             for _ in range(2):
                                 (self.root / "output").write_text("old")
                                 base = 1_700_000_000_000_000_000
@@ -276,7 +276,7 @@ class Architecture(unittest.TestCase):
                                     subprocess.run(["sh", "ninja.sh", *args], cwd=self.root,
                                                    check=True, capture_output=True, timeout=20)
                                 else:
-                                    self.run_tool(*(["build"] if mode == "build" else []), *args)
+                                    self.run_tool(*(["build", "--adopt-current"] if mode == "build" else []), *args)
                                 self.assertEqual((self.root / "output").read_text(), expected)
         self.root = root
 

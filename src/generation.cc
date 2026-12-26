@@ -3164,6 +3164,39 @@ GenerationReader::~GenerationReader() {
   if (descriptor_ >= 0)
     close(descriptor_);
 }
+
+static void CheckManagedAliases(const std::vector<std::string>& artifacts) {
+  const auto directory = OutputDirectory() + "/";
+  const auto current =
+      fs::absolute(Root()).lexically_normal().string() + "/current/";
+  // A graph can be absent even when an unrelated env.sh or launcher is
+  // present. Check the entire public set before replacing the first alias.
+  for (const auto& name : artifacts) {
+    if (!PublicArtifact(name))
+      continue;
+    const std::string path = directory + name;
+    // The common case on repeat builds needs only one readlink per alias.
+    if (PointsTo(path, current + name))
+      continue;
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0) {
+      if (errno == ENOENT)
+        continue;
+      PERROR("inspect generation output %s", path.c_str());
+    }
+    // Hidden cache aliases can repair nonregular cache misses.
+    if (!S_ISREG(st.st_mode) && name[0] == '.')
+      continue;
+    ERROR("refusing to overwrite unrelated generation output: %s",
+          path.c_str());
+  }
+}
+
+void CheckManagedOutputs() {
+  if (g_flags.pinned_recipe_dispatch)
+    CheckManagedAliases(Artifacts());
+}
+
 GenerationTransaction::GenerationTransaction() {
   auto& state = SessionService<GenerationState>();
   if (state.publication_phase)
@@ -3543,6 +3576,8 @@ void GenerationTransaction::Commit() {
   AppendGraphString(emission.empty() ? "generation-v1" : "generation-v2",
                     &manifest);
   const auto artifacts = Artifacts(inline_recipe_authority_);
+  if (g_flags.pinned_recipe_dispatch)
+    CheckManagedAliases(artifacts);
   constexpr size_t required = 4;
   std::vector<size_t> sync;
   sync.reserve(std::size(kBundleNames));

@@ -38,7 +38,7 @@ class GeneratedRecipeReads(unittest.TestCase):
 
             def build(word, expected):
                 makefile.write_text("WORD = " + word + "\n" + rule)
-                run = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                run = subprocess.run([str(BINARY), "build", "--adopt-current", "-j4", "all"],
                                      cwd=root, capture_output=True, text=True,
                                      timeout=20)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -1143,7 +1143,7 @@ else:
                 "all: result\nresult: seed\n\t@printf '%s' '" +
                 "x" * 8000 + "' > $@\n")
             for invocation in range(2):
-                result = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+                result = subprocess.run([str(BINARY), "build", "--adopt-current", "all"], cwd=root,
                                         capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0,
                                  result.stdout + result.stderr)
@@ -1152,7 +1152,7 @@ else:
                     self.assertIn("no work to do", result.stdout)
             time.sleep(0.01)
             (root / "seed").write_text("changed")
-            result = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+            result = subprocess.run([str(BINARY), "build", "--adopt-current", "all"], cwd=root,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((root / "result").read_text(), "x" * 8000)
@@ -1170,7 +1170,7 @@ else:
                 (root / "Makefile").write_text(
                     "all: result\nresult: seed " + " ".join(names) + "\n"
                     "\t@printf '%s' '$(shell cat seed)' > $@\n")
-                command = [str(BINARY), "build",
+                command = [str(BINARY), "build", "--adopt-current",
                            *graph_flags(profile), "all"]
                 for invocation in range(2):
                     result = subprocess.run(command, cwd=root,

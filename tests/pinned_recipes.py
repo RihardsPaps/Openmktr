@@ -149,13 +149,13 @@ class PinnedRecipes(unittest.TestCase):
             with self.subTest(flags=flags):
                 (self.root / "Makefile").write_text(
                     "all: output\noutput: | input\n\t@printf new > output\n")
-                self.run_tool("build", *flags, "all")
+                self.run_tool("build", "--adopt-current", *flags, "all")
                 self.assertEqual(output.read_text(), "existing")
                 raw = self.command(".openmktr/build.ninja")
                 self.assertIn("--internal-low-resolution-up-to-date", raw)
                 (self.root / "Makefile").write_text(
                     "all: output\noutput: | input\n\t@printf changed > output\n")
-                self.run_tool("build", *flags, "all")
+                self.run_tool("build", "--adopt-current", *flags, "all")
                 self.assertEqual(output.read_text(), "changed")
                 shutil.rmtree(self.root / ".openmktr")
                 output.write_text("existing")

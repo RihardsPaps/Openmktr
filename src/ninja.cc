@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Encode explicit timestamp adoption in the recipe identity.
 // Keep carriage returns in exported assignments out of Ninja syntax.
 // Preserve literal pipes in build paths through Ninja variable expansion.
 // Exclude private global values from launcher exports.
@@ -2947,6 +2948,10 @@ class NinjaGenerator {
         // Filename hashes only select storage; collisions can cause extra
         // rebuilds across graph reordering, never identity equality.
         std::string identity = "OMKTR_RECIPE1\n" + node->output.str();
+        // Directory markers and VPATH providers are aliases of existing
+        // filesystem objects, not ordinary generated file outputs.
+        if (g_flags.adopt_current || directory_output || vpath_output)
+          identity += '\0';
         std::string command_identity = cmd_buf;
         if (!commands.front().runtime_sidecar.empty()) {
           command_identity = kati_binary_;
@@ -2960,6 +2965,22 @@ class NinjaGenerator {
               command_identity}) {
           identity += '\0';
           identity += part;
+        }
+        // Include remaking may already have executed this exact dynamic
+        // recipe before the evaluator restarted. Preserve that successful
+        // observation instead of running the bootstrap tool a second time.
+        if (g_flags.restarted_after_remake &&
+            !commands.front().runtime_sidecar.empty() &&
+            !Exists(recipe_state + ".success")) {
+          const std::string bootstrap =
+              std::string(g_flags.ninja_dir ? g_flags.ninja_dir : ".") +
+              "/.kati_bootstrap-" + GraphDigest(node->output.str()) +
+              ".success";
+          std::string receipt;
+          if (ReadNinjaRecipeState(bootstrap, &receipt) &&
+              receipt == "OMKTR_RECIPE1\n" + node->output.str() + '\0' +
+                             commands.front().runtime_identity)
+            WriteNinjaRecipeState(recipe_state + ".success", identity);
         }
         recipe_state = EmissionPublish(recipe_state, identity, true);
         if (intermediate_proof_nodes_.count(node))
@@ -3136,10 +3157,8 @@ class NinjaGenerator {
         cmd_buf = local_current + "; then :; el" + current + "; then " +
                   materialize + "; else " + cmd_buf + "; fi";
       }
-      // Ninja has no build-log entry for files that predate a newly emitted
-      // graph, and runs their recipes even when make would find them current.
-      // OpenSSL's configdata.pm recipe deliberately fails after reconfiguring,
-      // so the first Ninja run must honor the ordinary timestamp fast path.
+      // A prebuilt output can use the timestamp fast path only by request.
+      // Some configured trees rely on this (e.g. OpenSSL's configdata.pm).
       // Phony and validation prerequisites retain their usual Ninja behavior.
       const bool has_phony_input = std::any_of(
           node->deps.begin(), node->deps.end(),
@@ -5920,6 +5939,11 @@ bool RetainedAggregateEmissionCurrent(
   if (!HasPrefix(identity, marker))
     return false;
   identity.remove_prefix(marker.size());
+  if (g_flags.adopt_current) {
+    if (identity.empty() || identity.front() != '\0')
+      return false;
+    identity.remove_prefix(1);
+  }
   auto field = [&](std::string_view* out) {
     const size_t end = identity.find('\0');
     if (end == identity.npos)

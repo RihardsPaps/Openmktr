@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track deliberate adoption of existing Ninja outputs.
 // Track optional build timing independently of graph identity.
 // Control developer reports, completeness policy and command tracking.
 // Keep ordered directory and evaluation options and share feature reporting.
@@ -97,6 +98,8 @@ struct Flags {
   bool is_dry_run;
   bool ignore_errors = false;
   bool always_make = false;
+  bool adopt_current = false;
+  bool restarted_after_remake = false;
   bool no_builtin_variables = false;
   bool print_directory = false;
   bool print_database = false;

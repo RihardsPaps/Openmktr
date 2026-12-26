@@ -28,7 +28,11 @@ case ${OMKTR_PORTAGE_BUILD_STATS:-0} in
   0) ;; 1) set -- --kati_stats "$@" ;; *) exit 2 ;;
 esac
 case ${OMKTR_PORTAGE_REGEN_DEBUG:-0} in
-  0) ;; 1) set -- --regen_debug "$@" ;; *) exit 2 ;;
+  0) ;;
+  1) if [ "${OMKTR_PORTAGE_MODE:-direct}" = ninja ] && [ "${EBUILD_PHASE:-}" = compile ]; then
+       set -- --regen_debug "$@"
+     fi ;;
+  *) exit 2 ;;
 esac
 # Prepend exclusions first so they take precedence over manager opt-ins.
 for action in disable enable; do
