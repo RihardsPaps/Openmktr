@@ -19,6 +19,8 @@ import textwrap
 BEGIN = '# BEGIN openmktr-manager\n'
 END = '# END openmktr-manager\n'
 PREFIX = 'openmktr-manager-'
+ADAPTER = '/usr/libexec/openmktr/omktr-portage'
+PREVIOUS_ADAPTER = '/usr/bin/omktr-portage'
 OPTIONS = {
     'build_stats': (False, 'boolean', 'Print build timing and optimization statistics; may increase log output.'),
     'regen_debug': (False, 'boolean', 'Explain Ninja regeneration decisions; useful for diagnosing repeated builds.'),
@@ -62,15 +64,27 @@ def option_value(name, value):
 
 
 def environment(values):
-    v = settings(values)
-    lines = [f'export MAKE="/usr/libexec/openmktr/omktr-portage"', f'export OMKTR_PORTAGE_MODE="{v["mode"]}"',
-             f'export OMKTR_PORTAGE_STRICT_COMPAT="{int(v["strict"])}"']
+    return _render_environment(settings(values))
+
+
+def _render_environment(v):
+    # Render retired exports only when verifying an existing file.
+    previous = 'graph' in v
+    lines = [f'export MAKE="{PREVIOUS_ADAPTER if previous else ADAPTER}"',
+             f'export OMKTR_PORTAGE_MODE="{v["mode"]}"']
+    if previous:
+        lines += [f'export OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS="{v["graph"]}"',
+                  f'export OMKTR_PORTAGE_RECURSIVE_CACHE="{int(v["recursive_cache"])}"']
+    lines.append(f'export OMKTR_PORTAGE_STRICT_COMPAT="{int(v["strict"])}"')
     flags = (' -j' + str(v['jobs']) if v['jobs'] else '') + (' -l' + str(v['load']) if v['load'] else '')
     if flags:
         lines.append('MAKEOPTS="${MAKEOPTS}' + flags + '"')
     if v['workspace']:
         lines += ['export OMKTR_WORKSPACE_ROOT=' + shlex.quote(v['root']),
                   'export EXTRA_ECONF="${EXTRA_ECONF} --enable-dependency-tracking"']
+    if previous:
+        lines += [f'export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS="{v["enabled_graph_optimizations"]}"',
+                  f'export OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS="{v["disabled_graph_optimizations"]}"']
     lines += [f'export OMKTR_PORTAGE_BUILD_STATS="{int(v["build_stats"])}"',
               f'export OMKTR_PORTAGE_REGEN_DEBUG="{int(v["regen_debug"])}"']
     return '# SPDX-License-Identifier: MPL-2.0\n# settings: ' + json.dumps(v, sort_keys=True) + '\n' + '\n'.join(lines) + '\n'
@@ -80,8 +94,26 @@ def managed_settings(text):
     stored = json.loads(text.split('# settings: ', 1)[1].splitlines()[0])
     if not isinstance(stored, dict):
         raise ValueError('invalid settings')
+    if 'graph' in stored:
+        # Accept only complete, canonical files from the preceding manager.
+        optional = {'recursive', 'monitor', 'depfiles', 'statement_replay', 'pinned_recipes'}
+        defaults = {'evaluation', 'includes', 'compact', 'pattern_index', 'resolution'}
+        features = {'enabled_graph_optimizations': optional,
+                    'disabled_graph_optimizations': optional | defaults}
+        if (stored.keys() != OPTIONS.keys() | features.keys() | {'graph', 'recursive_cache'}
+                or stored['graph'] not in ('default', 'off') or type(stored['recursive_cache']) is not bool):
+            raise ValueError('invalid previous settings')
+        for key, allowed in features.items():
+            value = stored[key]
+            if not isinstance(value, str):
+                raise ValueError('invalid previous feature list')
+            names = value.split(',') if value else []
+            if names != sorted(set(names)) or set(names) - allowed:
+                raise ValueError('invalid previous feature list')
+        values = settings({key: stored[key] for key in OPTIONS})
+        return values, text == _render_environment(stored)
     values = settings(stored)
-    return values, text == environment(values)
+    return values, text == _render_environment(values)
 
 
 class Portage:
@@ -249,10 +281,11 @@ class Backend:
                 if name not in ('openmktr-direct', 'openmktr-ninja'):
                     raise RuntimeError('custom environment cannot be adopted: ' + name)
                 mode = name.split('-')[-1]
-                expected = f'export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="{mode}"\n'
+                expected = {f'export MAKE="{adapter}"\nexport OMKTR_PORTAGE_MODE="{mode}"\n'
+                            for adapter in (ADAPTER, PREVIOUS_ADAPTER)}
                 text = self.read(Path('env') / name)
                 clean = '\n'.join(x for x in text.splitlines() if x.strip() and not x.lstrip().startswith('#')) + '\n'
-                if clean != expected:
+                if clean not in expected:
                     raise RuntimeError('custom environment cannot be adopted: ' + name)
                 modes.add(mode)
         if len(modes) > 1:

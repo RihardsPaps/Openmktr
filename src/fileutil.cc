@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track writes through symbolic links during failed recipe cleanup.
 // Retain negative resolver probes for Direct graph reuse.
 // Read bounded recipe records without allocating a separate stdio stream.
 // Share metadata probes with implicit-rule projection validation.
@@ -537,8 +538,10 @@ double GetTimestamp(const char* filename) {
 }
 
 std::string GetOutputStamp(std::string_view path) {
+  // Match Make's freshness check. Observe the regular file a recipe writes
+  // through a symlink, but unlink only the target name on failure.
   struct stat st;
-  if (lstat(std::string(path).c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+  if (stat(std::string(path).c_str(), &st) != 0 || !S_ISREG(st.st_mode))
     return "missing";
 #if defined(__APPLE__)
   const auto mtime = st.st_mtimespec;

@@ -220,6 +220,8 @@ class PortageWrapper(unittest.TestCase):
                 run(['sh', './configure'], 'configure')
                 compile()
                 run(['python3', 'worker.py', 'verify', 'parallel'], 'compile')
+                if mode == 'direct':
+                    self.assertTrue(any((work / '.openmktr/commands').glob('v1-*')))
                 before = (work / 'fixture').stat().st_mtime_ns
                 compile('-j1')
                 run(['python3', 'worker.py', 'verify', 'serial'], 'compile')
@@ -240,6 +242,7 @@ class PortageWrapper(unittest.TestCase):
                 for phase in ('configure', 'compile', 'test', 'install'):
                     self.assertEqual((work / (phase + '-phase')).read_text(), phase)
                 self.assertEqual((work / 'build.ninja').read_text(), 'unrelated graph\n')
+                # Testing and installation must preserve the selected compile layout.
                 self.assertEqual((work / '.openmktr/ninja').exists(), mode == 'ninja')
                 failure = run(['sh', str(self.wrapper), 'fail'], 'compile', success=False)
                 self.assertIn('intentional Portage fixture failure',

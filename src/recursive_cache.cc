@@ -48,6 +48,8 @@ constexpr const char* kCache = ".openmktr/graph";
 constexpr std::string_view kGraphHeader = "OMKTR_NOOP1\n";
 constexpr std::string_view kCommandHeader = "OMKTR_RECIPE1\n";
 constexpr const char* kCommandDir = ".openmktr/commands";
+constexpr const char* kCommandCount = ".openmktr/command-count";
+constexpr std::string_view kCountHeader = "OMKTR_COMMAND_COUNT1\n";
 
 bool Directory(const char* path, bool create) {
   if (create && mkdir(path, 0700) && errno != EEXIST)
@@ -205,25 +207,26 @@ bool SafeFile(const Makefile& file,
 }
 
 // Publication is optional. Never truncate an existing record on a failed write.
-void Publish(const char* path,
+bool Publish(const char* path,
              const std::string& data,
              std::string_view magic) {
   struct stat st;
   if (lstat(path, &st) == 0) {
     if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
         !Owned(AT_FDCWD, path, magic))
-      return;
+      return false;
   } else if (errno != ENOENT) {
-    return;
+    return false;
   }
   char temporary[] = ".openmktr/.publish-XXXXXX";
   int fd = mkstemp(temporary);
   if (fd < 0)
-    return;
+    return false;
   const bool written = WriteGraphBytes(fd, data);
-  if (close(fd) == 0 && written)
-    rename(temporary, path);
+  if (close(fd) == 0 && written && rename(temporary, path) == 0)
+    return true;
   unlink(temporary);
+  return false;
 }
 
 struct Usage {
@@ -234,19 +237,31 @@ struct Usage {
 Usage VisitCommands(bool clear, bool inventory = true) {
   Usage usage;
   if (!Directory(kCommandDir, false))
-    return usage;
+    return {0, 0, !inventory};
   DIR* directory = opendir(kCommandDir);
   if (!directory)
     return {0, 0, true};
-  while (auto* entry = readdir(directory)) {
+  for (;;) {
+    errno = 0;
+    auto* entry = readdir(directory);
+    if (!entry) {
+      usage.failed |= errno != 0;
+      break;
+    }
     std::string_view name(entry->d_name);
     if (!HasPrefix(name, "v1-") || name.size() <= 3 ||
         name.find_first_not_of("0123456789", 3) != name.npos)
       continue;
+    // Count candidate names conservatively for admission. Inventory and
+    // removal still verify ownership and the signature of every record.
+    if (!inventory) {
+      ++usage.entries;
+      continue;
+    }
     struct stat st;
     if (fstatat(dirfd(directory), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) ||
         !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (inventory && !Owned(dirfd(directory), entry->d_name, kCommandHeader)))
+        !Owned(dirfd(directory), entry->d_name, kCommandHeader))
       continue;
     usage.entries++;
     usage.bytes += st.st_size;
@@ -278,6 +293,9 @@ int ManageCache(bool clear) {
     return 2;
   }
   Usage usage = VisitCommands(clear);
+  if (clear && RecordFile(kCommandCount) &&
+      Owned(AT_FDCWD, kCommandCount, kCountHeader) && unlink(kCommandCount))
+    usage.failed = true;
   struct stat st;
   if (RecordFile(kCache) && Owned(AT_FDCWD, kCache, kGraphHeader) &&
       !lstat(kCache, &st)) {
@@ -294,11 +312,53 @@ int ManageCache(bool clear) {
 
 namespace {
 constexpr size_t kMaxCommandRecord = 1024 * 1024;
+constexpr size_t kMaxCommands = 65536;
 bool ReadCommandRecord(std::string_view target, std::string* result) {
   if (!Directory(".openmktr", false) || !Directory(kCommandDir, false))
     return false;
   return ReadRecipeOutputReceipt(CommandFile(target), kMaxCommandRecord,
                                  result);
+}
+
+bool ReadCommandCount(uint32_t* count) {
+  ScopedFd fd(
+      open(kCommandCount, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  char bytes[kCountHeader.size() + 8];
+  struct stat st;
+  if (fd.get() < 0 || fstat(fd.get(), &st) || !S_ISREG(st.st_mode) ||
+      st.st_uid != geteuid() || st.st_size != sizeof(bytes) ||
+      read(fd.get(), bytes, sizeof(bytes)) != sizeof(bytes))
+    return false;
+  std::string_view data(bytes, sizeof(bytes));
+  if (!HasPrefix(data, kCountHeader))
+    return false;
+  data.remove_prefix(kCountHeader.size());
+  uint32_t check;
+  return GetInt(&data, count) && GetInt(&data, &check) && check == ~*count;
+}
+
+// The commands directory lock spans reservation and publication. Recount
+// once per process, then share reservations with concurrent writers. Reserve
+// first so a crash can only overcount until the next invocation's scan.
+bool ReserveCommandSlot() {
+  static bool initialized = false;
+  uint32_t count;
+  if (!initialized || !ReadCommandCount(&count)) {
+    const Usage usage = VisitCommands(false, false);
+    if (usage.failed)
+      return false;
+    count = std::min(usage.entries, kMaxCommands);
+  } else if (count >= kMaxCommands) {
+    return false;
+  }
+  const bool available = count < kMaxCommands;
+  if (available)
+    ++count;
+  std::string next(kCountHeader);
+  PutInt(&next, count);
+  PutInt(&next, ~count);
+  initialized = Publish(kCommandCount, next, kCountHeader);
+  return initialized && available;
 }
 
 void WriteCommandRecord(std::string_view target, const std::string& data) {
@@ -308,21 +368,17 @@ void WriteCommandRecord(std::string_view target, const std::string& data) {
       open(".openmktr", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
   if (root.get() < 0 || flock(root.get(), LOCK_SH | LOCK_NB))
     return;
-  // One small record per output. Stop admitting new entries at the budget.
-  static std::mutex mutex;
-  static size_t count = 0;
-  static bool initialized = false;
   const std::string path = CommandFile(target);
+  // The root lock excludes --cache-clear. Serialize new names separately
+  // so a recursive build never needs to upgrade its shared root lock.
+  static std::mutex mutex;
   std::lock_guard<std::mutex> guard(mutex);
-  if (!initialized) {
-    count = VisitCommands(false, false).entries;
-    initialized = true;
-  }
-  if (!RecordFile(path.c_str())) {
-    if (count >= 65536)
-      return;
-    ++count;
-  }
+  ScopedFd dir(
+      open(kCommandDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (dir.get() < 0 || flock(dir.get(), LOCK_EX))
+    return;
+  if (!RecordFile(path.c_str()) && !ReserveCommandSlot())
+    return;
   Publish(path.c_str(), data, kCommandHeader);
 }
 

@@ -39,11 +39,6 @@ src_compile() {
 	python3 worker.py verify serial || die
 	[[ $(./fixture) == 'marker=7 version=2' ]] || die "Stale compile output"
 	[[ $(cat build.ninja) == 'unrelated graph' ]] || die "Unrelated graph overwritten"
-	if [[ ${OMKTR_PORTAGE_MODE} == ninja ]]; then
-		[[ -f .openmktr/ninja/build.ninja ]] || die "Ninja compilation not selected"
-	else
-		[[ ! -e .openmktr ]] || die "Unexpected Ninja compilation"
-	fi
 	[[ ${OMKTR_FIXTURE_FAIL} != 1 ]] || emake fail
 }
 
