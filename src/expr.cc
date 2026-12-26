@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve carriage returns and backslash-newline pairs in argv values.
 // Allow immediate consumers to read literal text directly.
 // Borrow simple references once recording stops and report their revision.
 // Borrow direct references for immediate use outside incremental replay.
@@ -941,7 +942,7 @@ Value* ParseExprImpl(Loc* loc,
                      bool trim_right_space) {
   Loc list_loc = *loc;
 
-  if (!s.empty() && s.back() == '\r')
+  if (opt != ParseExprOpt::ARGV && !s.empty() && s.back() == '\r')
     s.remove_suffix(1);
 
   // Plain text dominates long assignments and the final argument of many
@@ -1040,7 +1041,8 @@ Value* ParseExprImpl(Loc* loc,
       }
     }
 
-    if (c == '\\' && i + 1 < s.size() && opt != ParseExprOpt::COMMAND) {
+    if (c == '\\' && i + 1 < s.size() && opt != ParseExprOpt::COMMAND &&
+        opt != ParseExprOpt::ARGV) {
       char n = s[i + 1];
       if (n == '\\') {
         i++;

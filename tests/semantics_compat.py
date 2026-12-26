@@ -34,6 +34,7 @@ class MakeSemantics(unittest.TestCase):
     def invoke(self, *args, launch=True, cwd=None, fail=False, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MAKE", "KATI_", "OMKTR_"))} | extra
+        env = {k: v for k, v in env.items() if v is not None}
 
         def run(cmd, path):
             p = subprocess.run(cmd, cwd=path, env=env, text=True, capture_output=True, timeout=20)
@@ -44,6 +45,111 @@ class MakeSemantics(unittest.TestCase):
         if self.mode == MODES[2] and launch and not fail:
             run(["sh", "./ninja.sh", "-j4"], cwd or self.root)
         return result
+
+    def test_extra_prerequisite_alone_invalidates_existing_output(self):
+        for root in self.cases(
+                ".PHONY: all\nall: output\n"
+                "output: .EXTRA_PREREQS := config\n"
+                "output: input\n"
+                "\t@echo '$<:$^:$+:$|:$?' >> actions\n"
+                "\t@cp $< $@\n", {"input": "payload", "config": "initial"}):
+            for name in ("input", "config"):
+                os.utime(root / name, (1, 1))
+            self.invoke()
+            first = "input:input:input::input\n"
+            self.assertEqual((root / "actions").read_text(), first)
+            os.utime(root / "output", (2, 2))
+            self.invoke()
+            self.assertEqual((root / "actions").read_text(), first)
+            os.utime(root / "config", (3, 3))
+            for _ in range(2):
+                self.invoke()
+                self.assertEqual((root / "actions").read_text(), first + "input:input:input::\n")
+            self.assertEqual((root / "output").read_text(), "payload")
+
+    def test_linker_default_and_precedence(self):
+        for root in self.cases(
+                ".PHONY: all\nall:\n"
+                "\t@printf '%s' '$(LD):$(origin LD)' > result\n"):
+            for flags, env, expected in (
+                    ((), None, "ld:default"), (("-r",), None, "ld:default"),
+                    (("-R",), None, ":undefined"), ((), "", ":environment"),
+                    ((), "cross-ld", "cross-ld:environment"),
+                    (("LD=ld.lld",), "cross-ld", "ld.lld:command line"),
+                    (("--eval=LD = local",), "cross-ld", "local:file"),
+                    (("--eval=LD += -r",), None, "ld -r:file")):
+                self.invoke(*flags, LD=env)
+                self.assertEqual((root / "result").read_text(), expected, flags)
+
+    def test_implicit_tool_variables_are_recursive_defaults(self):
+        for root in self.cases(
+                "CXX = my-cxx\nCXXFLAGS = -O1\nASFLAGS = -g\n"
+                "all:\n"
+                "\t@echo '$(AS):$(origin AS):$(origin COMPILE.cpp):$(origin LINK.cc)' > result\n"
+                "\t@echo '$(strip $(COMPILE.s)):$(strip $(COMPILE.cpp)):$(strip $(LINK.C))' >> result\n"):
+            self.invoke(AS=None, CPPFLAGS=None, LDFLAGS=None, TARGET_ARCH=None, TARGET_MACH=None)
+            self.assertEqual((root / "result").read_text(),
+                             "as:default:default:default\nas -g:my-cxx -O1 -c:my-cxx -O1\n")
+
+    def test_private_override_linker_append(self):
+        for modifiers in ("private override", "override\tprivate"):
+            for root in self.cases(
+                    f"all: {modifiers} LD += -u keep_me\n"
+                    "all: LD += ignored\n"
+                    "all: child plain\n"
+                    "plain: LD += ignored\n"
+                    "all child plain:\n\t@printf '%s' '$(LD):$(origin LD)' > $@\n"):
+                self.invoke("-j4", "LD=ld", "all")
+                self.assertEqual((root / "all").read_text(), "ld -u keep_me:override")
+                self.assertEqual((root / "child").read_text(), "ld:command line")
+                self.assertEqual((root / "plain").read_text(), "ld:command line")
+
+    def test_recursive_override_appends_once_to_original_command_line_value(self):
+        for root in self.cases(
+                "X = file\n"
+                "override X += extra\n"
+                ".PHONY: all child\n"
+                "all:\n"
+                "\t@echo '$(X):$(origin X):$(flavor X)' > parent\n"
+                "\t@$(MAKE) child\n"
+                "child:\n"
+                "\t@echo '$(X):$(origin X):$(flavor X)' > child\n"):
+            for assignment, flavor in (("X=cli", "recursive"), ("X:=cli", "simple")):
+                self.invoke(assignment, "all")
+                for name in ("parent", "child"):
+                    self.assertEqual((root / name).read_text(), f"cli extra:override:{flavor}\n")
+            self.invoke("--eval=MAKEOVERRIDES =", "X=cli", "all")
+            self.assertEqual((root / "child").read_text(), "file extra:override:recursive\n")
+
+    def test_multiline_argv_is_one_assignment_including_in_children(self):
+        for root in self.cases(
+                "export RAW := $(value VGX_BUILD)\n"
+                "all: parent\n\t@$(MAKE) child\n"
+                ".PHONY: all parent child\n"
+                "parent child:\n"
+                "\t@printf '%s' \"$$RAW\" > $@.raw\n"
+                "\t@printf '%s' \"$$VGX_BUILD\" > $@.expanded\n"
+                "\t@printf '%s' '$(origin VGX_BUILD):$(origin OTHER)' > $@.origin\n"):
+            for assignment, raw in (
+                    ("VGX_BUILD=line1\nline2", "line1\nline2"),
+                    ("VGX_BUILD:=one\r\n$(PART)\\n\r", "one\r\ntail\\n\r"),
+                    ("VGX_BUILD=\none\\\ntwo # hash\nOTHER=yes\n$(PART)\n",
+                     "\none\\\ntwo # hash\nOTHER=yes\n$(PART)\n")):
+                self.invoke("PART=tail", assignment, "all", OTHER=None)
+                for name in ("parent", "child"):
+                    self.assertEqual((root / (name + ".raw")).read_bytes(), raw.encode())
+                    self.assertEqual((root / (name + ".expanded")).read_bytes(),
+                                     raw.replace("$(PART)", "tail").encode())
+                    self.assertEqual((root / (name + ".origin")).read_text(),
+                                     "command line:undefined")
+
+    def test_invalid_argv_assignment_has_a_diagnostic(self):
+        for root in self.cases("all:\n\t@touch ran\n"):
+            for invalid in ("=empty\nnext", "bad\nname=value"):
+                result = self.invoke(invalid, fail=True)
+                self.assertIn("command line", result.stderr)
+                self.assertNotIn("asts.size()", result.stderr)
+                self.assertFalse((root / "ran").exists())
 
     def test_order_only_names_are_unique_and_exclude_normal_inputs(self):
         for rule in ("out: a b a | c a c b d", "out:: a b a | c a c b d",
