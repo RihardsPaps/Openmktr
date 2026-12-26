@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Report compiler checks to graph reuse.
 // Share shell quoting, identifier checks and recursive command recognition.
 // Allow silent no-op checks while remaking included makefiles.
 // Certify successful computed include-remake recipes for subsequent Ninja use.
@@ -37,12 +38,15 @@ class Evaluator;
 // recursive scheduling and recursive environment handling cannot drift apart.
 bool IsRecursiveKatiCommand(std::string_view command);
 
+void AnnounceNoWork(std::string_view target);
+
 struct ExecResult {
   bool needs_build;
   bool failed;
   // Whether a requested root itself ran a recipe. Dependency recipes alone
   // must not trigger an included-makefile restart.
   bool roots_built;
+  bool tracked_compiler;
 };
 
 ExecResult Exec(const std::vector<NamedDepNode>& roots,

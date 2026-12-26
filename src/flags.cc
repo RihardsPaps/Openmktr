@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Unify command parsing, automatic jobs and cache policy.
+// Group help by build mode and share option parsing with MAKEFLAGS.
+// Select quota-aware jobs, parse shuffle and expose compatibility checks.
 // Expose timestamp adoption for trusted prebuilt outputs.
 // Keep goal spellings intact until rule path normalization at interning.
 // Expose opt-in Perfetto build timeline output.
@@ -70,7 +73,9 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
+#include <random>
 #include <unordered_map>
 
 #include "log.h"
@@ -113,15 +118,15 @@ struct ReuseOption {
 };
 
 static constexpr ReuseOption kReuseOptions[] = {
-    {"--graph_capsules=", "capsule=", &Flags::graph_capsules,
+    {"--internal-graph-capsules=", "capsule=", &Flags::graph_capsules,
      "Invalid graph capsule mode"},
-    {"--resolved_subgraphs=", "resolved=", &Flags::resolved_subgraphs,
+    {"--internal-resolved-subgraphs=", "resolved=", &Flags::resolved_subgraphs,
      "invalid resolved subgraphs mode"},
-    {"--incremental_emission=", "emission=", &Flags::incremental_emission,
-     "Invalid incremental emission mode"},
-    {"--recipe_preparation=", "preparation=", &Flags::recipe_preparation,
-     "Invalid recipe preparation mode"},
-    {"--selection_queries=", "selection=", &Flags::selection_queries,
+    {"--internal-incremental-emission=", "emission=",
+     &Flags::incremental_emission, "Invalid incremental emission mode"},
+    {"--internal-recipe-preparation=", "preparation=",
+     &Flags::recipe_preparation, "Invalid recipe preparation mode"},
+    {"--internal-selection-queries=", "selection=", &Flags::selection_queries,
      "Invalid selection query mode"}};
 
 static bool SetGraphProfile(std::string_view value, Flags* flags) {
@@ -163,8 +168,7 @@ static bool HasFeature(const std::vector<std::string>& names,
 }
 
 static bool OptInFeature(std::string_view feature) {
-  return feature == "recursive" || feature == "monitor" ||
-         feature == "depfiles" || feature == "statement_replay" ||
+  return feature == "recursive" || feature == "statement_replay" ||
          feature == "pinned_recipes";
 }
 
@@ -565,6 +569,95 @@ bool Flags::MatchesFile(Symbol path, const std::vector<std::string>& files) {
   return std::find(files.begin(), files.end(), name) != files.end();
 }
 
+static void PrintHelp(const Flags& flags) {
+  const bool managed = flags.managed_arg != 0;
+  const bool direct = !flags.generate_ninja;
+  printf("Usage: omktr %s[OPTIONS] [NAME=VALUE] [TARGET ...]\n",
+         direct    ? ""
+         : managed ? "--ninja "
+                   : "--emit-ninja=DIR ");
+  if (direct)
+    puts(
+        "Build Makefile targets with automatic parallelism and validated "
+        "reuse.\n"
+        "Every goal is literal. For example, omktr build runs the target named "
+        "build.");
+  else if (managed)
+    puts("Validate the graph in .openmktr/ninja and run Ninja 1.13.2+.");
+  else
+    puts(
+        "Export a graph and launcher. Run sh DIR/ninja.sh from this "
+        "directory.");
+
+  puts(R"(
+Build options
+  -C, --directory DIR     Change directory before reading Makefiles
+  -f, --file FILE         Read a specific Makefile
+  -j, --jobs N            Limit parallel jobs
+  -l, --load-average N    Limit load when starting jobs
+  -B, --always-make       Force a rebuild
+  -k, --keep-going        Continue independent work after errors
+  -i, --ignore-errors     Run recipes and ignore failures
+  -s, --silent            Suppress command echo
+  -O[MODE]                Synchronize output
+  -rR                     Disable built-in rules and variables
+  --strict-compat         Reject known incompatible Make constructs
+  --no-cache              Bypass saved build decisions for this run)");
+  if (direct) {
+    puts(
+        R"(  -n, --dry-run           Preview recipes. Recursive and + commands can run
+  -q, --question          Check freshness (0 current, 1 pending, 2 error)
+  -t, --touch             Touch outputs instead of running ordinary recipes
+  --shuffle[=ORDER]       Vary execution order (random, reverse, seed, none)
+  --jobserver-style=TYPE  Share a job limit through a fifo or pipe)");
+  } else if (managed) {
+    puts("  -n, --dry-run           Preview Ninja commands");
+  }
+
+  puts(R"(
+Inspect a project
+  --targets               List explicit and phony targets
+  --describe [--public]   Show target descriptions
+  --why TARGET            Explain dependencies and freshness)");
+  if (direct)
+    puts(
+        "  --check-compat          Check which build modes suit these targets");
+  puts(R"(  --check-deps            Audit compiler dependencies
+  --json                  Request machine-readable inspection results
+  --compdb[=PATH]         Export compiler commands)");
+
+  if (direct)
+    puts(R"(  --cache-info            Show local cache usage
+  --cache-clear           Remove disposable cache records)");
+  else {
+    if (managed)
+      puts("\n  --output-dir DIR        Choose the managed graph directory");
+    puts(R"(  --regen-debug           Explain graph regeneration
+  --adopt-current         Trust prebuilt outputs by timestamp on first use)");
+  }
+  puts(R"(
+Diagnostics
+  --trace                 Show build decisions
+  --profile               Report phase timings and effective jobs
+  --timeline=PATH         Save a Perfetto timeline
+  --features-json         Show Make features and mode limitations
+  -v, --version           Show version information (--version-json for scripts))");
+  if (direct)
+    puts(R"(
+Integrations
+  --ninja                 Generate or reuse a graph and run Ninja
+  --emit-ninja=DIR        Export a standalone Ninja graph and launcher
+  --workspace --help      Manage reusable builds
+  --monitor start|status|stop
+  --write-if-changed FILE -- COMMAND [ARG ...]
+  --compare --help        Compare with an external GNU Make
+  --completion=fish|zsh   Print shell completion definitions)");
+#ifdef OMKTR_PORTAGE
+  if (direct)
+    puts("  --portage --help        Configure Gentoo package builds");
+#endif
+}
+
 std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   std::vector<std::string_view> goals;
   bool valid_graph_transport = true;
@@ -614,6 +707,11 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   const char* variable_assignment_trace_filter;
 
   bool inherited_jobs = false;
+  bool bare_jobs = false;
+  bool exporting = false;
+  const char* managed_dir = nullptr;
+  if (const char* inherited = getenv("OMKTR_NO_CACHE"))
+    no_cache = !strcmp(inherited, "1");
   if (const char* kati_jobs = getenv("KATI_JOBS")) {
     char* end = nullptr;
     long value = strtol(kati_jobs, &end, 10);
@@ -659,6 +757,9 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       case 'q':
         is_question = true;
         break;
+      case 'S':
+        keep_going = false;
+        break;
       case 'k':
         keep_going = true;
         break;
@@ -689,6 +790,10 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       is_dry_run = true;
     else if (option == "--question")
       is_question = true;
+    else if (option == "--no-keep-going" || option == "--stop")
+      keep_going = false;
+    else if (option == "--no-silent")
+      is_silent_mode = false;
     else if (option == "--keep-going")
       keep_going = true;
     else if (option == "--silent" || option == "--quiet")
@@ -699,7 +804,13 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       environment_overrides = true;
     else if (option == "--strict-compat")
       strict_compat = true;
-    else
+    else if (option == "--shuffle")
+      shuffle = "random";
+    else if (HasPrefix(option, "--shuffle=")) {
+      shuffle = option.substr(strlen("--shuffle="));
+      if (shuffle.empty())
+        ERROR("--shuffle requires random, reverse, none or a seed");
+    } else
       return false;
     return true;
   };
@@ -719,6 +830,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         continue;
       }
       if (HasPrefix(tok, "--jobserver-auth=")) {
+        jobserver_auth = tok.substr(strlen("--jobserver-auth="));
         ninja_jobserver_fifo.clear();
         if (HasPrefix(tok, "--jobserver-auth=fifo:"))
           ninja_jobserver_fifo = tok.substr(strlen("--jobserver-auth=fifo:"));
@@ -844,77 +956,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       continue;
     }
     if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
-      if (pinned_recipe_dispatch)
-        puts(
-            "Usage: omktr build [OPTIONS] [NAME=VALUE] [TARGET ...]\n"
-            "Generate and run Ninja 1.13.2+ in .openmktr. Use Direct for -q "
-            "and -t.\n"
-            "Example: omktr build -C project -j4 all");
-      else
-        puts(
-            "Usage: omktr [OPTIONS] [NAME=VALUE] [TARGET ...]\n"
-            "Direct mode reads the Makefile in the current directory.\n"
-            "Example: omktr -C project -j4 all");
-      puts(
-          "       omktr build [OPTIONS] [TARGET ...]   Build with Ninja in "
-          ".openmktr\n"
-          "       omktr -- build                       Select a literal build "
-          "target\n"
-          "       omktr build -C project all             Put build before "
-          "options\n"
-          "       omktr workspace --help                Manage reusable "
-          "builds\n"
-          "       omktr monitor start|status|stop       Manage the file "
-          "monitor\n"
-          "       omktr write-if-changed FILE -- COMMAND [ARG ...]\n"
-          "  -f, --file FILE       Read a Makefile       -C, --directory DIR\n"
-          "  -j, --jobs N          Parallel jobs         -O[MODE]  Output "
-          "sync\n"
-          "  -n, --dry-run         Print commands        -q  Query freshness "
-          "(Direct)\n"
-          "  -i, --ignore-errors   Run and ignore recipe failures\n"
-          "  -B, --always-make     Force rebuilding      -k  Keep going\n"
-          "  -rR                   Disable built-in rules and variables\n"
-          "  -p, --print-data-base Print target database -s  Silent\n"
-          "  --ninja --regen       Generate a reusable Ninja graph\n"
-          "  --ninja_dir DIR       Graph directory for build or --ninja\n"
-          "  --regen_debug         Explain regeneration in build or --ninja\n"
-          "  --adopt-current       Trust existing outputs by time on first "
-          "Ninja run\n"
-          "  --why                 Alias for --explain\n"
-          "  --strict-compat       Diagnose known compatibility limits\n"
-          "  --completion=fish|zsh Print shell completion definitions\n"
-          "  --targets [--json]    List declared targets\n"
-          "  --explain [--json]    Explain Make freshness without running "
-          "recipes\n"
-          "  --check-deps          Audit compiler dependency files\n"
-          "  --compdb[=PATH]       Export compile_commands.json\n"
-          "  --compare --help      Compare copies with an external GNU Make "
-          "oracle\n"
-          "  --eval=TEXT           Evaluate Make syntax before makefiles\n"
-          "  --jobserver-style=fifo  Select FIFO coordination\n"
-          "  --features-json       Report supported features by mode\n"
-          "  --describe [--public]  Explain targets with ## descriptions\n"
-          "  --fresh-scan          Use Clang to scan supported --check-deps "
-          "actions\n"
-          "  --ninja-missingdeps   Cross-check the current Ninja graph during "
-          "audit\n"
-          "  --strict-coverage     Report uncertain or skipped compiler "
-          "actions as incomplete\n"
-          "  --min-coverage=N      Require N percent compiler coverage "
-          "(0..100)\n"
-          "  --compdb-recursive    Inspect literal submakes in trusted trees\n"
-          "  --response-files      Read bounded literal compiler response "
-          "files\n"
-          "  --allow-empty-compdb  Permit replacing an existing database with "
-          "[]\n"
-          "  --trace, --debug=b    Show target decisions while building\n"
-          "  --track-commands      Direct mode rebuilds on compiler command "
-          "changes\n"
-          "  --profile             Report build timings\n"
-          "  --timeline=PATH       Write a Perfetto JSON build timeline\n"
-          "  -v, --version         Compatibility banner  --version-json  "
-          "Product identity");
+      PrintHelp(*this);
       throw BuildExit{0};
     }
     if (!strcmp(arg, "--features-json")) {
@@ -926,16 +968,18 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       }
       puts(
           "],\"modes\":{\"direct\":{\"question\":true,\"touch\":true,"
-          "\"command_tracking\":true,\"command_tracking_by_default\":false},"
+          "\"command_tracking\":true,\"command_tracking_by_default\":true},"
           "\"managed\":{\"question\":false,"
           "\"touch\":false,\"command_tracking\":true},"
           "\"standalone\":{\"command_tracking\":true}},"
-          "\"jobserver_styles\":[\"fifo\"],\"grouped_double_colon\":false,"
+          "\"jobserver_styles\":[\"fifo\",\"pipe\"],\"grouped_double_colon\":"
+          "false,"
           "\"compatibility_limits\":{\"version\":1,"
           "\"both\":[\"grouped_double_colon\",\"grouped_peer_secondary_"
           "expansion\","
-          "\"grouped_peer_wait\",\"pipe_jobserver\"],"
-          "\"ninja\":[\"recipe_eval\",\"remove_intermediates\",\"question\","
+          "\"grouped_peer_wait\"],"
+          "\"ninja\":[\"pipe_jobserver\",\"shuffle\",\"recipe_eval\",\"remove_"
+          "intermediates\",\"question\","
           "\"touch\"]}}");
       throw BuildExit{0};
     }
@@ -985,15 +1029,17 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         }
 
         if (option == 'C' || option == 'f' || option == 'j') {
-          if (option == 'j')
+          if (option == 'j') {
             num_jobs_specified = true;
+            bare_jobs = false;
+          }
 
           const char* value = arg + pos + 1;
           if (*value == '\0') {
             if (option == 'j' &&
                 (i + 1 >= argc ||
                  !isdigit(static_cast<unsigned char>(argv[i + 1][0])))) {
-              num_jobs = std::max(1, num_cpus);
+              bare_jobs = true;
               break;
             }
             if (i + 1 >= argc) {
@@ -1079,46 +1125,47 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         diagnostic_arg_indices.push_back(index);
         timeline_args.push_back(index);
       }
-    } else if (option("--stats_json", &stats_json)) {
+    } else if (option("--stats-json", &stats_json)) {
       if (!*stats_json)
-        ERROR("--stats_json requires a nonempty filename");
+        ERROR("--stats-json requires a nonempty filename");
       for (int index = first; index <= i; ++index)
         diagnostic_arg_indices.push_back(index);
       if (!explicit_stat_logs)
         enable_stat_logs = true;
-    } else if (HasPrefix(arg, "--stat_logs=")) {
-      const std::string_view value(arg + strlen("--stat_logs="));
+    } else if (HasPrefix(arg, "--stat-logs=")) {
+      const std::string_view value(arg + strlen("--stat-logs="));
       if (value != "on" && value != "off")
         ERROR("Invalid statistics log mode: %s", arg);
       enable_stat_logs = value == "on";
       explicit_stat_logs = true;
       diagnostic_arg_indices.push_back(i);
-    } else if (!strcmp(arg, "--kati_stats")) {
+    } else if (!strcmp(arg, "--kati-stats")) {
       if (!explicit_stat_logs)
         enable_stat_logs = true;
-    } else if (HasPrefix(arg, "--graph_optimizations=")) {
-      std::string_view value(arg + strlen("--graph_optimizations="));
+    } else if (HasPrefix(arg, "--internal-graph-optimizations=")) {
+      std::string_view value(arg + strlen("--internal-graph-optimizations="));
       if (!SetGraphProfile(value, this))
         ERROR("Invalid graph optimization profile: %s", arg);
-    } else if (HasPrefix(arg, "--disable_graph_optimization=") ||
-               HasPrefix(arg, "--enable_graph_optimization=")) {
+    } else if (HasPrefix(arg, "--internal-disable-graph-optimization=") ||
+               HasPrefix(arg, "--internal-enable-graph-optimization=")) {
       const std::string_view value(strchr(arg, '=') + 1);
-      if (!SetGraphFeature(this, value, HasPrefix(arg, "--enable_")))
+      if (!SetGraphFeature(this, value, HasPrefix(arg, "--internal-enable-")))
         ERROR("Invalid graph optimization feature: %.*s", SPF(value));
-    } else if (!strcmp(arg, "--emission_shards=force")) {
+    } else if (!strcmp(arg, "--internal-emission-shards=force")) {
       emission_shards = true;
     } else if (ParseReuseOption(arg, this, false)) {
       continue;
-    } else if (HasPrefix(arg, "--capsule_engine=")) {
-      const std::string_view value(arg + strlen("--capsule_engine="));
+    } else if (HasPrefix(arg, "--internal-capsule-engine=")) {
+      const std::string_view value(arg + strlen("--internal-capsule-engine="));
       if (value == "arena")
         capsule_engine = CapsuleEngine::kArena;
       else if (value == "legacy")
         capsule_engine = CapsuleEngine::kLegacy;
       else
         ERROR("Invalid capsule engine: %s", arg);
-    } else if (HasPrefix(arg, "--capsule_validation=")) {
-      const std::string_view value(arg + strlen("--capsule_validation="));
+    } else if (HasPrefix(arg, "--internal-capsule-validation=")) {
+      const std::string_view value(arg +
+                                   strlen("--internal-capsule-validation="));
       if (value == "scan")
         capsule_validation = CapsuleValidation::kScan;
       else if (value == "journal")
@@ -1127,16 +1174,17 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         capsule_validation = CapsuleValidation::kClosedWorld;
       else
         ERROR("Invalid capsule validation: %s", arg);
-    } else if (HasPrefix(arg, "--capsule_refresh=")) {
-      const std::string_view value(arg + strlen("--capsule_refresh="));
+    } else if (HasPrefix(arg, "--internal-capsule-refresh=")) {
+      const std::string_view value(arg + strlen("--internal-capsule-refresh="));
       if (value == "restart")
         capsule_refresh = CapsuleRefresh::kRestart;
       else if (value == "delta")
         capsule_refresh = CapsuleRefresh::kDelta;
       else
         ERROR("Invalid capsule refresh: %s", arg);
-    } else if (HasPrefix(arg, "--capsule_admission=")) {
-      const std::string_view value(arg + strlen("--capsule_admission="));
+    } else if (HasPrefix(arg, "--internal-capsule-admission=")) {
+      const std::string_view value(arg +
+                                   strlen("--internal-capsule-admission="));
       if (value == "forced")
         capsule_admission = CapsuleAdmission::kForced;
       else if (value == "auto")
@@ -1144,8 +1192,9 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       else
         ERROR("Invalid capsule admission: %s", arg);
       capsule_admission_arg_indices.push_back(i);
-    } else if (HasPrefix(arg, "--capsule_snapshot=")) {
-      const std::string_view value(arg + strlen("--capsule_snapshot="));
+    } else if (HasPrefix(arg, "--internal-capsule-snapshot=")) {
+      const std::string_view value(arg +
+                                   strlen("--internal-capsule-snapshot="));
       capsule_arena_snapshot = value == "arena";
       if (value == "offset")
         capsule_offset_snapshot = true;
@@ -1153,8 +1202,9 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         capsule_offset_snapshot = false;
       else
         ERROR("Invalid capsule snapshot format: %s", arg);
-    } else if (HasPrefix(arg, "--capsule_recipe_identity=")) {
-      const std::string_view value(arg + strlen("--capsule_recipe_identity="));
+    } else if (HasPrefix(arg, "--internal-capsule-recipe-identity=")) {
+      const std::string_view value(
+          arg + strlen("--internal-capsule-recipe-identity="));
       if (value == "full")
         capsule_full_context = true;
       else if (value == "observed")
@@ -1163,33 +1213,42 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
         ERROR("Invalid capsule recipe identity mode: %s", arg);
     } else if (!strcmp(arg, "--adopt-current")) {
       adopt_current = true;
-    } else if (!strcmp(arg, "--internal-pinned-recipes")) {
-      pinned_recipe_dispatch = true;
-    } else if (!strcmp(arg, "--recursive_cache")) {
-      setenv("OMKTR_RECURSIVE_CACHE", "1", 1);
+    } else if (!strcmp(arg, "--cache-info")) {
+      cache_info = true;
+    } else if (!strcmp(arg, "--cache-clear")) {
+      cache_clear = true;
+    } else if (!strcmp(arg, "--no-cache")) {
+      no_cache = true;
     } else if (option("--internal-import-root", &import_root) ||
                option("--internal-import-gate", &import_gate)) {
       continue;
-    } else if (!strcmp(arg, "--ninja_stats")) {
+    } else if (!strcmp(arg, "--ninja-stats")) {
       ninja_stats = true;
     } else if (!strcmp(arg, "--warn")) {
       enable_kati_warnings = true;
-    } else if (!strcmp(arg, "--ninja")) {
-      generate_ninja = true;
+    } else if (!strcmp(arg, "--ninja") || !strcmp(arg, "--internal-managed")) {
+      if (generate_ninja)
+        ERROR("Select either --ninja or --emit-ninja=DIR");
+      if (!strcmp(arg, "--ninja"))
+        managed_arg = i;
+      generate_ninja = pinned_recipe_dispatch = regen = true;
+    } else if (option("--emit-ninja", &file)) {
+      if (generate_ninja || !*file)
+        ERROR("Select either --ninja or --emit-ninja=DIR");
+      exporting = generate_ninja = regen = true;
+      if (strcmp(file, "."))
+        ninja_dir = file;
     } else if (!strcmp(arg, "--no-print-directory") ||
                !strcmp(arg, "--no-print-dir")) {
       // GNU make exposes this command-line option through MAKEFLAGS.
       // Recursive makefiles use $(MAKEFLAGS) to decide whether another
       // bootstrap invocation is necessary.
       no_print_directory = true;
-    } else if (!strcmp(arg, "--empty_ninja_file")) {
+    } else if (!strcmp(arg, "--empty-ninja-file")) {
       generate_empty_ninja = true;
-    } else if (!strcmp(arg, "--gen_all_targets")) {
+    } else if (!strcmp(arg, "--gen-all-targets")) {
       gen_all_targets = true;
-    } else if (!strcmp(arg, "--regen")) {
-      // TODO: Make this default.
-      regen = true;
-    } else if (!strcmp(arg, "--regen_debug")) {
+    } else if (!strcmp(arg, "--regen-debug")) {
       regen_debug = true;
     } else if (!strcmp(arg, "--describe") || !strcmp(arg, "--public")) {
       list_targets = true;
@@ -1218,12 +1277,12 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--ninja-missingdeps")) {
       ninja_missingdeps = true;
       diagnostic_arg_indices.push_back(i);
-    } else if (!strcmp(arg, "--track-commands")) {
-      track_commands = true;
+    } else if (!strcmp(arg, "--check-compat")) {
+      check_compat = strict_compat = true;
     } else if (!strcmp(arg, "--trace") || !strcmp(arg, "--debug=b")) {
       trace_commands = true;
       diagnostic_arg_indices.push_back(i);
-    } else if (!strcmp(arg, "--targets") || !strcmp(arg, "--list")) {
+    } else if (!strcmp(arg, "--targets")) {
       list_targets = true;
       diagnostic_arg_indices.push_back(i);
     } else if (!strcmp(arg, "--json")) {
@@ -1240,64 +1299,60 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if (!strcmp(arg, "--check-deps")) {
       check_deps = true;
       diagnostic_arg_indices.push_back(i);
-    } else if (!strcmp(arg, "--explain") || !strcmp(arg, "--why")) {
+    } else if (!strcmp(arg, "--why")) {
       explain = true;
       diagnostic_arg_indices.push_back(i);
-    } else if (!strcmp(arg, "--regen_ignoring_kati_binary")) {
+    } else if (!strcmp(arg, "--regen-ignoring-kati-binary")) {
       regen_ignoring_kati_binary = true;
-    } else if (!strcmp(arg, "--dump_kati_stamp")) {
+    } else if (!strcmp(arg, "--dump-kati-stamp")) {
       dump_kati_stamp = true;
       regen_debug = true;
-    } else if (!strcmp(arg, "--detect_android_echo")) {
+    } else if (!strcmp(arg, "--detect-android-echo")) {
       detect_android_echo = true;
-    } else if (!strcmp(arg, "--detect_depfiles")) {
-      detect_depfiles = true;
-    } else if (!strcmp(arg, "--color_warnings")) {
+    } else if (!strcmp(arg, "--color-warnings")) {
       color_warnings = true;
-    } else if (!strcmp(arg, "--no_builtin_rules")) {
-      no_builtin_rules = true;
-    } else if (!strcmp(arg, "--no_ninja_prelude")) {
+    } else if (!strcmp(arg, "--no-ninja-prelude")) {
       no_ninja_prelude = true;
-    } else if (!strcmp(arg, "--use_ninja_phony_output")) {
+    } else if (!strcmp(arg, "--use-ninja-phony-output")) {
       use_ninja_phony_output = true;
-    } else if (!strcmp(arg, "--use_ninja_validations")) {
+    } else if (!strcmp(arg, "--use-ninja-validations")) {
       use_ninja_validations = true;
-    } else if (!strcmp(arg, "--werror_find_emulator")) {
+    } else if (!strcmp(arg, "--werror-find-emulator")) {
       werror_find_emulator = true;
-    } else if (!strcmp(arg, "--werror_overriding_commands")) {
+    } else if (!strcmp(arg, "--werror-overriding-commands")) {
       werror_overriding_commands = true;
-    } else if (!strcmp(arg, "--warn_implicit_rules")) {
+    } else if (!strcmp(arg, "--warn-implicit-rules")) {
       warn_implicit_rules = true;
     } else if (!strcmp(arg, "--warn-undefined-variables")) {
       warn_undefined_variables = true;
-    } else if (!strcmp(arg, "--werror_implicit_rules")) {
+    } else if (!strcmp(arg, "--werror-implicit-rules")) {
       werror_implicit_rules = true;
-    } else if (!strcmp(arg, "--warn_suffix_rules")) {
+    } else if (!strcmp(arg, "--warn-suffix-rules")) {
       warn_suffix_rules = true;
-    } else if (!strcmp(arg, "--werror_suffix_rules")) {
+    } else if (!strcmp(arg, "--werror-suffix-rules")) {
       werror_suffix_rules = true;
-    } else if (!strcmp(arg, "--top_level_phony")) {
+    } else if (!strcmp(arg, "--top-level-phony")) {
       top_level_phony = true;
-    } else if (!strcmp(arg, "--warn_real_to_phony")) {
+    } else if (!strcmp(arg, "--warn-real-to-phony")) {
       warn_real_to_phony = true;
-    } else if (!strcmp(arg, "--werror_real_to_phony")) {
+    } else if (!strcmp(arg, "--werror-real-to-phony")) {
       warn_real_to_phony = true;
       werror_real_to_phony = true;
-    } else if (!strcmp(arg, "--warn_phony_looks_real")) {
+    } else if (!strcmp(arg, "--warn-phony-looks-real")) {
       warn_phony_looks_real = true;
-    } else if (!strcmp(arg, "--werror_phony_looks_real")) {
+    } else if (!strcmp(arg, "--werror-phony-looks-real")) {
       warn_phony_looks_real = true;
       werror_phony_looks_real = true;
-    } else if (!strcmp(arg, "--werror_writable")) {
+    } else if (!strcmp(arg, "--werror-writable")) {
       werror_writable = true;
-    } else if (!strcmp(arg, "--warn_real_no_cmds_or_deps")) {
+    } else if (!strcmp(arg, "--warn-real-no-cmds-or-deps")) {
       warn_real_no_cmds_or_deps = true;
-    } else if (!strcmp(arg, "--werror_real_no_cmds_or_deps")) {
+    } else if (!strcmp(arg, "--werror-real-no-cmds-or-deps")) {
       warn_real_no_cmds_or_deps = true;
       werror_real_no_cmds_or_deps = true;
-    } else if (!strcmp(arg, "--warn_real_no_cmds")) {
+    } else if (!strcmp(arg, "--warn-real-no-cmds")) {
       warn_real_no_cmds = true;
-    } else if (!strcmp(arg, "--werror_real_no_cmds")) {
+    } else if (!strcmp(arg, "--werror-real-no-cmds")) {
       warn_real_no_cmds = true;
       werror_real_no_cmds = true;
     } else if (option("-C", &working_dir) ||
@@ -1306,19 +1361,20 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     } else if (option("--eval", &file) || option("-E", &file)) {
       eval_options.emplace_back(file);
     } else if (option("--jobserver-style", &file)) {
-      if (strcmp(file, "fifo"))
-        ERROR("Unsupported jobserver style '%s'. Use --jobserver-style=fifo.",
-              file);
+      jobserver_style_specified = true;
+      pipe_jobserver = !strcmp(file, "pipe");
+      if (!pipe_jobserver && strcmp(file, "fifo"))
+        ERROR("Unsupported jobserver style '%s'. Use fifo or pipe.", file);
     } else if (option("-I", &include_dir) ||
                option("--include-dir", &include_dir) ||
                option("--include", &include_dir)) {
       include_dirs.emplace_back(include_dir);
       command_line_include_dirs.emplace_back(include_dir);
-    } else if (option("--dump_include_graph", &dump_include_graph) ||
-               option("--dump_variable_assignment_trace",
+    } else if (option("--dump-include-graph", &dump_include_graph) ||
+               option("--dump-variable-assignment-trace",
                       &dump_variable_assignment_trace)) {
       continue;
-    } else if (option("--variable_assignment_trace_filter",
+    } else if (option("--variable-assignment-trace-filter",
                       &variable_assignment_trace_filter)) {
       for (std::string_view pat :
            WordScanner(variable_assignment_trace_filter)) {
@@ -1326,35 +1382,37 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
       }
     } else if (HasPrefix(arg, "--jobs=")) {
       num_jobs_specified = true;
+      bare_jobs = false;
       num_jobs = job_count(arg + strlen("--jobs="));
       if (!num_jobs)
         ERROR("Invalid -j flag: %s", arg);
     } else if (!strcmp(arg, "-j") || !strcmp(arg, "--jobs")) {
       num_jobs_specified = true;
       if (i + 1 < argc && isdigit(static_cast<unsigned char>(argv[i + 1][0]))) {
+        bare_jobs = false;
         num_jobs = job_count(argv[++i]);
         if (!num_jobs)
           ERROR("Invalid -j flag: %s", argv[i]);
       } else {
-        num_jobs = std::max(1, num_cpus);
+        bare_jobs = true;
       }
-    } else if (option("--remote_num_jobs", &num_jobs_str)) {
+    } else if (option("--remote-num-jobs", &num_jobs_str)) {
       remote_num_jobs = job_count(num_jobs_str);
       if (!remote_num_jobs)
         ERROR("Invalid -j flag: %s", num_jobs_str);
-    } else if (option("--ninja_suffix", &ninja_suffix) ||
-               option("--ninja_dir", &ninja_dir) ||
-               option("--ignore_optional_include",
+    } else if (option("--ninja-suffix", &ninja_suffix) ||
+               option("--output-dir", &managed_dir) ||
+               option("--ignore-optional-include",
                       &ignore_optional_include_pattern) ||
-               option("--ignore_dirty", &ignore_dirty_pattern) ||
-               option("--no_ignore_dirty", &no_ignore_dirty_pattern) ||
-               option("--default_pool", &default_pool)) {
+               option("--ignore-dirty", &ignore_dirty_pattern) ||
+               option("--no-ignore-dirty", &no_ignore_dirty_pattern) ||
+               option("--default-pool", &default_pool)) {
       continue;
-    } else if (!strcmp(arg, "--use_find_emulator")) {
+    } else if (!strcmp(arg, "--use-find-emulator")) {
       use_find_emulator = true;
     } else if (option("--writable", &writable_str)) {
       writable.push_back(writable_str);
-    } else if (!strcmp(arg, "--emit_sandbox_disabled")) {
+    } else if (!strcmp(arg, "--emit-sandbox-disabled")) {
       emit_sandbox_disabled = true;
     } else {
       ERROR("Unknown flag: %s. Try omktr --help.", arg);
@@ -1393,22 +1451,70 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
        (capsule_engine == CapsuleEngine::kArena &&
         graph_capsules != IncrementalEmission::kReuse)))
     ERROR(
-        "arena capsule controls require --capsule_engine=arena and "
-        "--graph_capsules=reuse");
+        "arena capsule controls require --internal-capsule-engine=arena and "
+        "--internal-graph-capsules=reuse");
   if (traced_variables_pattern.size() &&
       dump_variable_assignment_trace == nullptr) {
     ERROR(
-        "--variable_assignment_trace_filter is valid only together with "
-        "--dump_variable_assignment_trace");
+        "--variable-assignment-trace-filter is valid only together with "
+        "--dump-variable-assignment-trace");
   }
-  if (!num_jobs_specified && !inherited_jobs)
-    num_jobs = num_cpus = DefaultJobs(num_cpus);
-  if (static_cast<int>(list_targets) + check_deps + (compdb != nullptr) +
-          explain >
-      1)
-    ERROR("select one of --targets, --explain, --check-deps or --compdb");
-  if (json && !list_targets && !explain && !check_deps)
-    ERROR("--json requires --targets, --check-deps or --explain");
+  if (no_cache && !generate_ninja && setenv("OMKTR_NO_CACHE", "1", 1))
+    PERROR("propagate cache policy");
+  if (managed_dir) {
+    if (exporting || !*managed_dir)
+      ERROR(
+          "Use --emit-ninja=DIR to export or --ninja --output-dir=DIR to "
+          "build");
+    ninja_dir = managed_dir;
+  }
+  if (bare_jobs || (!num_jobs_specified && !inherited_jobs)) {
+    num_cpus = DefaultJobs(num_cpus);
+    num_jobs = num_cpus;
+    automatic_jobs = true;
+  }
+  if ((cache_clear || cache_info) &&
+      (cache_clear == cache_info || generate_ninja || !goals.empty() ||
+       !cl_vars.empty() || !makefiles.empty() || !eval_options.empty() ||
+       check_compat || check_deps || list_targets || explain || compdb ||
+       is_question || is_touch || is_dry_run || json || print_database))
+    ERROR(
+        "Use --cache-info or --cache-clear separately, optionally with -C DIR");
+  if (ShuffleEnabled()) {
+    shuffle_reverse = shuffle == "reverse";
+    if (shuffle == "random") {
+      shuffle_seed = std::random_device{}();
+      shuffle = std::to_string(shuffle_seed);
+    } else if (!shuffle_reverse) {
+      const auto* end = shuffle.data() + shuffle.size();
+      auto result = std::from_chars(shuffle.data(), end, shuffle_seed);
+      if (result.ec != std::errc{} || result.ptr != end) {
+        std::string invalid;
+        invalid.swap(shuffle);
+        ERROR(
+            "Invalid --shuffle value '%s'. Use random, reverse, none or an "
+            "unsigned seed.",
+            invalid.c_str());
+      }
+    }
+    if (generate_ninja)
+      ERROR("--shuffle requires Direct mode. Use omktr --shuffle=%s TARGET",
+            shuffle.c_str());
+  }
+  if (pipe_jobserver && generate_ninja)
+    ERROR("Ninja requires --jobserver-style=fifo. Use Direct for pipe mode.");
+  if (check_compat &&
+      (generate_ninja || is_syntax_check_only || print_database))
+    ERROR(
+        "Check compatibility separately with omktr --check-compat [TARGET "
+        "...]");
+  const int reports = list_targets + explain + check_deps + check_compat;
+  if (reports + (compdb != nullptr) > 1)
+    ERROR(
+        "Select one of --targets, --why, --check-compat, --check-deps or "
+        "--compdb");
+  if (json && !reports)
+    ERROR("--json requires --targets, --check-compat, --check-deps or --why");
   if ((recursive_compdb || allow_empty_compdb) && !compdb)
     ERROR("--compdb-recursive and --allow-empty-compdb require --compdb");
   if ((strict_coverage || minimum_coverage || response_files) && !check_deps &&
@@ -1419,15 +1525,15 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     ERROR("--fresh-scan requires --check-deps");
   if (!generate_ninja && !dump_kati_stamp &&
       (regen || regen_debug || ninja_dir || adopt_current || ninja_suffix))
-    ERROR("%s requires omktr build or --ninja. Try omktr build --help.",
+    ERROR("%s requires omktr --ninja or --emit-ninja=DIR",
           regen           ? "--regen"
-          : regen_debug   ? "--regen_debug"
-          : ninja_dir     ? "--ninja_dir"
+          : regen_debug   ? "--regen-debug"
+          : ninja_dir     ? "--output-dir"
           : adopt_current ? "--adopt-current"
-                          : "--ninja_suffix");
+                          : "--ninja-suffix");
   if (ninja_missingdeps && (!check_deps || !generate_ninja))
     ERROR(
-        "--ninja-missingdeps requires omktr build --check-deps or --ninja "
+        "--ninja-missingdeps requires omktr --ninja "
         "--check-deps");
   if (check_deps || compdb)
     explain = true;
@@ -1436,7 +1542,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   if (explain) {
     if (is_touch || is_dry_run || is_question || is_syntax_check_only ||
         dump_kati_stamp || generate_empty_ninja || gen_all_targets)
-      ERROR("--explain cannot be combined with execution or dump modes");
+      ERROR("--why cannot be combined with execution or dump modes");
     // Use the question-mode scheduler without running even '+' recipes.
     is_question = true;
     regen_debug = true;

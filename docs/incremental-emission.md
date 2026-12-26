@@ -1,7 +1,7 @@
 # Experimental canonical emission reuse
 
-`--incremental_emission=off|shadow|reuse` defaults to `off`. The mode is part of recursive option transport and graph
-identity. `--disable_graph_optimization=incremental_emission` overrides it.
+`--internal-incremental-emission=off|shadow|reuse` defaults to `off`. The mode is part of recursive option transport and graph
+identity. `--internal-disable-graph-optimization=incremental_emission` overrides it.
 This experiment does not reuse evaluation, dependency resolution or runtime
 recipe preparation. Those phases run in their established order before any
 emission lookup.

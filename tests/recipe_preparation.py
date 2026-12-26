@@ -37,9 +37,9 @@ class RecipePreparation(unittest.TestCase):
         target = f"__witness_{self.witness}"
         with (self.root / "Makefile").open("a") as stream:
             stream.write(f"\n.PHONY: {target}\nall: {target}\n{target}:\n")
-        return self.run_tool("build", *ALL_FEATURES,
-                             f"--recipe_preparation={mode}", "--kati_stats",
-                             "--stats_json=statistics.jsonl", "-j4", *extra)
+        return self.run_tool("--ninja", *ALL_FEATURES,
+                             f"--internal-recipe-preparation={mode}", "--kati-stats",
+                             "--stats-json=statistics.jsonl", "-j4", *extra)
 
     def count(self, output, name):
         found = re.search(r"recipe_preparation\." + re.escape(name) + r": (\d+)", output)
@@ -131,7 +131,7 @@ class RecipePreparation(unittest.TestCase):
     def test_unchanged_record_set_skips_cache_encoding_hashing_and_write(self):
         self.fixture(20)
         self.warm()
-        cache = self.root / ".openmktr/.kati_recipe_preparation"
+        cache = self.root / ".openmktr/ninja/.kati_recipe_preparation"
         before = cache.stat()
         original = cache.read_bytes()
         output = self.build()
@@ -157,7 +157,7 @@ class RecipePreparation(unittest.TestCase):
             (self.root / f"item{i}.in").rename(source / f"item{i}.in")
         makefile = self.root / "Makefile"
         makefile.write_text(".SUFFIXES:\nVPATH = source\n" + makefile.read_text())
-        extra = ("--selection_queries=reuse",)
+        extra = ("--internal-selection-queries=reuse",)
         # Every build appends a reachable phony graph witness with identical
         # feature/statistics arguments; no invocation changes the cache identity.
         for _ in range(3):
@@ -167,7 +167,7 @@ class RecipePreparation(unittest.TestCase):
         output = self.build(extra=extra)
         self.assertGreater(self.count(output, "bypasses"), 0, output)
         self.assertIn(f"__witness_{self.witness}",
-                      (self.root / ".openmktr/build.ninja").read_text())
+                      (self.root / ".openmktr/ninja/build.ninja").read_text())
         records = [json.loads(line) for line in
                    (self.root / "statistics.jsonl").read_text().splitlines()]
         measured = [r["counters"] for r in records
@@ -185,13 +185,13 @@ class RecipePreparation(unittest.TestCase):
     def test_proof_and_publication_loss_fall_back(self):
         self.fixture(5)
         self.warm()
-        for proof in (self.root / ".openmktr").glob(".kati_runtime-reads-*"):
+        for proof in (self.root / ".openmktr/ninja").glob(".kati_runtime-reads-*"):
             proof.unlink()
         output = self.build()
         self.assertEqual(self.count(output, "bypasses"), 0, output)
         self.assertGreater(self.count(output, "validation_miss"), 0, output)
         self.build()
-        for manifest in (self.root / ".openmktr").glob(".kati-runtime-inputs-*"):
+        for manifest in (self.root / ".openmktr/ninja").glob(".kati-runtime-inputs-*"):
             manifest.unlink()
         output = self.build()
         self.assertGreater(self.count(output, "validation_miss"), 0, output)
@@ -210,7 +210,7 @@ class RecipePreparation(unittest.TestCase):
                 data = data[8 + size:]
             return result
 
-        cache = self.root / ".openmktr/.kati_recipe_preparation"
+        cache = self.root / ".openmktr/ninja/.kati_recipe_preparation"
         records = fields(fields(cache.read_bytes())[2])[3:]
         publications = []
         for record in records:
@@ -255,7 +255,7 @@ class RecipePreparation(unittest.TestCase):
         output = self.warm("shadow")
         self.assertGreaterEqual(self.count(output, "shadow_match"), 4, output)
         self.assertEqual(self.count(output, "shadow_mismatch"), 0, output)
-        cache = self.root / ".openmktr/.kati_recipe_preparation"
+        cache = self.root / ".openmktr/ninja/.kati_recipe_preparation"
         cache.write_bytes(cache.read_bytes()[:-11])
         output = self.build("shadow")
         self.assertEqual(self.count(output, "cache_loaded_records"), 0, output)
@@ -267,25 +267,25 @@ class RecipePreparation(unittest.TestCase):
 
     def test_explicit_transport_identity_disable_and_invalid_inheritance(self):
         (self.root / "child").mkdir()
-        (self.root / "Makefile").write_text("all:\n\t@$(MAKE) --kati_stats -C child all\n")
+        (self.root / "Makefile").write_text("all:\n\t@$(MAKE) --kati-stats -C child all\n")
         (self.root / "child/Makefile").write_text(
             "all:\n\t@printf '%s' \"$$KATI_GRAPH_SETTINGS\" > transport\n")
-        replay = "--enable_graph_optimization=statement_replay"
+        replay = "--internal-enable-graph-optimization=statement_replay"
         transport = "v1:default:+statement_replay"
         for mode in (None, "off", "shadow", "reuse"):
-            args = [] if mode is None else [f"--recipe_preparation={mode}"]
-            output = self.run_tool(replay, "--kati_stats", *args)
+            args = [] if mode is None else [f"--internal-recipe-preparation={mode}"]
+            output = self.run_tool(replay, "--kati-stats", *args)
             expected = mode if mode in ("shadow", "reuse") else "off"
             observations = [line for line in output.splitlines() if "graph optimization settings:" in line]
             self.assertEqual(len(observations), 2, output)
             self.assertTrue(all(line.endswith("recipe_preparation=" + expected) for line in observations), output)
             self.assertEqual((self.root / "child/transport").read_text(),
                              transport + (":preparation=" + expected if expected != "off" else ""))
-        output = self.run_tool(replay, "--recipe_preparation=reuse",
-                               "--disable_graph_optimization=recipe_preparation", "--kati_stats")
+        output = self.run_tool(replay, "--internal-recipe-preparation=reuse",
+                               "--internal-disable-graph-optimization=recipe_preparation", "--kati-stats")
         self.assertIn("recipe_preparation=off", output)
         env = dict(os.environ, KATI_GRAPH_SETTINGS=transport + ":preparation=reuse:invalid")
-        output = self.run_tool(replay, "--kati_stats", env=env)
+        output = self.run_tool(replay, "--kati-stats", env=env)
         self.assertIn("recipe_preparation=off", output)
 
 

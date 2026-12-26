@@ -20,9 +20,9 @@ with tempfile.TemporaryDirectory(prefix="omktr-snapshot-action-") as directory:
             (root / "source").write_text(("", "", "second\n", "third\n")[sequence])
             os.utime(root / "output", (1, 1))
         stats = root / f"stats-{sequence}.jsonl"
-        subprocess.run([str(binary), "--ninja", "--graph_capsules=reuse",
-                        "--capsule_engine=arena", "--capsule_snapshot=arena",
-                        f"--stats_json={stats}",
+        subprocess.run([str(binary), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                        "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                        f"--stats-json={stats}",
                         "all"], cwd=root, env=env, check=True)
         subprocess.run(["ninja", "-j1", "all"], cwd=root, env=env, check=True)
         assert (root / "output").read_text() == ("first\n", "second\n", "third\n")[sequence - 1]

@@ -97,13 +97,11 @@ def objects(tree):
 
 def benchmark(args):
     binaries = {"baseline": args.baseline.resolve(), "candidate": args.binary.resolve()}
-    supports_adoption = {k: b"--adopt-current" in subprocess.check_output(
-        [v, "--help"], stderr=subprocess.STDOUT) for k, v in binaries.items()}
     report = {"binaries": {label: digest(path) for label, path in binaries.items()},
               "jobs": args.jobs, "width": args.width, "samples_ms": {}, "profiles": {}}
     samples = report["samples_ms"]
     for mode in ("direct", "managed"):
-        commands = {k: [str(v), *(["build"] if mode == "managed" else []),
+        commands = {k: [str(v), *(["--ninja"] if mode == "managed" else []),
                         f"-j{args.jobs}", "all"] for k, v in binaries.items()}
 
         def pair(test, paths, index, invocations=commands):
@@ -132,12 +130,11 @@ def benchmark(args):
                 for tree in paths.values():
                     assert (tree / "result").stat().st_mtime == 1600000005
         else:
-            # Older versions trust timestamps by default. Keep testing that
-            # contract explicitly on binaries supporting --adopt-current.
+            # Only managed mode has a first-use adoption policy. Exercise
+            # it explicitly, separately from the default below.
             with tempfile.TemporaryDirectory() as root:
                 paths = setup(root, wide, args.width)
-                trusted = {k: cmd + (["--adopt-current"] if supports_adoption[k] else [])
-                           for k, cmd in commands.items()}
+                trusted = {k: cmd + ["--adopt-current"] for k, cmd in commands.items()}
                 pair("wide-trusted", paths, 0, trusted)
                 for tree in paths.values():
                     assert all(t == 1600000005_000_000_000 for t in wide_stamps(tree, args.width))
@@ -153,7 +150,7 @@ def benchmark(args):
                 initial[label] = wide_stamps(tree, args.width)
                 changed = sum(t != 1600000005_000_000_000 for t in initial[label])
                 report["profiles"][mode + "/" + label] = {"initial_rewrites": changed}
-                expect_rebuild = mode == "managed" and supports_adoption[label]
+                expect_rebuild = mode == "managed"
                 assert changed == (args.width if expect_rebuild else 0), (mode, label, changed)
                 for n in range(args.width):
                     assert (tree / f"o{n}").read_bytes() == b"old\n"
@@ -164,7 +161,7 @@ def benchmark(args):
                 profile = report["profiles"][mode + "/" + label]
                 profile["current"] = run([*commands[label], "--profile"], tree)[1]
                 if mode == "managed":
-                    graph = ".openmktr/build.ninja"
+                    graph = ".openmktr/ninja/build.ninja"
                     profile["bytes"] = (tree / graph).stat().st_size
                     profile["ninja"] = run(["ninja", "-n", "-d", "stats", "-f", graph], tree)[1]
             for i in range(args.repeats):

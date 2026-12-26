@@ -1,12 +1,13 @@
-# Recursive no-op cache
+# Local build records
 
 ## Behavior and eligibility
 
-The opt-in **recursive no-op cache** skips validated unchanged children. Enable it with
-`omktr --recursive_cache -j32 all` or `omktr build --recursive_cache -j32 all`.
-Children inherit the option. It preserves the direct executor: only an unchanged
-child proven to need no recipes can return from the cache. Work, uncertainty or
-unsupported features go through ordinary evaluation and execution.
+Openmktr checks the same bounded no-op record for top-level and recursive
+direct builds. It can skip parsing and graph construction when a previous
+successful build proves there is no work. Any change or uncertainty returns
+to the usual evaluator and scheduler. A cache miss never retries a failed
+recipe. Use `omktr --profile` twice with identical arguments to see whether
+the second run reports `Validated graph reused`.
 
 This cache does not store compiled outputs for a new package version's working
 directory. The separate [cross-version compiler-cache investigation](cross-version-reuse.md)
@@ -22,11 +23,18 @@ implicit rules, cycles, directories, phony work, and intermediate aggregates
 are declined. VPATH, MAKEFILES and includes resolved through a search path also
 fall back until absent search candidates are tracked. This eligibility boundary keeps uncertain builds on ordinary evaluation.
 
-`.openmktr-recursive.lock` serializes cache publication without waiting behind
-a recursive parent in the same directory: lock contention falls back to normal
-evaluation. Certificates are size-bounded, checksummed and published by atomic
-rename. Missing, corrupt, obsolete and mismatched data are cache misses. A recipe
-failure is returned normally and is never retried through a cache fallback.
+The record in `.openmktr/graph` is bounded to 64 MiB, checksummed and
+published by atomic rename. It contains Makefile contents and a digest
+of the invocation and environment. Treat the directory as private project
+data. The compiler path stores separate [receipts](build-tools.md#track-compiler-commands)
+in `.openmktr/commands/`. A build that needs those checks cannot take
+the whole-graph shortcut. Both types of records use the same state directory
+and nonblocking locks. A missing, damaged or mismatched record is a miss.
+
+`omktr --cache-info` reports the native records. `omktr --cache-clear`
+removes recognized native records and refuses an active cache lock. Neither
+command runs the Makefile. `omktr --no-cache` bypasses native records.
+A read-only tree still supports ordinary evaluation.
 
 Related safety guarantees apply independently of cache eligibility:
 
@@ -40,6 +48,8 @@ Related safety guarantees apply independently of cache eligibility:
   and interruption handling retain their existing paths.
 
 ## Measurement and reproduction
+
+The measurements below describe earlier revisions and their original workloads.
 
 The synthetic 16-child, 30,000-assignment, four-recipe workload measured warm
 no-op time of 7.38 ms with the native cache versus 30.32 ms for the original

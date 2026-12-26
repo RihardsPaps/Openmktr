@@ -57,13 +57,13 @@ class WorkerDelta(unittest.TestCase):
             leases.callback(os.close, proceed)
             effects = root / "effects"
             stats = root / "stats.jsonl"
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", f"--stats_json={stats}"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", f"--stats-json={stats}"]
             target, source = "output", "source"
             if mode == "legacy-drift":
                 target, source = "result.cap", "mid"
             else:
-                arguments += ["--capsule_snapshot=arena", "--capsule_refresh=delta"]
+                arguments += ["--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta"]
             goal = target if mode == "legacy-drift" else "all"
             arguments.append(goal)
             output = root / target
@@ -212,10 +212,10 @@ class WorkerDelta(unittest.TestCase):
             stats = root / "stats.jsonl"
             env = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
             env.pop("r", None)
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", f"--capsule_validation={validation}",
-                         "--emission_shards=force", f"--stats_json={stats}", "all"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", f"--internal-capsule-validation={validation}",
+                         "--internal-emission-shards=force", f"--stats-json={stats}", "all"]
 
             def recipe(value):
                 (root / "Makefile").write_text(
@@ -244,7 +244,7 @@ class WorkerDelta(unittest.TestCase):
             if preexisting:
                 (root / "output").write_text("old")
                 os.utime(root / "output", (1, 1))
-            run([str(BINARY), "monitor", "start"])
+            run([str(BINARY), "--monitor", "start"])
             try:
                 run([str(BINARY), *arguments])
                 original = generation()
@@ -312,7 +312,7 @@ class WorkerDelta(unittest.TestCase):
                         self.assertEqual((root / "actions").read_text().splitlines(),
                                          ["output", "output", "output"])
             finally:
-                run([str(BINARY), "monitor", "stop"])
+                run([str(BINARY), "--monitor", "stop"])
 
     def test_ordinary_worker_mapped_provider_remains_live(self):
         with tempfile.TemporaryDirectory(prefix="omktr-worker-mapped-") as name:
@@ -328,9 +328,9 @@ class WorkerDelta(unittest.TestCase):
                 (directory / "later").mkdir()
                 (directory / "later" / "input.src").write_text("late")
                 (directory / "Makefile").write_text(makefile)
-            args = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", "--capsule_validation=scan"]
+            args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", "--internal-capsule-validation=scan"]
             with W05Worker(BINARY, worker_root) as worker:
                 self.assertEqual(worker.readiness, "ordinary-missing-seed")
                 parent = worker.process.pid
@@ -341,13 +341,13 @@ class WorkerDelta(unittest.TestCase):
                             (directory / "earlier" / "input.src").write_text("early")
                             (directory / "result.cap").unlink()
                     stats = worker_root / f"stats-{index}.jsonl"
-                    update_args = [*args, f"--stats_json={stats}", "result.cap"]
+                    update_args = [*args, f"--stats-json={stats}", "result.cap"]
                     result = worker.request(update_args)
                     self.assertEqual(result["cache_admission"], "ordinary")
                     self.assertEqual(result["adopted_generation"], str(index))
                     self.assertEqual(worker.process.pid, parent)
-                    subprocess.run([str(BINARY), "--ninja", "-r", "-j1",
-                                    "--graph_capsules=off", "result.cap"],
+                    subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "-j1",
+                                    "--internal-graph-capsules=off", "result.cap"],
                                    cwd=reference, check=True, capture_output=True, timeout=120)
                     for directory in roots:
                         subprocess.run(["ninja", "-j1", "result.cap"], cwd=directory,
@@ -391,12 +391,12 @@ class WorkerDelta(unittest.TestCase):
                 return text
             makefile = root / "Makefile"
             makefile.write_text(fixture(False))
-            flags = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                     "--capsule_recipe_identity=full", "--capsule_engine=arena",
-                     "--capsule_snapshot=arena", "--capsule_validation=journal",
-                     "--capsule_refresh=delta", "--capsule_admission=forced",
-                     "--recipe_preparation=off", "--incremental_emission=off",
-                     "--resolved_subgraphs=off", *goals]
+            flags = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-recipe-identity=full", "--internal-capsule-engine=arena",
+                     "--internal-capsule-snapshot=arena", "--internal-capsule-validation=journal",
+                     "--internal-capsule-refresh=delta", "--internal-capsule-admission=forced",
+                     "--internal-recipe-preparation=off", "--internal-incremental-emission=off",
+                     "--internal-resolved-subgraphs=off", *goals]
             def run(*args, env=None):
                 return subprocess.run(args, cwd=root, env=env, check=True,
                                       capture_output=True, text=True, timeout=120).stdout
@@ -464,7 +464,7 @@ class WorkerDelta(unittest.TestCase):
                 before_pinned = pinned_command("b.o")
                 makefile.write_text(fixture(True, recipe_edit=True))
                 stats = root / "worker-stats.jsonl"
-                args = [*flags[:-6], f"--stats_json={stats}", *goals]
+                args = [*flags[:-6], f"--stats-json={stats}", *goals]
                 result = worker.request(args)
                 self.assertEqual(result["cache_admission"], "ordinary")
                 self.assertEqual(result["adopted_generation"], "2")
@@ -600,11 +600,11 @@ class WorkerDelta(unittest.TestCase):
             outputs = (root / "a.o", root / "b.o")
             goals = ["goal-a", "goal-b"]
             env = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
-            args = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                    "--capsule_recipe_identity=full", "--capsule_engine=arena",
-                    "--capsule_snapshot=arena", "--capsule_validation=journal",
-                    "--capsule_refresh=delta", "--capsule_admission=forced",
-                    "--emission_shards=force", *goals]
+            args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-recipe-identity=full", "--internal-capsule-engine=arena",
+                    "--internal-capsule-snapshot=arena", "--internal-capsule-validation=journal",
+                    "--internal-capsule-refresh=delta", "--internal-capsule-admission=forced",
+                    "--internal-emission-shards=force", *goals]
 
             def write(value):
                 makefile.write_text(
@@ -651,7 +651,7 @@ class WorkerDelta(unittest.TestCase):
             before_sidecar, before_payload = runtime_payload(before_command)
 
             write("scoped   ")
-            request = [*args[:-2], f"--stats_json={stats}", *goals]
+            request = [*args[:-2], f"--stats-json={stats}", *goals]
             with mock.patch.dict(os.environ, env, clear=True), W05Worker(BINARY, root) as worker:
                 self.assertTrue(worker.readiness.startswith("ordinary-"), worker.readiness)
                 parent = worker.process.pid
@@ -733,10 +733,10 @@ class WorkerDelta(unittest.TestCase):
                 ".SUFFIXES:\nACTION = $(file >>effects,run)cat $< > $@\n"
                 "COMPILE = $($(1))\nout: input\n\t@$(call COMPILE,ACTION)\n")
             stats = root / "stats.jsonl"
-            args = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                    "--capsule_recipe_identity=full", "--capsule_engine=arena",
-                    "--capsule_snapshot=arena", "--capsule_refresh=delta",
-                    f"--stats_json={stats}", "out"]
+            args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-recipe-identity=full", "--internal-capsule-engine=arena",
+                    "--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta",
+                    f"--stats-json={stats}", "out"]
             with W05Worker(BINARY, root) as worker:
                 first = worker.request(args)
                 self.assertEqual(first["cache_admission"], "ordinary")
@@ -774,12 +774,12 @@ class WorkerDelta(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="omktr-worker-appends-") as name:
             root = Path(name)
             (root / "input").write_text("source")
-            args = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                    "--capsule_snapshot=arena", "--capsule_validation=scan",
-                    "--capsule_refresh=delta", "--capsule_admission=forced",
-                    "--recipe_preparation=off", "--incremental_emission=off",
-                    "--resolved_subgraphs=off", "all"]
+            args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                    "--internal-capsule-snapshot=arena", "--internal-capsule-validation=scan",
+                    "--internal-capsule-refresh=delta", "--internal-capsule-admission=forced",
+                    "--internal-recipe-preparation=off", "--internal-incremental-emission=off",
+                    "--internal-resolved-subgraphs=off", "all"]
             with W05Worker(BINARY, root) as worker:
                 prior = {}
                 for step, value in enumerate(("other", "changed")):
@@ -790,7 +790,7 @@ class WorkerDelta(unittest.TestCase):
                         f"c.o: FLAGS += {value}\n"
                         "a.o b.o c.o d.o: input\n\t@$(call COMPILE,ACTION)\n")
                     stats = root / f"pass-{step}.jsonl"
-                    update = worker.request([*args, f"--stats_json={stats}"])
+                    update = worker.request([*args, f"--stats-json={stats}"])
                     self.assertEqual(update["cache_admission"], "ordinary")
                     counters = json.loads(stats.read_text())["counters"]
                     self.assertGreater(counters.get("recipe.canonical_witness_hits", 0), 0)
@@ -837,11 +837,11 @@ class WorkerDelta(unittest.TestCase):
                     (directory / "source").write_text("source")
                 setup("first")
                 goals = ["other", "all"] if other_first else ["all", "other"]
-                args = ["--ninja", "-r", "-j1", "--use_ninja_validations",
-                        "--graph_capsules=reuse", "--capsule_engine=arena",
-                        "--capsule_snapshot=arena", "--capsule_refresh=delta", *goals]
-                off = ["--ninja", "-r", "-j1", "--use_ninja_validations",
-                       "--graph_capsules=off", *goals]
+                args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--use-ninja-validations",
+                        "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                        "--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta", *goals]
+                off = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--use-ninja-validations",
+                       "--internal-graph-capsules=off", *goals]
                 with mock.patch.dict(os.environ, env, clear=True), W05Worker(BINARY, worker_root) as worker:
                     self.assertEqual(worker.readiness, "ordinary-missing-seed")
                     parent = worker.process.pid
@@ -851,7 +851,7 @@ class WorkerDelta(unittest.TestCase):
                             for output in ("parent.cap", "normal.cap", "order.cap", "check.cap", "other.cap"):
                                 (directory / output).unlink(missing_ok=True)
                         stats = worker_root / f"stats-{index}.jsonl"
-                        update_args = [*args[:-2], f"--stats_json={stats}", *goals]
+                        update_args = [*args[:-2], f"--stats-json={stats}", *goals]
                         result = worker.request(update_args)
                         self.assertEqual(result["cache_admission"], "ordinary")
                         self.assertEqual(result["adopted_generation"], str(index))
@@ -882,7 +882,7 @@ class WorkerDelta(unittest.TestCase):
             (root / "Makefile").write_text(
                 "$(file >>conversion-count,x)\n.PHONY: all\nall: result.cap\n"
                 "result.cap: mid\n\t@cp mid result.cap\nmid: input\n\t@cp input mid\n")
-            args = ["--ninja", "--graph_capsules=reuse", "--capsule_engine=arena", "result.cap"]
+            args = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena", "result.cap"]
             for attempt in range(3):
                 subprocess.run([str(BINARY), *args], cwd=root, check=True,
                                capture_output=True, timeout=120)
@@ -946,9 +946,9 @@ class WorkerDelta(unittest.TestCase):
             root = Path(name)
             (root / "Makefile").write_text(".SUFFIXES:\nall: source\n\t@cp source all\n")
             (root / "source").write_text("current\n")
-            args = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", "all"]
+            args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", "all"]
             with mock.patch.dict(os.environ, {"OMKTR_WORKER_TEST_ORDINARY_PRECOMMIT_FAILURE": "1"}):
                 with W05Worker(BINARY, root) as worker:
                     self.assertEqual(worker.readiness, "ordinary-missing-seed")
@@ -980,9 +980,9 @@ class WorkerDelta(unittest.TestCase):
                 directory.mkdir()
                 (directory / "Makefile").write_text(makefile)
                 (directory / "base").write_text("fallback")
-            args = ["--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", "--capsule_validation=scan"]
+            args = ["--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", "--internal-capsule-validation=scan"]
             with W05Worker(BINARY, ordinary) as worker:
                 self.assertEqual(worker.readiness, "ordinary-missing-seed")
                 for index, expected in enumerate(("fallback", "selected")):
@@ -993,12 +993,12 @@ class WorkerDelta(unittest.TestCase):
                             for output in ("item.mid", "result.cap"):
                                 (directory / output).unlink(missing_ok=True)
                     stats = ordinary / f"stats-{index}.jsonl"
-                    update_args = [*args, f"--stats_json={stats}", "result.cap"]
+                    update_args = [*args, f"--stats-json={stats}", "result.cap"]
                     request = worker.request(update_args)
                     self.assertEqual(request["cache_admission"], "ordinary")
                     subprocess.run(["ninja", "-j1", "result.cap"], cwd=ordinary,
                                    check=True, capture_output=True, timeout=120)
-                    subprocess.run([str(BINARY), "-r", "-j1", "--graph_capsules=off",
+                    subprocess.run([str(BINARY), "-r", "-j1", "--internal-graph-capsules=off",
                                     "result.cap"], cwd=direct, check=True,
                                    capture_output=True, timeout=120)
                     self.assertEqual((ordinary / "result.cap").read_text(), expected)
@@ -1016,8 +1016,8 @@ class WorkerDelta(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="omktr-worker-ordinary-") as name:
             root = Path(name)
             goals = [f"goal{i}" for i in range(6)]
-            args = ["--ninja", "-j1", "--graph_capsules=reuse", "--capsule_engine=arena",
-                    "--capsule_snapshot=arena", "--capsule_refresh=delta", *goals]
+            args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                    "--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta", *goals]
             jobs = int(os.environ.get("OMKTR_TEST_NINJA_JOBS", "2"))
             ninja = ["ninja", f"-j{jobs}", *goals]
             (root / "shared").write_text("seed\n")
@@ -1053,7 +1053,7 @@ class WorkerDelta(unittest.TestCase):
                     else:
                         makefile.write_text(fixture(normal, True))
                     stats = root / f"stats-{index}.jsonl"
-                    update_args = [*args[:-6], f"--stats_json={stats}", *goals]
+                    update_args = [*args[:-6], f"--stats-json={stats}", *goals]
                     result = worker.request(update_args)
                     self.assertEqual(result["returncode"], 0, result["stderr"])
                     self.assertEqual(result["cache_admission"], "ordinary", result)
@@ -1204,9 +1204,9 @@ class WorkerDelta(unittest.TestCase):
             (foreign / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\noutput: source\n\t@cp source output\n")
             (foreign / "source").write_text("foreign\n")
-            subprocess.run([str(BINARY), "--ninja", "-j1", "--graph_capsules=reuse",
-                            "--capsule_engine=arena", "--capsule_snapshot=arena",
-                            "--capsule_refresh=delta", "all"], cwd=foreign,
+            subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                            "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                            "--internal-capsule-refresh=delta", "all"], cwd=foreign,
                            check=True, capture_output=True, timeout=120)
             (root / ".kati_capsules").write_bytes((foreign / ".kati_capsules").read_bytes())
             with W05Worker(BINARY, root) as worker:
@@ -1226,10 +1226,10 @@ class WorkerDelta(unittest.TestCase):
             output.write_text("")
             os.utime(output, (1, 1))
             env = dict(os.environ, r=name)
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta"]
-            stats_arg = f"--stats_json={stats}"
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta"]
+            stats_arg = f"--stats-json={stats}"
 
             def run(*command):
                 return subprocess.run(command, cwd=root, env=env, check=True,
@@ -1297,7 +1297,7 @@ class WorkerDelta(unittest.TestCase):
                     self.assertNotIn("converter_route", row)
                     unsupported[role] = row
             stats.unlink()
-            run(str(BINARY), "--ninja", "-j1", "--graph_capsules=off",
+            run(str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=off",
                 stats_arg, "all")
             off_row = json.loads(stats.read_text())
             off = off_row["converter_route"]
@@ -1312,7 +1312,7 @@ class WorkerDelta(unittest.TestCase):
             other.mkdir()
             (other / "Makefile").write_text("all:\n\t@true\n")
             stats.unlink()
-            subprocess.run([str(BINARY), *options, "--capsule_validation=journal",
+            subprocess.run([str(BINARY), *options, "--internal-capsule-validation=journal",
                             stats_arg, "all"], cwd=other, env=env, check=True,
                            capture_output=True, timeout=120)
             uninvoked = json.loads(stats.read_text())
@@ -1336,9 +1336,9 @@ class WorkerDelta(unittest.TestCase):
             source = root / "source"
             product = root / "output"
             stats = root / "stats.jsonl"
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", f"--stats_json={stats}", "all"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", f"--stats-json={stats}", "all"]
 
             def write_recipe(value):
                 makefile.write_text(
@@ -1466,10 +1466,10 @@ class WorkerDelta(unittest.TestCase):
                         "'$(ALPHA)' '$(BETA)' '$(GAMMA)' "
                         "\"$${ALPHA-unset}\" \"$${BETA-unset}\" "
                         "\"$${GAMMA-unset}\" > $@; printf x >> actions\n")
-                    args = ["--ninja", "-j1", "--graph_capsules=reuse",
-                            "--capsule_engine=arena", "--capsule_snapshot=arena",
-                            "--capsule_refresh=delta", "--emission_shards=force",
-                            f"--stats_json={root / 'stats.jsonl'}", "all"]
+                    args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                            "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                            "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                            f"--stats-json={root / 'stats.jsonl'}", "all"]
                     def run(*command):
                         return subprocess.run(command, cwd=root, env=env, check=True,
                                               capture_output=True, timeout=120)
@@ -1552,8 +1552,8 @@ class WorkerDelta(unittest.TestCase):
                     (reference / "Makefile").write_text((root / "Makefile").read_text())
                     (reference / "source").write_text("input")
                     ordinary_env = dict(env, r=str(reference))
-                    subprocess.run([str(BINARY), "--ninja", "-j1",
-                                    "--graph_capsules=off", "all"],
+                    subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "-j1",
+                                    "--internal-graph-capsules=off", "all"],
                                    cwd=reference, env=ordinary_env, check=True,
                                    capture_output=True, timeout=120)
                     subprocess.run(["ninja", "-j1", "all"], cwd=reference,
@@ -1574,10 +1574,10 @@ class WorkerDelta(unittest.TestCase):
                 stats = root / "stats.jsonl"
                 env = dict(os.environ, r=str(root), OMKTR_WORKSPACE_BUILD="1",
                            OMKTR_TEST_REQUEST_SIDECAR_MARKER=str(marker))
-                options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                           "--capsule_engine=arena", "--capsule_snapshot=arena",
-                           "--capsule_refresh=delta", "--emission_shards=force",
-                           f"--stats_json={stats}"]
+                options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                           "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                           "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                           f"--stats-json={stats}"]
 
                 def makefile(beta="two", beta_export=False, extra=False):
                     state = "export" if beta_export else "unexport"
@@ -1627,9 +1627,9 @@ class WorkerDelta(unittest.TestCase):
                     reference.mkdir()
                     (reference / "Makefile").write_text(makefile())
                     (reference / "source").write_text("source")
-                    args = [str(BINARY), "-j1", "--graph_capsules=off"]
+                    args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--ninja")
+                        args.append("--emit-ninja=.", "--no-cache")
                     result = subprocess.run([*args, "all"], cwd=reference, env=env,
                                             check=True, text=True, capture_output=True,
                                             timeout=120)
@@ -1828,9 +1828,9 @@ class WorkerDelta(unittest.TestCase):
                     reference.mkdir()
                     (reference / "Makefile").write_text(changed)
                     (reference / "source").write_text("source")
-                    args = [str(BINARY), "-j1", "--graph_capsules=off"]
+                    args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--ninja")
+                        args.append("--emit-ninja=.", "--no-cache")
                     subprocess.run([*args, "all", "observe"], cwd=reference,
                                    env=env, check=True, capture_output=True,
                                    timeout=120)
@@ -1874,13 +1874,13 @@ class WorkerDelta(unittest.TestCase):
                     (root / "shared").unlink(missing_ok=True)
                     (root / "actions").unlink(missing_ok=True)
                     stats = root / f"stats-{index}.jsonl"
-                    flags = (["--graph_capsules=reuse", "--capsule_engine=arena",
-                              "--capsule_snapshot=arena"] if mode == "reuse"
-                             else ["--graph_capsules=off"])
+                    flags = (["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                              "--internal-capsule-snapshot=arena"] if mode == "reuse"
+                             else ["--internal-graph-capsules=off"])
                     if mode != "direct":
-                        flags.append("--ninja")
+                        flags.append("--emit-ninja=.", "--no-cache")
                     subprocess.run([str(BINARY), "-j1", *flags,
-                                    f"--stats_json={stats}", *goals], cwd=root,
+                                    f"--stats-json={stats}", *goals], cwd=root,
                                    check=True, capture_output=True, timeout=120)
                     if mode != "direct":
                         subprocess.run(["ninja", "-j1", *goals], cwd=root,
@@ -1907,10 +1907,10 @@ class WorkerDelta(unittest.TestCase):
             env = dict(os.environ, r=str(root), OMKTR_WORKSPACE_BUILD="1")
             if mode == "allocation":
                 env["OMKTR_TEST_SCOPED_STAGE_INSPECTION_ALLOCATION"] = "1"
-            args = [str(BINARY), "--ninja", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", "--emission_shards=force",
-                    f"--stats_json={stats}", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                    f"--stats-json={stats}", "all"]
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\n"
                 "output: export ALPHA := one\noutput: source\n"
@@ -1953,10 +1953,10 @@ class WorkerDelta(unittest.TestCase):
                     else:
                         env["OMKTR_TEST_SCOPED_COPY_ALLOCATION"] = binding
                         env["OMKTR_TEST_SCOPED_COPY_MARKER"] = str(marker)
-                options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                           "--capsule_engine=arena", "--capsule_snapshot=arena",
-                           "--capsule_refresh=delta", "--emission_shards=force",
-                           f"--stats_json={stats}", "all"]
+                options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                           "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                           "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                           f"--stats-json={stats}", "all"]
                 (root / "Makefile").write_text(
                     "GLOBAL := global-value\n.SUFFIXES:\n.PHONY: all\n"
                     "all: output\noutput: export ALPHA := local-value\n"
@@ -1983,7 +1983,7 @@ class WorkerDelta(unittest.TestCase):
 
                 def ordinary():
                     (root / "output").unlink(missing_ok=True)
-                    subprocess.run([str(BINARY), "-j1", "--graph_capsules=off", "all"],
+                    subprocess.run([str(BINARY), "-j1", "--internal-graph-capsules=off", "all"],
                                    cwd=root, env=env, check=True,
                                    capture_output=True, timeout=120)
                     self.assertEqual((root / "output").read_text(),
@@ -2075,10 +2075,10 @@ class WorkerDelta(unittest.TestCase):
             stats = root / "stats.jsonl"
             env = dict(os.environ, r=str(root), OMKTR_WORKSPACE_BUILD="1",
                        OMKTR_TEST_SCOPED_MEMO_PARTIAL="1")
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta", "--emission_shards=force",
-                       f"--stats_json={stats}", "all"]
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                       f"--stats-json={stats}", "all"]
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\n"
                 "output: export ALPHA := one\noutput: unexport BETA := two\n"
@@ -2125,9 +2125,9 @@ class WorkerDelta(unittest.TestCase):
             (root / "Makefile").write_text(
                 "$(file >>evaluations,x)\n.SUFFIXES:\n.PHONY: all\n"
                 "all: output\noutput:\n\t@printf result > output\n")
-            args = ["--ninja", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", f"--stats_json={root / 'stats.jsonl'}",
+            args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", f"--stats-json={root / 'stats.jsonl'}",
                     "all"]
             with W05Worker(BINARY, root) as worker:
                 self.assertEqual(worker.readiness, "ordinary-missing-seed")
@@ -2159,10 +2159,10 @@ class WorkerDelta(unittest.TestCase):
             root = Path(name)
             stats = root / "stats.jsonl"
             env = dict(os.environ, r=name, OMKTR_WORKSPACE_BUILD="1")
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta", "--emission_shards=force",
-                       f"--stats_json={stats}", "all"]
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                       f"--stats-json={stats}", "all"]
             source_reference = "$<" if automatic else "source"
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\n"
@@ -2238,10 +2238,10 @@ class WorkerDelta(unittest.TestCase):
             root = Path(name)
             stats = root / "stats.jsonl"
             env = dict(os.environ, r=str(root), OMKTR_WORKSPACE_BUILD="1")
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta", "--emission_shards=force",
-                       f"--stats_json={stats}", "all"]
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                       f"--stats-json={stats}", "all"]
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\n"
                 "output: export VALUE := scoped\noutput: source\n"
@@ -2302,10 +2302,10 @@ class WorkerDelta(unittest.TestCase):
                 ".SUFFIXES:\n.PHONY: all\nall: output\noutput: " +
                 " ".join(sources) + "\n\t@cp $< $@; printf x >> actions\n")
             (root / "output").write_text("old\n")
-            args = ["--ninja", "-j1", "--emission_shards=force",
-                    "--graph_capsules=reuse", "--capsule_engine=arena",
-                    "--capsule_recipe_identity=full", "--capsule_validation=scan",
-                    "--capsule_refresh=restart", "--capsule_admission=forced"]
+            args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force",
+                    "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                    "--internal-capsule-recipe-identity=full", "--internal-capsule-validation=scan",
+                    "--internal-capsule-refresh=restart", "--internal-capsule-admission=forced"]
             prefix = "capsule.request_sidecar."
 
             def run(*command):
@@ -2318,7 +2318,7 @@ class WorkerDelta(unittest.TestCase):
                 (root / sources[0]).write_text(expected)
                 (root / "actions").unlink(missing_ok=True)
                 os.utime(root / "output", (1, 1))
-                run(str(BINARY), *args, f"--stats_json={stats}", "all")
+                run(str(BINARY), *args, f"--stats-json={stats}", "all")
                 row, = stats.read_text().splitlines()
                 decoded = json.loads(row)
                 counters = decoded["counters"]
@@ -2464,9 +2464,9 @@ class WorkerDelta(unittest.TestCase):
             stats = root / "stats.jsonl"
             env = dict(os.environ, r=str(root),
                        OMKTR_TEST_SCOPED_PRELUDE="refuse")
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta", f"--stats_json={stats}", "all"]
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta", f"--stats-json={stats}", "all"]
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\n"
                 "output: export VALUE := first\noutput: source\n"
@@ -2514,9 +2514,9 @@ class WorkerDelta(unittest.TestCase):
                 root = Path(name)
                 stats = root / "stats.jsonl"
                 env = dict(os.environ, r=str(root))
-                options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                           "--capsule_engine=arena", "--capsule_snapshot=arena",
-                           "--capsule_refresh=delta", f"--stats_json={stats}"]
+                options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                           "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                           "--internal-capsule-refresh=delta", f"--stats-json={stats}"]
 
                 def makefile(binding="first", exported=True, inherited=False):
                     prefix = "all: export PARENT = inherited\n" if inherited else ""
@@ -2619,9 +2619,9 @@ class WorkerDelta(unittest.TestCase):
                     reference.mkdir()
                     (reference / "Makefile").write_text(changed)
                     (reference / "source").write_text("source")
-                    args = [str(BINARY), "-j1", "--graph_capsules=off"]
+                    args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--ninja")
+                        args.append("--emit-ninja=.", "--no-cache")
                     subprocess.run([*args, "all", "observe"], cwd=reference,
                                    env=env, check=True, capture_output=True,
                                    timeout=120)
@@ -2653,9 +2653,9 @@ class WorkerDelta(unittest.TestCase):
                     (directory / "output").write_text("")
                     os.utime(directory / "output", (1, 1))
                     trace = directory / "stats.jsonl"
-                    args = [str(BINARY), "--ninja", "-j1",
-                            f"--graph_capsules={mode}", "--capsule_engine=arena",
-                            "--capsule_snapshot=arena", f"--stats_json={trace}",
+                    args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1",
+                            f"--internal-graph-capsules={mode}", "--internal-capsule-engine=arena",
+                            "--internal-capsule-snapshot=arena", f"--stats-json={trace}",
                             "all"]
                     subprocess.run(args, cwd=directory, env=env, check=True,
                                    capture_output=True, timeout=120)
@@ -2679,9 +2679,9 @@ class WorkerDelta(unittest.TestCase):
             env = dict(os.environ)
             env.pop("r", None)
             goals = ("a", "b", "c", "d")
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta", f"--stats_json={stats}"]
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta", f"--stats-json={stats}"]
             text = ".SUFFIXES:\n.PHONY: a b c d\n"
             for goal in goals:
                 text += (f"{goal}: {goal}-out\n{goal}-out: {goal}-in\n"
@@ -2725,9 +2725,9 @@ class WorkerDelta(unittest.TestCase):
                 stats = root / "stats.jsonl"
                 env = dict(os.environ)
                 env.pop("r", None)
-                options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                           "--capsule_engine=arena", "--capsule_snapshot=arena",
-                           "--capsule_refresh=delta", f"--stats_json={stats}"]
+                options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                           "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                           "--internal-capsule-refresh=delta", f"--stats-json={stats}"]
                 text = ".SUFFIXES:\n.PHONY: a b c d\n"
                 for goal in ("a", "b", "c", "d"):
                     command = "cat $< > $@" if goal in ("a", "c") else "cp $< $@"
@@ -2777,9 +2777,9 @@ class WorkerDelta(unittest.TestCase):
                 stats = root / "stats.jsonl"
                 env = dict(os.environ)
                 env.pop("r", None)
-                options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                           "--capsule_engine=arena", "--capsule_snapshot=arena",
-                           "--capsule_refresh=delta", f"--stats_json={stats}"]
+                options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                           "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                           "--internal-capsule-refresh=delta", f"--stats-json={stats}"]
 
                 def makefile(value, directory=root):
                     (directory / "Makefile").write_text(
@@ -2872,9 +2872,9 @@ class WorkerDelta(unittest.TestCase):
                     makefile("second", reference)
                     for path, value in (("a-in", "alpha"), ("b-in", "beta")):
                         (reference / path).write_text(value)
-                    args = [str(BINARY), "-j1", "--graph_capsules=off"]
+                    args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--ninja")
+                        args.append("--emit-ninja=.", "--no-cache")
                     subprocess.run([*args, *order, "observe"], cwd=reference,
                                    env=env, check=True, capture_output=True,
                                    timeout=120)
@@ -2904,13 +2904,13 @@ class WorkerDelta(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="omktr-worker-indexed-") as name:
             root = Path(name)
             stats = root / "stats.jsonl"
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", f"--stats_json={stats}",
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", f"--stats-json={stats}",
                          "a", "b"]
             env = dict(os.environ)
             if sharded:
-                arguments.insert(-2, "--emission_shards=force")
+                arguments.insert(-2, "--internal-emission-shards=force")
                 env["OMKTR_WORKSPACE_BUILD"] = "1"
             env.pop("r", None)
             env["OMKTR_WORKER_TEST_OLD_OWNER_PRESSURE"] = "1"
@@ -3311,9 +3311,9 @@ class WorkerDelta(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="omktr-component-pressure-") as name:
             root = Path(name)
             stats = root / "stats.jsonl"
-            args = ["--ninja", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", f"--stats_json={stats}", "all"]
+            args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", f"--stats-json={stats}", "all"]
             env = dict(os.environ)
             env.pop("r", None)
             def write(value):
@@ -3357,9 +3357,9 @@ class WorkerDelta(unittest.TestCase):
             root = Path(name)
             stats = root / "stats.jsonl"
             goals = [f"goal-{letter}" for letter in "abcdef"]
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", f"--stats_json={stats}", *goals]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", f"--stats-json={stats}", *goals]
             env = dict(os.environ)
             env.pop("r", None)
 
@@ -3617,9 +3617,9 @@ class WorkerDelta(unittest.TestCase):
             stats = root / "stats.jsonl"
             letters = "abcdef"
             goals = [f"goal-{letter}" for letter in letters]
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", f"--stats_json={stats}", *goals]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", f"--stats-json={stats}", *goals]
             env = dict(os.environ)
             env.pop("r", None)
 
@@ -3771,10 +3771,10 @@ class WorkerDelta(unittest.TestCase):
             goals = [f"goal-{letter}" for letter in "abcdef"]
             env = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
             env.pop("r", None)
-            args = ["--ninja", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_snapshot=arena",
-                    "--capsule_refresh=delta", "--emission_shards=force",
-                    f"--stats_json={stats}", *goals]
+            args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                    "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
+                    f"--stats-json={stats}", *goals]
             pressure = 1024 * 1024
 
             def write(step, padded=False):
@@ -3933,10 +3933,10 @@ class WorkerDelta(unittest.TestCase):
             source = root / "source"
             output = root / "output"
             stats = root / "stats.jsonl"
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", "--capsule_validation=journal",
-                         f"--stats_json={stats}", "all"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", "--internal-capsule-validation=journal",
+                         f"--stats-json={stats}", "all"]
 
             def recipe(value):
                 makefile.write_text(
@@ -3947,7 +3947,7 @@ class WorkerDelta(unittest.TestCase):
             source.write_text("one")
             output.write_text("old")
             os.utime(output, (1, 1))
-            subprocess.run([str(BINARY), "monitor", "start"], cwd=root,
+            subprocess.run([str(BINARY), "--monitor", "start"], cwd=root,
                            check=True, capture_output=True, timeout=10)
             try:
                 seed = subprocess.run([str(BINARY), *arguments], cwd=root,
@@ -3997,7 +3997,7 @@ class WorkerDelta(unittest.TestCase):
                         self.assertEqual(output.read_text(), "second:new")
                         self.assertGreater(output.stat().st_mtime_ns, settled)
             finally:
-                subprocess.run([str(BINARY), "monitor", "stop"], cwd=root,
+                subprocess.run([str(BINARY), "--monitor", "stop"], cwd=root,
                                check=True, capture_output=True, timeout=10)
 
     def test_journal_typed_worker_rechecks_write_after_serialized_receipt(self):
@@ -4006,10 +4006,10 @@ class WorkerDelta(unittest.TestCase):
             root = Path(name)
             env = dict(os.environ, OMKTR_WORKER_TEST_RECEIPT_BARRIER=str(root))
             stats = root / "stats.jsonl"
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", "--capsule_validation=journal",
-                         f"--stats_json={stats}", "all"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", "--internal-capsule-validation=journal",
+                         f"--stats-json={stats}", "all"]
 
             def recipe(value):
                 return (".SUFFIXES:\n.PHONY: all\nall: output\noutput: source\n"
@@ -4106,13 +4106,13 @@ class WorkerDelta(unittest.TestCase):
                     proceed = os.open(barrier / "continue", os.O_RDWR | os.O_NONBLOCK)
                     checks.callback(os.close, proceed)
                     monitor_env["OMKTR_WORKER_TEST_RECONCILE_BARRIER"] = str(barrier)
-                arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                             "--capsule_recipe_identity=full", "--capsule_engine=arena",
-                             "--capsule_snapshot=arena", "--capsule_validation=journal",
-                             "--capsule_refresh=delta", "--capsule_admission=forced",
-                             "--recipe_preparation=off", "--incremental_emission=off",
-                             "--resolved_subgraphs=off", "-f", "Makefile", "all"]
-                ordinary = ["--ninja", "-j1", "--graph_capsules=off", "-f", "Makefile", "all"]
+                arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                             "--internal-capsule-recipe-identity=full", "--internal-capsule-engine=arena",
+                             "--internal-capsule-snapshot=arena", "--internal-capsule-validation=journal",
+                             "--internal-capsule-refresh=delta", "--internal-capsule-admission=forced",
+                             "--internal-recipe-preparation=off", "--internal-incremental-emission=off",
+                             "--internal-resolved-subgraphs=off", "-f", "Makefile", "all"]
+                ordinary = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=off", "-f", "Makefile", "all"]
                 overlay = root / "overlay.mk"
                 output = root / "o0.cap"
                 related = root / "o23.cap"
@@ -4159,7 +4159,7 @@ class WorkerDelta(unittest.TestCase):
                     sibling_output = stat_record(related)
                     overlay.write_text("o0.cap: VALUE = scoped\n")
                     stats = root / "scope-stats.jsonl"
-                    profile_args = [f"--stats_json={stats}"] if diagnostic else []
+                    profile_args = [f"--stats-json={stats}"] if diagnostic else []
                     update = worker.request([*arguments, *profile_args])
                     self.assertEqual(update["returncode"], 0, update)
                     self.assertEqual(update["cache_admission"], "refused", update)
@@ -4234,7 +4234,7 @@ class WorkerDelta(unittest.TestCase):
                         self.assertEqual(stat_record(output), base_output)
                         no_conversion = root / "unexpected-stats.jsonl"
                         blocked = worker.request(
-                            [*arguments, *([f"--stats_json={no_conversion}"] if diagnostic else [])])
+                            [*arguments, *([f"--stats-json={no_conversion}"] if diagnostic else [])])
                         self.assertEqual(blocked["returncode"], 2, blocked)
                         self.assertEqual(blocked["cache_admission"], "refused-before-conversion")
                         self.assertFalse(no_conversion.exists())
@@ -4338,9 +4338,9 @@ class WorkerDelta(unittest.TestCase):
             root = Path(name)
             env = dict(os.environ, OMKTR_WORKER_TEST_PIN_BARRIER=name)
             env.pop("r", None)
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_snapshot=arena",
-                         "--capsule_refresh=delta", "all"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                         "--internal-capsule-refresh=delta", "all"]
 
             def recipe(value):
                 (root / "Makefile").write_text(
@@ -4426,8 +4426,8 @@ class WorkerDelta(unittest.TestCase):
                 (directory / "Makefile").write_text(
                     "$(shell python3 probe.py)\n"
                     "result.cap: input\n\t@printf '%s' " + value + " > $@\n")
-            arguments = ["--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             write("initial")
             for _ in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,
@@ -4452,8 +4452,8 @@ class WorkerDelta(unittest.TestCase):
                 if value is not None:
                     text += "result.cap: input\n\t@printf '%s' " + value + " > $@\n"
                 (directory / "Makefile").write_text(text)
-            arguments = ["--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             write("old")
             for attempt in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,
@@ -4495,8 +4495,8 @@ class WorkerDelta(unittest.TestCase):
                 if b_value is not None:
                     text += "b.cap: b.in\n\t@printf '%s' " + b_value + " > $@\n"
                 (directory / "Makefile").write_text(text)
-            arguments = ["--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "a.cap", "b.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "a.cap", "b.cap"]
             write("old-a", "old-b")
             for attempt in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,
@@ -4518,7 +4518,7 @@ class WorkerDelta(unittest.TestCase):
                 self.assertEqual(second["admission"], "adopted", second)
                 stats = directory / "reopen-stats.jsonl"
                 subprocess.run([str(BINARY), *arguments,
-                                f"--stats_json={stats}"], cwd=directory,
+                                f"--stats-json={stats}"], cwd=directory,
                                check=True, capture_output=True, timeout=120)
                 counters = {}
                 for line in stats.read_text().splitlines():
@@ -4550,8 +4550,8 @@ class WorkerDelta(unittest.TestCase):
                         "result.cap: source/input.mk\n"
                         "\t@printf '%s' initial > $@\n")
             (directory / "Makefile").write_text(makefile)
-            arguments = ["--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             seed_env = dict(os.environ, OMKTR_WORKER_MONITOR_ROOT="make-visible")
             for attempt in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,
@@ -4561,10 +4561,11 @@ class WorkerDelta(unittest.TestCase):
                     subprocess.run(["ninja", "-j1", "result.cap"],
                                    cwd=directory, check=True,
                                    capture_output=True, timeout=120)
-            subprocess.run([str(BINARY), "monitor", "start"], cwd=source,
+            subprocess.run([str(BINARY), "--monitor", "start"], cwd=source,
                            check=True, capture_output=True, timeout=10)
-            (directory / ".openmktr-monitor.sock").symlink_to(
-                source / ".openmktr-monitor.sock")
+            (directory / ".openmktr").mkdir(exist_ok=True)
+            (directory / ".openmktr/monitor.sock").symlink_to(
+                source / ".openmktr/monitor.sock")
             try:
                 with mock.patch.dict(os.environ, {
                         "OMKTR_WORKER_MONITOR_ROOT": "make-visible"}):
@@ -4581,7 +4582,7 @@ class WorkerDelta(unittest.TestCase):
                             arguments, execution_status="unknown")
                                         ["ordinary_validation_required"])
             finally:
-                subprocess.run([str(BINARY), "monitor", "stop"], cwd=source,
+                subprocess.run([str(BINARY), "--monitor", "stop"], cwd=source,
                                check=True, capture_output=True, timeout=10)
 
     def test_worker_monitor_topology_fallback_uses_ordinary_validation(self):
@@ -4592,8 +4593,8 @@ class WorkerDelta(unittest.TestCase):
             makefile = ("result.cap: input\n"
                         "\t@printf '%s' initial > $@\n")
             (directory / "Makefile").write_text(makefile)
-            arguments = ["--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             for attempt in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,
                                check=True, capture_output=True, timeout=120)
@@ -4601,7 +4602,7 @@ class WorkerDelta(unittest.TestCase):
                     subprocess.run(["ninja", "-j1", "result.cap"],
                                    cwd=directory, check=True,
                                    capture_output=True, timeout=120)
-            subprocess.run([str(BINARY), "monitor", "start"], cwd=directory,
+            subprocess.run([str(BINARY), "--monitor", "start"], cwd=directory,
                            check=True, capture_output=True, timeout=10)
             try:
                 with CapsuleWorker(BINARY, directory) as worker:
@@ -4616,7 +4617,7 @@ class WorkerDelta(unittest.TestCase):
                         arguments, execution_status="unknown")
                                     ["ordinary_validation_required"])
             finally:
-                subprocess.run([str(BINARY), "monitor", "stop"], cwd=directory,
+                subprocess.run([str(BINARY), "--monitor", "stop"], cwd=directory,
                                check=True, capture_output=True, timeout=10)
 
     def test_harness_adapter_keeps_receipt_and_revision_distinct(self):
@@ -4628,20 +4629,20 @@ class WorkerDelta(unittest.TestCase):
         fake.refresh.return_value = {"admission": "reconciled-unchecked"}
         with mock.patch("capsule_worker.CapsuleWorker", return_value=fake):
             adapter = W05Worker("binary", "directory")
-        result = adapter.request(["--ninja"])
+        result = adapter.request(["--emit-ninja=.", "--no-cache"])
         self.assertEqual(result["cache_admission"], "adopted")
         with self.assertRaises(ValueError):
-            adapter.refresh(["--ninja"], base_generation="7")
-        result = adapter.refresh(["--ninja"], base_generation="generation-dir",
+            adapter.refresh(["--emit-ninja=.", "--no-cache"], base_generation="7")
+        result = adapter.refresh(["--emit-ninja=.", "--no-cache"], base_generation="generation-dir",
                                  execution_status="failed")
-        fake.refresh.assert_called_once_with(["--ninja"], env=None,
+        fake.refresh.assert_called_once_with(["--emit-ninja=.", "--no-cache"], env=None,
                                              base_generation="7",
                                              execution_status="failed")
         self.assertEqual(result["cache_admission"], "reconciled-unchecked")
         fake.request.return_value["published_generation"] = ""
-        adapter.request(["--ninja"])
+        adapter.request(["--emit-ninja=.", "--no-cache"])
         with self.assertRaises(ValueError):
-            adapter.refresh(["--ninja"], base_generation="")
+            adapter.refresh(["--emit-ninja=.", "--no-cache"], base_generation="")
     def test_legacy_response_shapes(self):
         with tempfile.TemporaryDirectory(prefix="omktr-worker-protocol-") as temporary:
             worker = CapsuleWorker.__new__(CapsuleWorker)
@@ -4661,20 +4662,20 @@ class WorkerDelta(unittest.TestCase):
                  mock.patch("capsule_worker._fixed_environment", return_value=()), \
                  mock.patch("capsule_worker._umask", return_value=0):
                 worker._read = lambda: fields([b"capsule-worker-response-v1", *common])
-                self.assertEqual(worker.request(["--ninja", "all"])["returncode"], 0)
+                self.assertEqual(worker.request(["--emit-ninja=.", "--no-cache", "all"])["returncode"], 0)
                 worker._read = lambda: fields([b"capsule-worker-response-v2", *common,
                                                b"0", b"", b"0", b"not-staged",
                                                b"0", b"0", b"0", b"0", b"0"])
-                response = worker.request(["--ninja", "all"], update=True)
+                response = worker.request(["--emit-ninja=.", "--no-cache", "all"], update=True)
                 self.assertEqual(response["admission"], "not-staged")
                 self.assertEqual(response["admission_detail"], "")
 
     def test_lifecycle_ordinary_useful_conversion_and_failed_execution(self):
-        flags = ["--ninja", "-j1", "--graph_capsules=reuse", "--capsule_engine=arena"]
+        flags = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena"]
         with tempfile.TemporaryDirectory(prefix="omktr-worker-lifecycle-") as name:
             root = Path(name)
             stats = root / "stats.jsonl"
-            arguments = [*flags, f"--stats_json={stats}", "all"]
+            arguments = [*flags, f"--stats-json={stats}", "all"]
             makefile = root / "Makefile"
             effects = root / "conversions"
             makefile.write_text("$(file >>conversions,one)\nall: output\n"
@@ -4682,7 +4683,7 @@ class WorkerDelta(unittest.TestCase):
             with W05Worker(BINARY, root, lifecycle_diagnostics=True,
                            measure_lifecycle=True) as worker:
                 self.assertEqual(worker.readiness, "ordinary-missing-seed")
-                refused = worker.request([*flags, "--ninja_dir=other", "all"])
+                refused = worker.request([*flags, "--output-dir=other", "all"])
                 self.assertEqual(refused["returncode"], 2)
                 self.assertEqual(refused["cache_admission"], "refused-before-conversion")
                 self.assertEqual(refused["lifecycle"]["publication"], "not-run")
@@ -4769,8 +4770,8 @@ class WorkerDelta(unittest.TestCase):
                 sort_keys=True), flush=True)
 
     def test_lifecycle_distinguishes_skipped_and_failed_publication(self):
-        arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                     "--capsule_engine=arena", "all"]
+        arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-engine=arena", "all"]
         with tempfile.TemporaryDirectory(prefix="omktr-publication-lifecycle-") as name:
             root = Path(name)
             (root / "Makefile").write_text("all:\n\t@:\n")
@@ -4806,8 +4807,8 @@ class WorkerDelta(unittest.TestCase):
                         "\t@printf '%s' initial > $@\n"
                         "mid: input\n\t@cp $< $@\n")
             (directory / "Makefile").write_text(makefile)
-            arguments = ["--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             for attempt in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,
                                check=True, stdout=subprocess.PIPE,
@@ -4839,7 +4840,7 @@ class WorkerDelta(unittest.TestCase):
                 conversions_before = (directory / "conversion-count").read_text()
                 update_stats = directory / "update-stats.jsonl"
                 update_arguments = [*arguments[:-1],
-                                    f"--stats_json={update_stats}",
+                                    f"--stats-json={update_stats}",
                                     arguments[-1]]
                 result = worker.request(update_arguments, update=True)
                 conversions_after = (directory / "conversion-count").read_text()
@@ -4878,7 +4879,7 @@ class WorkerDelta(unittest.TestCase):
                 self.assertEqual(syntax["admission"], "not-staged")
                 stats = directory / "next-stats.jsonl"
                 followup = worker.request([*arguments[:-1],
-                                           f"--stats_json={stats}",
+                                           f"--stats-json={stats}",
                                            arguments[-1]])
                 self.assertEqual(followup["returncode"], 0, followup["stderr"])
                 counters = {}
@@ -4943,8 +4944,8 @@ class WorkerDelta(unittest.TestCase):
             makefile = directory / "Makefile"
             text = ("result.cap: input\n"
                     "\t@printf '%s' initial > $@\n")
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             ninja = ["ninja", "-j1", "result.cap"]
             makefile.write_text(text)
             for attempt in range(3):
@@ -5000,8 +5001,8 @@ class WorkerDelta(unittest.TestCase):
                     "%.mid: %.alt\n\t@cp $< $@\n" +
                     "unused:\n\t@printf '%s' '" + "x" * 600 + "' >/dev/null\n")
             (directory / "Makefile").write_text(text)
-            common = ["--ninja", "--graph_capsules=reuse",
-                      "--capsule_engine=arena"]
+            common = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                      "--internal-capsule-engine=arena"]
             for attempt in range(3):
                 subprocess.run([str(BINARY), *common, "a.cap", "b.cap"],
                                cwd=directory, check=True, stdout=subprocess.PIPE,
@@ -5015,7 +5016,7 @@ class WorkerDelta(unittest.TestCase):
                 (directory / "Makefile").write_text(
                     text.replace("@cp $< $@", "@cat $< > $@", 1))
                 stats = directory / "mixed-update-stats.jsonl"
-                updated = worker.request([*common, f"--stats_json={stats}",
+                updated = worker.request([*common, f"--stats-json={stats}",
                                           "a.cap", "b.cap"], update=True)
                 counters = {}
                 for line in stats.read_text().splitlines():
@@ -5041,8 +5042,8 @@ class WorkerDelta(unittest.TestCase):
                     "$(file >>conversion-count,x)\n"
                     "result.cap: mid\n\t@printf '%s' '" + str(value) + "' > $@\n"
                     "mid: input\n\t@cp $< $@\n")
-            arguments = ["--ninja", "-j1", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "result.cap"]
+            arguments = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "result.cap"]
             write(0)
             for attempt in range(3):
                 subprocess.run([str(BINARY), *arguments], cwd=directory,

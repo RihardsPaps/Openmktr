@@ -5,7 +5,7 @@ These measurements used a retired preset. For current builds, see
 [Default results](../../docs/ninja-performance.md#default-on-six-projects).
 
 Paired single-sample `-j8` measurements against GNU Make on Gentoo Linux x86_64.
-The candidate used `--graph_optimizations=aggressive --use_ninja_phony_output`
+The candidate used `--internal-graph-optimizations=aggressive --use-ninja-phony-output`
 and the Ninja `build` entrypoint. Each JSON report contains the environment,
 executable hashes, archive hashes, output checks, and per-scenario timings. The
 adjacent `*-commands.jsonl` files preserve the full command and resource-usage

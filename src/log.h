@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use the unified Openmktr command and option names.
 // Remove unused logging macros.
 // Remove the redundant self-include from the diagnostic interface.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -82,7 +83,7 @@ void ReportError(std::string message);
   ERROR("%s:%d: %s", __FILE__, __LINE__, #c)
 
 // Set of logging functions that will automatically colorize lines that have
-// location information when --color_warnings is set.
+// location information when --color-warnings is set.
 void ColorWarnLog(const char* file, int line, const char* msg);
 void ColorErrorLog(const char* file, int line, const char* msg);
 

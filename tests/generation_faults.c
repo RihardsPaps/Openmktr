@@ -134,7 +134,8 @@ int fsync(int fd) {
         _exit(95);
     }
     if (strstr(path, ".omktr-generations/")) {
-      if ((strstr(path, ".kati_resolved.chunk-") && Fail("chunk-sync")) ||
+      if ((strstr(path, "/manifest") && Fail("manifest-sync")) ||
+          (strstr(path, ".kati_resolved.chunk-") && Fail("chunk-sync")) ||
           (strstr(path, "/.omktr-emission-leaf-") &&
            Fail("emission-leaf-sync")) ||
           (strstr(path, "/.omktr-emission-index-") &&

@@ -1,4 +1,9 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share compiler driver recognition without expanding inferred depfiles.
+// Honor declared directory recipes before adopting Ninja-created parents.
+// Capture missing user-header dependencies during literal compilation.
+// Infer supported compiler depfiles by default and unify helper flags.
+// Respect ignored prerequisites for existing outputs on first use.
 // Encode explicit timestamp adoption in the recipe identity.
 // Keep carriage returns in exported assignments out of Ninja syntax.
 // Preserve literal pipes in build paths through Ninja variable expansion.
@@ -194,6 +199,7 @@
 #include "io.h"
 #include "log.h"
 #include "ninja_launcher.h"
+#include "process.h"
 #include "recipe_state.h"
 #include "resolved_graph.h"
 #include "stats.h"
@@ -313,8 +319,7 @@ static bool ParseCompiler(std::string*,
                           std::string*,
                           bool,
                           bool,
-                          CompileAction*,
-                          bool driver_only = false);
+                          CompileAction*);
 
 bool GetDepfileFromCommand(std::string* cmd,
                            std::string* out,
@@ -328,10 +333,8 @@ bool ParseCompileAction(const std::string& command, CompileAction* action) {
   return ParseCompiler(&copy, nullptr, true, false, action);
 }
 
-bool IsCompilerCommand(const std::string& command) {
-  std::string copy = command;
-  CompileAction action;
-  return ParseCompiler(&copy, nullptr, true, false, &action, true);
+std::string CompileAction::DependencyFlags(const std::string& file) {
+  return " -MMD -MF " + ShellQuote(file);
 }
 
 // Infer only a literal compiler invocation. Shell syntax, response files and
@@ -340,8 +343,7 @@ static bool ParseCompiler(std::string* cmd,
                           std::string* out,
                           bool relaxed_flags,
                           bool copy_for_makefile,
-                          CompileAction* action,
-                          bool driver_only) {
+                          CompileAction* action) {
   std::vector<std::string> owned_words;
   std::vector<std::string_view> words;
   if (relaxed_flags) {
@@ -430,10 +432,7 @@ static bool ParseCompiler(std::string* cmd,
     return false;
   std::string_view name = Basename(words[compiler]);
   if (action) {
-    size_t version = name.rfind('-');
-    if (version != name.npos && version + 1 < name.size() &&
-        name.find_first_not_of("0123456789.", version + 1) == name.npos)
-      name = name.substr(0, version);
+    name = UnversionedToolName(name);
     for (std::string_view suffix :
          {"-clang", "-clang++", "-gcc", "-g++", "-cc", "-c++"})
       if (HasSuffix(name, suffix) && name.size() > suffix.size()) {
@@ -441,13 +440,19 @@ static bool ParseCompiler(std::string* cmd,
         break;
       }
   }
+  // Plain diagnostics can accompany a compilation without reading exported
+  // staging paths. The literal parser has already excluded shell expansions.
+  if (action && !compiler &&
+      (name == "cat" || name == "echo" || name == "printf"))
+    action->staging_independent = true;
   const bool assembler = name == "nasm" || name == "yasm";
-  if (!assembler && name != "clang" && name != "clang++" && name != "cc" &&
-      name != "c++" && name != "gcc" && name != "g++")
+  if (!assembler && !IsCompilerDriverName(name))
     return false;
 
-  if (driver_only)
-    return true;
+  if (action) {
+    action->driver = true;
+    action->staging_independent = compiler == 0;
+  }
   bool compile = false;
   bool dependencies = false;
   std::string_view output;
@@ -491,6 +496,7 @@ static bool ParseCompiler(std::string* cmd,
       }
       if (!ParseCompiler(&flattened, nullptr, true, false, action))
         return false;
+      action->infer_dependencies = false;
       action->arguments = std::move(owned_words);
       return true;
     } else if (word == "--" || word == "-E" || word == "-S" || word == "-M" ||
@@ -544,6 +550,19 @@ static bool ParseCompiler(std::string* cmd,
       action->depfile = depfile.empty()
                             ? std::string(StripExt(action->output)) + ".d"
                             : std::string(depfile);
+    // Leave wrappers, preprocessor overrides and user dependency options
+    // alone. Only add flags for a literal, single C/C++ translation unit.
+    const auto ext = GetExt(source);
+    action->infer_dependencies =
+        compiler == 0 && !dependencies && depfile.empty() &&
+        (ext == ".c" || ext == ".C" || ext == ".cc" || ext == ".cpp" ||
+         ext == ".cxx") &&
+        std::none_of(words.begin() + 1, words.end(), [](std::string_view arg) {
+          return HasPrefix(arg, "-M") || HasPrefix(arg, "-x") ||
+                 HasPrefix(arg, "-fdep") || HasPrefix(arg, "-save-temps") ||
+                 HasPrefix(arg, "-frecord") || arg == "-fsyntax-only" ||
+                 arg == "-###";
+        });
     if (compiler && words.front().find('=') != std::string_view::npos)
       owned_words.insert(owned_words.begin(), "env");
     action->arguments = std::move(owned_words);
@@ -2124,7 +2143,14 @@ class NinjaGenerator {
       std::string prefix = include_environment ? c.environment_prefix : "";
       if (!preserve_newlines && prefix.find_first_of("\r\n") != prefix.npos)
         prefix = EncodeShellScript(prefix) + "; ";
-      const std::string script = prefix + c.cmd;
+      std::string script = prefix + c.cmd;
+      // The directory marker forces Ninja to create its parent before the
+      // recipe runs. A literal `mkdir $@` must still allow subsequent steps.
+      if (!preserve_newlines && HasSuffix(name, "/") &&
+          HasPrefix(c.cmd, "mkdir ") &&
+          (c.cmd.substr(6) == name || c.cmd.substr(6) == ShellQuote(name) ||
+           c.cmd.substr(6) == std::string("\"") + name + "\""))
+        script.insert(prefix.size() + 6, "-p ");
       if (preserve_newlines)
         encoded_script = EncodeShellScript(script);
       const char* in =
@@ -2169,12 +2195,10 @@ class NinjaGenerator {
       node->depfile_var->Eval(ev_, depfile);
       return true;
     }
-    if (!g_flags.detect_depfiles &&
-        !g_flags.GraphOptimizationEnabled("depfiles"))
+    if (!g_flags.GraphOptimizationEnabled("depfiles"))
       return false;
 
-    return GetDepfileFromCommand(cmd_buf, depfile,
-                                 g_flags.GraphOptimizationEnabled("depfiles"));
+    return GetDepfileFromCommand(cmd_buf, depfile, true);
   }
 
   std::string StableEmissionPath() const {
@@ -2201,9 +2225,9 @@ class NinjaGenerator {
       AppendGraphString(part, &emission_context_);
     std::string options;
     for (bool option :
-         {g_flags.detect_android_echo, g_flags.detect_depfiles,
-          g_flags.emit_sandbox_disabled, g_flags.use_ninja_phony_output,
-          use_pinned_recipes_, !intermediate_proof_nodes_.empty()})
+         {g_flags.detect_android_echo, g_flags.emit_sandbox_disabled,
+          g_flags.use_ninja_phony_output, use_pinned_recipes_,
+          !intermediate_proof_nodes_.empty()})
       options += option ? '1' : '0';
     AppendGraphString(options, &emission_context_);
     emission_cache_.Load(StableEmissionPath(), emission_context_);
@@ -2817,7 +2841,21 @@ class NinjaGenerator {
           }
           count += compilers.back().size();
         }
-        if (!ambiguous && count) {
+        if (!ambiguous && !count && commands.size() == 1 && !node->oneshell &&
+            !commands.front().ignore_error) {
+          CompileAction action;
+          if (ParseCompileAction(commands.front().cmd, &action) &&
+              action.infer_dependencies &&
+              action.output == node->output.str()) {
+            AbsPath(GetFilename(".kati-inferred-deps%s-") +
+                        GraphDigest(node->output.str()) + ".tmp",
+                    &inferred_depfile);
+            depfile_commands = commands;
+            depfile_commands.front().cmd +=
+                CompileAction::DependencyFlags(inferred_depfile);
+            inferred_depfile_from_recipe = true;
+          }
+        } else if (!ambiguous && count) {
           inferred_depfile_from_recipe = true;
           if (count == 1) {
             for (const auto& candidates : compilers)
@@ -2950,7 +2988,21 @@ class NinjaGenerator {
         std::string identity = "OMKTR_RECIPE1\n" + node->output.str();
         // Directory markers and VPATH providers are aliases of existing
         // filesystem objects, not ordinary generated file outputs.
-        if (g_flags.adopt_current || directory_output || vpath_output)
+        bool adopt = g_flags.adopt_current || directory_output || vpath_output;
+        // -o explicitly trusts this consumer's timestamps with that input
+        // omitted, even on first use. Keep an existing normal receipt in
+        // its original format so -o alone cannot force a rebuild. The
+        // runtime guard still checks all other inputs and recipe changes.
+        if (!adopt && !g_flags.old_files.empty() &&
+            std::any_of(node->deps.begin(), node->deps.end(),
+                        [](const NamedDepNode& dep) {
+                          return VirtualFile(dep.first, g_flags.old_files);
+                        })) {
+          std::string prior;
+          adopt = !ReadNinjaRecipeState(recipe_state + ".success", &prior) ||
+                  AdoptsCurrentOutput(prior);
+        }
+        if (adopt)
           identity += '\0';
         std::string command_identity = cmd_buf;
         if (!commands.front().runtime_sidecar.empty()) {
@@ -2999,10 +3051,16 @@ class NinjaGenerator {
       // or regenerate unrelated files when the next graph is emitted.
       if (!intermediate_proof_nodes_.empty())
         cmd_buf = "unset KATI_NINJA_GOALS KATI_NINJA_DEFAULT_GOALS; " + cmd_buf;
-      const std::string recipe_unchanged =
+      std::string recipe_unchanged =
           recipe_state.empty() ? ""
           : has_depfile        ? "false && "
                                : "[ \"$${KATI_RECIPE_CHANGED:-0}\" != 1 ] && ";
+      // Ninja creates the marker's parent before executing this rule. For
+      // a previously missing directory only the marker proves its recipe ran.
+      if (directory_output && !output_metadata.IsDirectory())
+        recipe_unchanged +=
+            "[ -e " + EscapeCommandEnvironment(ShellQuote(directory_marker)) +
+            " ] && ";
       // Make's declared prerequisite list omits Ninja's depfile inputs. Never
       // let it suppress a scheduled compiler recipe in a managed workspace.
       // Keep commands stable before/after first output creation and restore.
@@ -3647,8 +3705,8 @@ class NinjaGenerator {
     const DepNode& node = *nn.node;
     if (g_flags.is_dry_run || nn.commands.size() != 1 || g_flags.is_touch ||
         g_flags.is_question || g_flags.keep_going || g_flags.load_limit_set ||
-        g_flags.detect_depfiles || node.depfile_var || node.ninja_pool_var ||
-        node.is_notparallel || node.precious || !node.validations.empty() ||
+        node.depfile_var || node.ninja_pool_var || node.is_notparallel ||
+        node.precious || !node.validations.empty() ||
         !node.wait_groups.empty() || !node.DoubleColon().for_cmd.empty()) {
       return false;
     }
@@ -4174,7 +4232,7 @@ class NinjaGenerator {
         g_flags.use_ninja_phony_output || g_flags.make_level ||
         g_flags.is_dry_run || g_flags.is_touch || g_flags.is_question ||
         g_flags.keep_going || g_flags.load_limit_set ||
-        g_flags.detect_depfiles || nodes_.size() < kMinimumChildren)
+        nodes_.size() < kMinimumChildren)
       return false;
     std::unordered_set<std::string> children;
     std::string key;
@@ -4840,7 +4898,7 @@ class NinjaGenerator {
     }
 
     fprintf(stderr,
-            "kati: Ninja graph stats: nodes=%zu recipes=%zu commands=%zu "
+            "omktr: Ninja graph stats: nodes=%zu recipes=%zu commands=%zu "
             "dependencies=%zu phony=%zu recursive=%zu pools=%zu "
             "max_dependencies=%zu leaf_recipes=%zu critical_path=%zu\n",
             nodes_.size(), recipe_nodes, recipe_commands, dependency_edges,
@@ -4848,7 +4906,7 @@ class NinjaGenerator {
             leaf_recipes, critical_path);
     if (recursive_edges != 0) {
       fprintf(stderr,
-              "kati: Ninja scheduling note: recursive commands hide their "
+              "omktr: Ninja scheduling note: recursive commands hide their "
               "child graph from Ninja; inspect child Kati scheduling too.\n");
     }
   }

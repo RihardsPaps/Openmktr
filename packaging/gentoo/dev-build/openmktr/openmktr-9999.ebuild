@@ -72,13 +72,14 @@ src_test() {
 }
 
 src_install() {
-	dobin omktr packaging/gentoo/omktr-portage
-	python_fix_shebang tools/omktr_workspace.py
-	newbin tools/omktr_workspace.py omktr-workspace
-	python_fix_shebang validation/incremental.py
-	newbin validation/incremental.py omktr-compare
+	dobin omktr
+	exeinto /usr/libexec/openmktr
+	doexe packaging/gentoo/omktr-portage
+	insinto /usr/libexec/openmktr
+	newins tools/omktr_workspace.py workspace.py
+	newins validation/incremental.py compare.py
 	python_fix_shebang tools/omktr_manager.py
-	newbin tools/omktr_manager.py omktr-manager
+	newexe tools/omktr_manager.py omktr-manager
 	if use gui; then
 		insinto /usr/share/applications
 		doins packaging/gentoo/openmktr-manager.desktop

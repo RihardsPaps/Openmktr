@@ -5,7 +5,7 @@ for each run you want to compare.
 
 ~~~sh
 omktr -j4 --timeline=/tmp/direct.json all
-omktr build -j4 --timeline=/tmp/managed.json all
+omktr --ninja -j4 --timeline=/tmp/managed.json all
 ~~~
 
 Open the resulting JSON in Perfetto's trace viewer. For a quick summary, the
@@ -18,7 +18,7 @@ event format, with timestamps and durations in microseconds.
 
 - Phase events cover evaluation, graph generation and execution where available.
   A managed build reports the generator as one validation and generation phase.
-  Running `omktr --ninja --timeline=generator.json` records generation alone.
+  Running `omktr --emit-ninja=. --timeline=generator.json` records generation alone.
 - For Direct builds, target events report freshness decisions. Recipe events
   show exit status and flag recursive calls. Each target ID identifies one
   output. Its parent IDs point to consumers. The critical flag marks a longest

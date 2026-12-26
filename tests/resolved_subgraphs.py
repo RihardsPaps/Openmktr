@@ -56,8 +56,8 @@ class ResolvedSubgraphs(unittest.TestCase):
     def generate(self, mode='reuse', extra=()):
         self.sequence += 1
         stats = self.root / f'stats-{self.sequence}.jsonl'
-        self.command([BINARY, '--ninja', *ALL_FEATURES,
-                      f'--resolved_subgraphs={mode}', f'--stats_json={stats}', *extra])
+        self.command([BINARY, '--emit-ninja=.', '--no-cache', *ALL_FEATURES,
+                      f'--internal-resolved-subgraphs={mode}', f'--stats-json={stats}', *extra])
         records = [json.loads(x) for x in stats.read_text().splitlines()]
         self.counters = {k: v for r in records for k, v in r['counters'].items()}
         self.command(['ninja', '-j4', '-f', 'build.ninja'])
@@ -117,17 +117,17 @@ class ResolvedSubgraphs(unittest.TestCase):
             (self.root / name).write_text(name)
         self.write('.PHONY: all\nall: x y\nx y: a b a | order\n'
                    '\t@printf "%s" "$<;$^;$+;$|;$@;$*" > $@\n')
-        self.generate(extra=('--recipe_preparation=reuse', '--incremental_emission=reuse'))
+        self.generate(extra=('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse'))
         expected = (self.root / 'x').read_text()
-        self.generate(extra=('--recipe_preparation=reuse', '--incremental_emission=reuse'))
+        self.generate(extra=('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse'))
         self.assertGreaterEqual(self.count('bypasses'), 2)
         self.assertGreater(self.count('done_hits'), 0)
         (self.root / 'x').unlink()
-        self.generate(extra=('--recipe_preparation=reuse', '--incremental_emission=reuse'))
+        self.generate(extra=('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse'))
         self.assertEqual((self.root / 'x').read_text(), expected)
-        self.generate('off', extra=('--recipe_preparation=reuse', '--incremental_emission=reuse'))
+        self.generate('off', extra=('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse'))
         (self.root / 'x').unlink()
-        self.generate('off', extra=('--recipe_preparation=reuse', '--incremental_emission=reuse'))
+        self.generate('off', extra=('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse'))
         self.assertEqual((self.root / 'x').read_text(), expected)
 
     def test_new_implicit_candidate_below_cached_parent(self):
@@ -160,7 +160,7 @@ class ResolvedSubgraphs(unittest.TestCase):
                     return payload[index + 1], payload[index + 3]
             self.fail('missing reachable resolved record: ' + target)
         self.fixture(3)
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.generate(extra=extra)
         self.generate(extra=extra)
         previous_key, previous_result = entry('o1')
@@ -249,7 +249,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         (self.root / 'src' / 'alias').write_text('source')
         text = ('VPATH = src\n.PHONY: all\nall: out\nout: alias\n'
                 '\t@printf "%s" "$<" > $@\nalias:\n\t@:\n')
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.write(text)
         self.generate(extra=extra)
         self.generate(extra=extra)
@@ -266,7 +266,7 @@ class ResolvedSubgraphs(unittest.TestCase):
     def test_unconsumed_child_scope_does_not_change_parent_result(self):
         text = ('.PHONY: all\nall: parent\nparent: child\n\t@cp $< $@\n'
                 'child: V = old\nchild:\n\t@printf "%s" "$(V)" > $@\n')
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.write(text)
         self.generate(extra=extra)
         self.generate(extra=extra)
@@ -288,7 +288,7 @@ class ResolvedSubgraphs(unittest.TestCase):
     def test_unread_scope_binding_reuses_static_inputs_but_new_export_does_not(self):
         text = ('.PHONY: all\nall: out\nout: UNUSED = old\nout:\n'
                 '\t@printf "%s" "literal $$UNUSED" > $@\n')
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.write(text)
         self.generate(extra=extra)
         self.generate(extra=extra)
@@ -316,13 +316,13 @@ class ResolvedSubgraphs(unittest.TestCase):
         lease = (old / '.lease').open('a+')
         fcntl.flock(lease, fcntl.LOCK_SH)
         try:
-            for phase in ('chunk-sync', 'manifest-rename', 'current-rename'):
+            for phase in ('chunk-sync', 'manifest-rename', 'manifest-sync', 'current-rename'):
                 marker = self.root / (phase + '.marker')
                 env = dict(os.environ, LD_PRELOAD=str(library),
                            OMKTR_TEST_GENERATION_FAULT=phase,
                            OMKTR_TEST_FAULT_MARKER=str(marker))
-                failed = subprocess.run([str(BINARY), '--ninja', *ALL_FEATURES,
-                                         '--resolved_subgraphs=reuse'], cwd=self.root, env=env,
+                failed = subprocess.run([str(BINARY), '--emit-ninja=.', '--no-cache', *ALL_FEATURES,
+                                         '--internal-resolved-subgraphs=reuse'], cwd=self.root, env=env,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout)
                 self.assertEqual(marker.read_text(), phase)
@@ -364,7 +364,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         self.write('SELECT = TEXT\nTEXT = $(shell cat input)\n.PHONY: all\nall: ' +
                    ' '.join(f'o{i}' for i in range(15)) + '\n' +
                    ''.join(f'o{i}: input\n\t@printf "%s" "$($(SELECT))" > $@\n' for i in range(15)))
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         for _ in range(3):
             self.generate(extra=extra)
         self.assertGreater(self.counters.get('recipe_preparation.coherent_keys', 0), 0)
@@ -386,7 +386,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         (self.root / 'earlier.mk').write_text('# initially no candidate\n')
         (self.root / 'selected.mk').write_text('%.out: %.src\n\t@cp $< $@\n')
         self.write('include earlier.mk selected.mk\n.PHONY: all\nall: x.out\n')
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.generate(extra=extra)
         self.generate(extra=extra)
         def identity():
@@ -499,7 +499,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         self.write('export EXPORTED = yes\n.PHONY: all\nall:\n\t@$(MAKE) -f Child\n')
         for mode in ['off', 'reuse']:
             self.command([BINARY, *ALL_FEATURES,
-                          f'--resolved_subgraphs={mode}', '-j4'])
+                          f'--internal-resolved-subgraphs={mode}', '-j4'])
             self.assertEqual((self.root / 'child').read_text(), 'yes')
         self.generate()
         self.generate()
@@ -510,7 +510,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         self.write('SELECT := TEXT\nTEXT = $(shell cat $<)\n.PHONY: all\nall: ' +
                    ' '.join(f'o{i}' for i in range(50)) + '\n' +
                    ''.join(f'o{i}: input\n\t@printf "%s" "$($(SELECT))" > $@\n' for i in range(50)))
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         for i in range(4):
             with (self.root / 'Makefile').open('a') as stream:
                 stream.write(f'\n.PHONY: witness{i}\nall: witness{i}\nwitness{i}:\n')
@@ -523,7 +523,7 @@ class ResolvedSubgraphs(unittest.TestCase):
 
     def test_static_prepared_batches_after_recipe_and_global_edits(self):
         self.fixture(50)
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.generate(extra=extra)
         self.generate(extra=extra)
         self.assertGreaterEqual(self.counters.get('recipe_preparation.static_bypasses', 0), 50)
@@ -549,7 +549,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         self.fixture(20)
         self.text = self.text.replace('VALUE = old', 'VALUE = $(INNER)\nINNER = old')
         self.write(self.text)
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.generate(extra=extra)
         self.generate(extra=extra)
         self.assertGreaterEqual(self.counters.get('recipe_preparation.static_bypasses', 0), 20)
@@ -557,8 +557,8 @@ class ResolvedSubgraphs(unittest.TestCase):
         previous = pointer.resolve()
         previous_bytes = previous.read_bytes()
         self.write(self.text.replace('INNER = old', 'INNER = new'))
-        limited = subprocess.run([str(BINARY), '--ninja', *ALL_FEATURES,
-                                  '--resolved_subgraphs=reuse', *extra], cwd=self.root,
+        limited = subprocess.run([str(BINARY), '--emit-ninja=.', '--no-cache', *ALL_FEATURES,
+                                  '--internal-resolved-subgraphs=reuse', *extra], cwd=self.root,
                                  preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024)),
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
         self.assertNotEqual(limited.returncode, 0, limited.stdout)
@@ -571,7 +571,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         self.assertGreaterEqual(self.counters.get('recipe_preparation.static_bypasses', 0), 20)
 
     def test_later_parent_export_invalidates_prepared_scope_identity(self):
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         text = ('.PHONY: all first second shared\nall: first second\n'
                 'first: V = first\nsecond: V = second\n'
                 'second: export NEW = old\nfirst second: shared\n'
@@ -597,7 +597,7 @@ class ResolvedSubgraphs(unittest.TestCase):
                             'first: export OLD = kept\nfirst: shared\n'
                             'second: V = other\nsecond: dir/../shared\n'
                             'shared:\n\t@printf "%s" "$${OLD-unset}" > result\n')
-                    extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+                    extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
                     self.write(text)
                     self.generate(mode, extra=extra)
                     self.generate(mode, extra=extra)
@@ -667,7 +667,7 @@ class ResolvedSubgraphs(unittest.TestCase):
     def test_reused_vpath_proof_regenerates_for_earlier_provider(self):
         # The shared boundary is resolved live by the first consumer. A
         # separate private input is only observed by the retained second one.
-        for mode in ('--resolved_subgraphs=reuse', '--graph_capsules=reuse'):
+        for mode in ('--internal-resolved-subgraphs=reuse', '--internal-graph-capsules=reuse'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 for path in ('early', 'late'):
@@ -684,8 +684,8 @@ class ResolvedSubgraphs(unittest.TestCase):
 
                 def generate():
                     stats.unlink(missing_ok=True)
-                    for command in ([BINARY, '--ninja', '--regen', '-j1', mode,
-                                     '--stats_json=stats.jsonl', 'all'],
+                    for command in ([BINARY, '--emit-ninja=.', '-j1', mode,
+                                     '--stats-json=stats.jsonl', 'all'],
                                     ['ninja', '-j2', 'all']):
                         result = subprocess.run(command, cwd=root, text=True,
                                                 stdout=subprocess.PIPE,
@@ -699,7 +699,7 @@ class ResolvedSubgraphs(unittest.TestCase):
                 # Force a conversion via an unrelated change after settling.
                 (root / 'early/other').touch()
                 counters = generate()
-                counter = ('resolved.direct_adoptions' if mode.startswith('--resolved')
+                counter = ('resolved.direct_adoptions' if mode.startswith('--internal-resolved')
                            else 'capsule.accepted_packets')
                 self.assertGreater(counters.get(counter, 0), 0)
                 self.assertIn('late/shared late/shared late/input', (root / 'two.cap').read_text())
@@ -732,7 +732,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         (self.root / 'item.seed').write_text('generated')
         text = ('VPATH = sources\n.PHONY: all\nall: result\n'
                 'result: item.c\n\t@cp $< $@\n')
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.write(text)
         self.generate(extra=extra)
         self.generate(extra=extra)
@@ -749,7 +749,7 @@ class ResolvedSubgraphs(unittest.TestCase):
         text = ('VPATH = sources\n.PHONY: all\nall: result\n'
                 'result: item.c\n\t@cp $< $@\n'
                 '%.c: %.seed\n\t@cp $< $@\n')
-        extra = ('--recipe_preparation=reuse', '--incremental_emission=reuse')
+        extra = ('--internal-recipe-preparation=reuse', '--internal-incremental-emission=reuse')
         self.write(text)
         self.generate(extra=extra)
         self.generate(extra=extra)
@@ -792,11 +792,11 @@ class ResolvedSubgraphs(unittest.TestCase):
 
     def test_opt_in_and_feature_ablation(self):
         self.fixture()
-        for extra in [('--graph_optimizations=off',),
-                      ('--disable_graph_optimization=resolved_subgraphs',)]:
+        for extra in [('--internal-graph-optimizations=off',),
+                      ('--internal-disable-graph-optimization=resolved_subgraphs',)]:
             self.generate('reuse', extra)
             self.assertEqual(self.count('calls'), 0)
-        result = self.command([BINARY, '--resolved_subgraphs=unknown'], check=False)
+        result = self.command([BINARY, '--internal-resolved-subgraphs=unknown'], check=False)
         self.assertNotEqual(result.returncode, 0)
 
 if __name__ == '__main__':

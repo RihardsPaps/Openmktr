@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Read bounded recipe records without allocating a separate stdio stream.
+// Share metadata probes with implicit-rule projection validation.
 // Batch literal wildcard probes without sharing the glob cache with workers.
 // Borrow stable observation keys for repeated wildcard lookups.
 // Include the exception propagation declarations used by metadata workers.
@@ -82,6 +84,7 @@
 #include "graph_capsule.h"
 #include "graph_optimization.h"
 #include "log.h"
+#include "scoped_fd.h"
 #include "stats.h"
 #include "strutil.h"
 
@@ -290,7 +293,6 @@ bool ObserveFile(const char* path, struct stat* st) {
   return ObserveFile(std::string(path), st);
 }
 
-bool ObserveFileImpl(const std::string& name, struct stat* st, bool capture);
 bool ObserveFile(const std::string& name, struct stat* st) {
   return ObserveFileImpl(name, st, true);
 }
@@ -546,40 +548,38 @@ static bool ReadRecipeState(const std::string& path,
     return ReadPackedRecipeState(path, state);
   }
   const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
-  const int fd = open(path.c_str(), flags | (receipt ? O_NOFOLLOW : 0));
-  if (fd < 0)
-    return false;
+  ScopedFd fd(open(path.c_str(), flags | (receipt ? O_NOFOLLOW : 0)));
   struct stat info;
-  if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
-      static_cast<uint64_t>(info.st_size) > limit) {
-    close(fd);
+  if (fd.get() < 0 || fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size < 0 || static_cast<uint64_t>(info.st_size) > limit)
     return false;
-  }
-  FILE* stream = fdopen(fd, "rb");
-  if (!stream) {
-    close(fd);
-    return false;
-  }
+
+  // Most output receipts fit in one read. Validate both the open file
+  // and the current directory entry before trusting its contents.
   char buffer[8192];
-  size_t count;
-  while ((count = fread(buffer, 1, sizeof(buffer), stream)) != 0) {
-    if (count > limit - state->size()) {
-      fclose(stream);
+  for (;;) {
+    const ssize_t count = HANDLE_EINTR(read(fd.get(), buffer, sizeof(buffer)));
+    if (count < 0 || static_cast<size_t>(count) > limit - state->size())
       return false;
-    }
+    if (!count)
+      break;
     state->append(buffer, count);
+    if (receipt && state->size() >= static_cast<size_t>(info.st_size))
+      break;
   }
-  bool valid = !ferror(stream) && HasPrefix(*state, "OMKTR_RECIPE1\n");
-  if (valid && receipt) {
-    struct stat after, named;
-    const auto identity = GetFileIdentityFromStat(info);
-    valid = state->size() == static_cast<size_t>(info.st_size) &&
-            fstat(fd, &after) == 0 && lstat(path.c_str(), &named) == 0 &&
-            GetFileIdentityFromStat(after) == identity &&
-            GetFileIdentityFromStat(named) == identity;
-  }
-  fclose(stream);
-  return valid;
+  if (!HasPrefix(*state, "OMKTR_RECIPE1\n"))
+    return false;
+  if (!receipt)
+    return true;
+  struct stat after, named;
+  if (state->size() != static_cast<size_t>(info.st_size) ||
+      fstat(fd.get(), &after) != 0 || lstat(path.c_str(), &named) != 0)
+    return false;
+  char original[256], current[256];
+  const auto identity = FormatStatIdentity(info, original, sizeof(original));
+  return !identity.empty() &&
+         FormatStatIdentity(after, current, sizeof(current)) == identity &&
+         FormatStatIdentity(named, current, sizeof(current)) == identity;
 }
 
 bool ReadNinjaRecipeState(const std::string& path, std::string* state) {

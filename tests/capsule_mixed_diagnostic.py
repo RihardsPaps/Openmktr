@@ -39,9 +39,9 @@ def run_case(binary, mode):
                 (root / "Makefile").write_text(changed_makefile)
             stats = root / f"stats-{sequence}.jsonl"
             subprocess.run(
-                [str(binary), "--ninja", "--graph_capsules=reuse",
-                 "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                 f"--stats_json={stats}", *targets],
+                [str(binary), "--emit-ninja=.", "--internal-graph-capsules=reuse",
+                 "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                 f"--stats-json={stats}", *targets],
                 cwd=root, env=env, check=True,
             )
             subprocess.run(["ninja", "-j1", *targets], cwd=root, env=env, check=True)
@@ -67,7 +67,7 @@ def run_case(binary, mode):
             # Keep the path identical. Interned paths can affect .VARIABLES order.
             (root / "change.cap").unlink()
             (root / "observer").unlink()
-            subprocess.run([str(binary), "--ninja", "--graph_capsules=off", *targets],
+            subprocess.run([str(binary), "--emit-ninja=.", "--internal-graph-capsules=off", *targets],
                            cwd=root, env=env, check=True)
             subprocess.run(["ninja", "-j1", *targets], cwd=root, env=env, check=True)
             assert observations == [(root / "observer").read_bytes()] * 2

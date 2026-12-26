@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-REPLAY = "--enable_graph_optimization=statement_replay"
+REPLAY = "--internal-enable-graph-optimization=statement_replay"
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,7 +25,7 @@ class ArgumentExpansion(unittest.TestCase):
             env = os.environ.copy()
             for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL"):
                 env.pop(key, None)
-            for flags in ([], ["build"], ["build", REPLAY], ["build", REPLAY]):
+            for flags in ([], ["--ninja"], ["--ninja", REPLAY], ["--ninja", REPLAY]):
                 with self.subTest(flags=flags):
                     run = subprocess.run(
                         [str(BINARY), *flags, "-j4", "all"], cwd=root, env=env,

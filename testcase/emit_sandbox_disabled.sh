@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -31,12 +32,12 @@ test:
 EOF
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
-  # Make doesn't support --emit_sandbox_disabled.
+  # Make doesn't support --emit-sandbox-disabled.
   echo "Default: sandbox_disabled NOT found"
   echo "With flag: sandbox_disabled found"
 else
   # 1. Default case
-  ${mk} --ninja > /dev/null
+  ${mk} --emit-ninja=. > /dev/null
   if grep -q "sandbox_disabled = true" build.ninja; then
     echo "Default: sandbox_disabled found"
   else
@@ -44,7 +45,7 @@ else
   fi
 
   # 2. With flag
-  ${mk} --ninja --emit_sandbox_disabled > /dev/null
+  ${mk} --emit-ninja=. --emit-sandbox-disabled > /dev/null
   if grep -q "sandbox_disabled = true" build.ninja; then
     echo "With flag: sandbox_disabled found"
   else

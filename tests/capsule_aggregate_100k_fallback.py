@@ -18,9 +18,9 @@ with tempfile.TemporaryDirectory(prefix="aggregate-100k-") as name:
     env.pop("r", None)
     def run(label, target):
         stats = root / (label + ".jsonl")
-        subprocess.run([str(binary), "--ninja", "-j1", "--graph_capsules=reuse",
-                        "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                        f"--stats_json={stats}", target], cwd=root, env=env,
+        subprocess.run([str(binary), "--emit-ninja=.", "-j1", "--internal-graph-capsules=reuse",
+                        "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                        f"--stats-json={stats}", target], cwd=root, env=env,
                        check=True, timeout=600)
         subprocess.run(["ninja", "-j1", target], cwd=root, env=env,
                        check=True, timeout=600)

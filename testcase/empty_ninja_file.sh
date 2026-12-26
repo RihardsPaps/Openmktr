@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -21,7 +22,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This just tests that kati doesn't crash when using --empty_ninja_file
+# This just tests that kati doesn't crash when using --empty-ninja-file
 
 set -u
 
@@ -33,8 +34,8 @@ result:
 EOF
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
-  # Make doesn't support --empty_ninja_file
+  # Make doesn't support --empty-ninja-file
   ${mk} --warn 2>&1
 else
-  ${mk} --ninja --empty_ninja_file --warn 2>&1
+  ${mk} --emit-ninja=. --empty-ninja-file --warn 2>&1
 fi

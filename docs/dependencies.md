@@ -33,7 +33,7 @@ FIFO jobserver support and interruption-status fixes. Direct mode does not launc
 Ninja. Python provides the jobserver test's FIFOs; GNU Make is not a reference-test
 dependency. Explicit Ninja job counts override its inherited GNU FIFO jobserver;
 Openmktr's private recursive reservations and load admission remain separate.
-The managed `omktr build` command now omits its automatic `-j` when a valid
+The managed `omktr --ninja` command now omits its automatic `-j` when a valid
 inherited FIFO is present and no command-line `-j` was supplied. Explicit and
 clustered job options retain priority. Missing, non-FIFO and ambiguous path
 encodings keep the existing local job limit; dry runs retain their prior path.

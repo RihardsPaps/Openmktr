@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resolve directory edges only as declared and retain explicit chain targets.
 // Keep prerequisite ordering and stems local to each double-colon recipe.
 // Share directory-aware pattern stems between recipes and second expansion.
 // Keep the complete output set for explicit grouped actions.
@@ -220,7 +221,7 @@ void MakeDep(Evaluator* ev,
              const std::vector<Symbol>& targets,
              std::vector<NamedDepNode>* nodes,
              std::vector<std::unique_ptr<DepNode>>* storage,
-             bool add_parent_directory_edges = true);
+             bool main_graph = true);
 
 void MakeDep(Evaluator* ev,
              const std::vector<const Rule*>& rules,
@@ -228,7 +229,7 @@ void MakeDep(Evaluator* ev,
              const std::vector<Symbol>& targets,
              std::vector<ResolvedRoot>* nodes,
              std::vector<std::unique_ptr<DepNode>>* storage,
-             bool add_parent_directory_edges = true);
+             bool main_graph = true);
 
 bool IsSpecialTarget(Symbol output);
 

@@ -31,9 +31,9 @@ with tempfile.TemporaryDirectory(prefix="omktr-aggregate-action-direct-") as nam
             os.utime(root / "output", (1, 1))
         stats = root / f"stats-{sequence}.jsonl"
         subprocess.run(
-            [str(binary), "--ninja", "--graph_capsules=reuse",
-             "--capsule_engine=arena", "--capsule_snapshot=arena", "--capsule_recipe_identity=full",
-             f"--stats_json={stats}", "all"],
+            [str(binary), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+             "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena", "--internal-capsule-recipe-identity=full",
+             f"--stats-json={stats}", "all"],
             cwd=root, env=env, check=True,
         )
         subprocess.run(["ninja", "-j1", "all"], cwd=root, env=env, check=True)
@@ -78,8 +78,8 @@ with tempfile.TemporaryDirectory(prefix="omktr-aggregate-action-direct-") as nam
     retained_builds = [line for line in (root / "build.ninja").read_text().splitlines()
                        if line.startswith("build ")]
     subprocess.run(
-        [str(binary), "--ninja", "--graph_capsules=off",
-         "--capsule_engine=arena", "--capsule_snapshot=arena", "--capsule_recipe_identity=full", "all"],
+        [str(binary), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=off",
+         "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena", "--internal-capsule-recipe-identity=full", "all"],
         cwd=root, env=env, check=True,
     )
     ordinary_builds = [line for line in (root / "build.ninja").read_text().splitlines()
@@ -109,9 +109,9 @@ def negative_case(mode):
         def convert(label, capsules="reuse"):
             stats = root / f"{label}.jsonl"
             subprocess.run(
-                [str(binary), "--ninja", f"--graph_capsules={capsules}",
-                 "--capsule_engine=arena", "--capsule_snapshot=arena", "--capsule_recipe_identity=full",
-                 f"--stats_json={stats}", "all"],
+                [str(binary), "--emit-ninja=.", "--no-cache", f"--internal-graph-capsules={capsules}",
+                 "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena", "--internal-capsule-recipe-identity=full",
+                 f"--stats-json={stats}", "all"],
                 cwd=root, env=env, check=True,
             )
             counters = {}
@@ -176,11 +176,11 @@ def dollar_path_case(label):
         if label == "dollar":
             tool = root / "omktr$literal"
             shutil.copy2(binary, tool)
-            command = [str(tool), "--ninja"]
+            command = [str(tool), "--emit-ninja=.", "--no-cache"]
         else:
             build = root / "build$literal"
             build.mkdir()
-            command = [str(binary), "--ninja", f"--ninja_dir={build}"]
+            command = [str(binary), f"--emit-ninja={build}", "--no-cache"]
         (root / "Makefile").write_text(
             ".SUFFIXES:\n.PHONY: all\nall: output\noutput: source\n"
             "\t@cp source output\n"
@@ -192,9 +192,9 @@ def dollar_path_case(label):
             os.utime(root / "output", (1, 1))
             stats = root / f"{label}-{sequence}.jsonl"
             subprocess.run(
-                [*command, "--graph_capsules=reuse",
-                 "--capsule_engine=arena", "--capsule_snapshot=arena",
-                 "--capsule_recipe_identity=full", f"--stats_json={stats}", "all"],
+                [*command, "--internal-graph-capsules=reuse",
+                 "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                 "--internal-capsule-recipe-identity=full", f"--stats-json={stats}", "all"],
                 cwd=root, env=env, check=True,
             )
             counters = {}

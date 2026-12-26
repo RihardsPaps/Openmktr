@@ -1,6 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
-// Batch independent literal wildcard probes during graph validation.
-// Share bounded filesystem workers with generation publication.
+// Reuse metadata without capturing stronger evidence during projection
+// validation. Batch independent literal wildcard probes during graph
+// validation. Share bounded filesystem workers with generation publication.
 // Share the bounded stat identity encoding with generation validation.
 // Expose bounded batches for independent filesystem checks.
 // Publish retained recipe payloads through byte views.
@@ -142,6 +143,8 @@ class ScopedFileObservations {
 // a nested snapshot is destroyed and another occupies the same address.
 // A shared FileObservationCache deliberately retains its snapshot token.
 uint64_t ActiveFileObservationToken();
+// Projection validation records its own narrower observation on success.
+bool ObserveFileImpl(const std::string& name, struct stat* st, bool capture);
 bool ObserveFile(const char* path, struct stat* st);
 bool ObserveFile(const std::string& path, struct stat* st);
 bool ObserveExists(const std::string& path);

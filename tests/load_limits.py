@@ -105,7 +105,7 @@ class LoadLimits(unittest.TestCase):
         child.communicate()
 
     def test_forms_and_zero_serialization(self):
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             for option in (['-l0'], ['-l', '0'], ['--load-average=0'],
                            ['--max-load=0'], ['-kl0']):
                 with self.subTest(mode=mode, option=option):
@@ -114,7 +114,7 @@ class LoadLimits(unittest.TestCase):
                     self.assertEqual(self.counts(), [0, 1, 4])
 
     def test_inheritance_and_overrides(self):
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             for inherited in ('-l0', '-l 0', '--load-average=0', '--max-load=0', '-kl0'):
                 with self.subTest(mode=mode, inherited=inherited):
                     self.reset_counts()
@@ -132,7 +132,7 @@ class LoadLimits(unittest.TestCase):
 
     def test_invalid_limits(self):
         for value in ('-1', 'nan', 'inf', '1x', '', '1e999', '1e-999'):
-            for mode in ([], ['build']):
+            for mode in ([], ['--ninja']):
                 with self.subTest(value=value, mode=mode):
                     output = self.run_tool(*mode, '--load-average=' + value, success=False)
                     self.assertIn('Invalid load-average limit', output)
@@ -142,7 +142,7 @@ class LoadLimits(unittest.TestCase):
 
     def test_failed_sampling_warns_once_and_serializes(self):
         env = self.controlled_load('failed')
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             self.reset_counts()
             output = self.run_tool(*mode, '-j4', '-l1000000', env=env)
             self.assertEqual(self.counts(), [0, 1, 4])
@@ -150,7 +150,7 @@ class LoadLimits(unittest.TestCase):
 
     def test_subnormal_limits(self):
         env = self.controlled_load('1')
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             for value in ('1e-308', '5e-324'):
                 self.reset_counts()
                 self.run_tool(*mode, '-j4', '-l' + value, env=env)
@@ -159,7 +159,7 @@ class LoadLimits(unittest.TestCase):
     def test_positive_load_transition_and_late_sampling_failure(self):
         env = {**self.env, **self.controlled_load()}
         self.barrier_makefile()
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             for late_failure in (False, True):
                 with self.subTest(mode=mode, late_failure=late_failure):
                     for pattern in ('start-*', 'done-*', 'release-*'):
@@ -210,7 +210,7 @@ class LoadLimits(unittest.TestCase):
         os.mkfifo(fifo)
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
         self.addCleanup(os.close, fd)
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             for child_flags, serial in (('', True), ('-l', False), ('-l1e100 -l0', True)):
                 with self.subTest(mode=mode, child_flags=child_flags):
                     os.write(fd, b'xxxx')
@@ -226,7 +226,7 @@ class LoadLimits(unittest.TestCase):
                     self.assertEqual(len(os.read(fd, 32)), 4)
 
     def test_legacy_launcher_load_override(self):
-        self.run_tool('--ninja', '--regen', '-j4', '-l1e100')
+        self.run_tool('--emit-ninja=.', '-j4', '-l1e100')
         self.reset_counts()
         result = subprocess.run(['sh', './ninja.sh', '-j4', '-l', '0'],
                                 cwd=self.cwd, env=self.env, capture_output=True,
@@ -236,7 +236,7 @@ class LoadLimits(unittest.TestCase):
 
     def test_launcher_end_of_options(self):
         for generation in ('', '-l1e100'):
-            self.run_tool('--ninja', '--regen', '-j4', *([generation] if generation else []))
+            self.run_tool('--emit-ninja=.', '-j4', *([generation] if generation else []))
             for options in (['-j4'], ['-j4', '-l0']):
                 for reserved in (False, True):
                     self.reset_counts()
@@ -257,12 +257,12 @@ class LoadLimits(unittest.TestCase):
         (child / 'worker.py').write_text((self.cwd / 'worker.py').read_text())
         (child / 'counts').symlink_to('../counts')
         (self.cwd / 'Makefile').write_text(
-            '.PHONY: all\nall:\n\t@"$(MAKE)" build -C child\n')
+            '.PHONY: all\nall:\n\t@"$(MAKE)" --ninja -C child\n')
         fifo = self.cwd / 'fifo'
         os.mkfifo(fifo)
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
         self.addCleanup(os.close, fd)
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             os.write(fd, b'xxxx')
             self.reset_counts()
             self.run_tool(*mode, '-j4', '-l2.5',
@@ -271,7 +271,7 @@ class LoadLimits(unittest.TestCase):
             self.assertEqual(len(os.read(fd, 32)), 4)
 
     def test_launcher_preserves_ninja_operands_and_tool_arguments(self):
-        self.run_tool('--ninja', '--regen', '-l1e100')
+        self.run_tool('--emit-ninja=.', '-l1e100')
         (self.cwd / '-l0').write_text((self.cwd / 'build.ninja').read_text())
         for args in (['-f', '-l0', '-t', 'targets'], ['-t', 'commands'],
                      ['-tcommands'], ['-t', 'query', 'all']):
@@ -286,7 +286,7 @@ class LoadLimits(unittest.TestCase):
         for generation, runtime, serial in (('1000000', '0', True),
                                              ('0', '1000000', False)):
             with self.subTest(generation=generation, runtime=runtime):
-                self.run_tool('--ninja', '--regen', '-j4', '-l' + generation)
+                self.run_tool('--emit-ninja=.', '-j4', '-l' + generation)
                 self.reset_counts()
                 result = subprocess.run(['sh', './ninja.sh', '-j4', '-l', runtime],
                                         cwd=self.cwd, env=self.env, capture_output=True,
@@ -304,7 +304,7 @@ class LoadLimits(unittest.TestCase):
             '.PHONY: all\nall:\n\t@"$(MAKE)" -f grandchild.mk\n')
         (self.cwd / 'Makefile').write_text(
             '.PHONY: all\nall:\n\t@"$(MAKE)" -f child.mk -l\n')
-        self.run_tool('--ninja', '--regen', '-j4', '-l1000000')
+        self.run_tool('--emit-ninja=.', '-j4', '-l1000000')
         self.reset_counts()
         result = subprocess.run(['sh', './ninja.sh', '-j4', '-l0'],
                                 cwd=self.cwd, env=self.env, capture_output=True,
@@ -319,7 +319,7 @@ class LoadLimits(unittest.TestCase):
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
         self.addCleanup(os.close, fd)
         env = {**self.env, **self.controlled_load('10'), 'KATI_JOBSERVER_FIFO': str(fifo)}
-        for mode in ([], ['build']):
+        for mode in ([], ['--ninja']):
             os.write(fd, b'xxxx')
             (self.cwd / 'Makefile').write_text(
                 '.PHONY: all a b c d\nall: a b c d\na b c d:\n'

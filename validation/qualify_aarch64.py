@@ -31,10 +31,14 @@ def trial(root, binary):
     subprocess.run(["sh", root / "trial/install.sh", "--versioned", prefix], check=True)
     tool = prefix / "bin/omktr"
     subprocess.run([tool, "--compare", "--help"], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([tool, "workspace", "--help"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([tool, "--workspace", "--help"], check=True, stdout=subprocess.DEVNULL)
+    (root / "Makefile").write_text("build:\n\t@echo literal > result\n")
+    subprocess.run([prefix / "bin/omktr", "build"], cwd=root, check=True)
+    if (root / "result").read_text() != "literal\n":
+        raise ValueError("Installed Make entry point failed to run the build goal")
     digests = set()
-    for mode, options in (("direct", []), ("managed", ["build"]),
-                          ("standalone", ["--ninja", "--regen"])):
+    for mode, options in (("direct", []), ("managed", ["--ninja"]),
+                          ("standalone", ["--emit-ninja=."])):
         tree = root / mode
         tree.mkdir()
         (tree / "Makefile").write_text("all: check\ncheck: check.c\n\t@clang $< -o $@\n")

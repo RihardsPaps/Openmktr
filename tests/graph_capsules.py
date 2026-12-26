@@ -36,14 +36,14 @@ class CapsuleFixture:
 
     def ninja_args(self, mode="reuse"):
         jobs = os.environ.get("OMKTR_TEST_NINJA_JOBS")
-        options = [] if mode is None else [f"--graph_capsules={mode}"]
-        return ["--ninja", *(["-j" + jobs] if jobs else []), *options]
+        options = [] if mode is None else [f"--internal-graph-capsules={mode}"]
+        return ["--emit-ninja=.", "--no-cache", *(["-j" + jobs] if jobs else []), *options]
 
     def generate(self, mode="reuse", extra=(), check=True, env=None, execute=True):
         self.sequence += 1
         stats = self.root / f"stats-{self.sequence}.jsonl"
         result = self.run_command([BINARY, *self.ninja_args(mode),
-                                   f"--stats_json={stats}", *extra, "all"], check, env)
+                                   f"--stats-json={stats}", *extra, "all"], check, env)
         self.counters = {}
         if result.returncode == 0:
             for row in stats.read_text().splitlines():
@@ -89,8 +89,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             f"{name}: input\n\t@printf '%s' '$(VALUE) $@' > $@\n"
             for name in "abcdef") +
             "d: VALUE = $(shell printf x >> effects; printf local)\n")
-        flags = ("--capsule_engine=arena", "--capsule_recipe_identity=full",
-                 "--capsule_admission=forced", "--recipe_preparation=off")
+        flags = ("--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                 "--internal-capsule-admission=forced", "--internal-recipe-preparation=off")
         self.generate(extra=flags, execute=False)
         self.assertGreater(self.counters.get("recipe.static_inspection_hits", 0), 0)
         self.assertFalse((self.root / "effects").exists())
@@ -104,8 +104,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         selected = self.fixture(2)
         other = "".join(f"extra{i}.cap: s0\n\t@cp $< $@\n" for i in range(1024))
         self.write(selected + other)
-        flags = ("--capsule_engine=arena", "--capsule_recipe_identity=full",
-                 "--capsule_admission=forced", "--resolved_subgraphs=off")
+        flags = ("--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                 "--internal-capsule-admission=forced", "--internal-resolved-subgraphs=off")
         for _ in range(3):
             self.generate(extra=flags)
             self.assertLessEqual(self.count("arena.declarations"), 3)
@@ -126,10 +126,10 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 for output in ("left", "right", "result"):
                     (self.root / output).unlink(missing_ok=True)
                 stats = self.root / f"{mode}-stats.jsonl"
-                options = ["--ninja"] if mode == "ninja" else []
+                options = ["--emit-ninja=.", "--no-cache"] if mode == "ninja" else []
                 self.run_command([BINARY, *options, "-r", "-j1",
-                                  "--graph_capsules=off", "--resolved_subgraphs=off",
-                                  f"--stats_json={stats}", "all"])
+                                  "--internal-graph-capsules=off", "--internal-resolved-subgraphs=off",
+                                  f"--stats-json={stats}", "all"])
                 if mode == "ninja":
                     self.run_command(["ninja", "-j1", "all"])
                 self.assertEqual((self.root / "result").read_text(), "seedseed")
@@ -144,7 +144,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_auto_cheap_skips_store_and_advances_successful_horizon(self):
         text = self.fixture(1)
-        options = ("--capsule_engine=arena", "--capsule_admission=auto")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
         for horizon in range(1, 4):
             self.write(text + f"UNUSED = {horizon}\n")
             self.generate(extra=options)
@@ -195,7 +195,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_auto_refuses_over_budget_model_key_before_store(self):
         self.fixture(1)
-        self.generate(extra=("--capsule_engine=arena", "--capsule_admission=auto",
+        self.generate(extra=("--internal-capsule-engine=arena", "--internal-capsule-admission=auto",
                              "LONG_UNUSED=" + "x" * 8192))
         self.assertEqual(self.count("admission.reset_key_budget"), 1)
         self.assertEqual(self.count("admission.skipped_acquisition"), 1)
@@ -215,11 +215,11 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 ".SUFFIXES:\n.PHONY: all\nall: output\n"
                 "output: source\n\t@cat $< > $@\n")
             stats = root / "stats.jsonl"
-            options = (["--graph_capsules=off"] if mode == "off" else
-                       ["--graph_capsules=reuse", "--capsule_engine=arena",
-                        "--capsule_admission=" + mode])
-            subprocess.run([str(BINARY), "--ninja", "-j1", *options,
-                            f"--stats_json={stats}", "all"], cwd=root, env=env,
+            options = (["--internal-graph-capsules=off"] if mode == "off" else
+                       ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                        "--internal-capsule-admission=" + mode])
+            subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", *options,
+                            f"--stats-json={stats}", "all"], cwd=root, env=env,
                            check=True, capture_output=True, timeout=120)
             subprocess.run(["ninja", "-j1", "all"], cwd=root, env=env,
                            check=True, capture_output=True, timeout=120)
@@ -235,7 +235,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                                    for mode in ("off", "auto", "forced")})
 
     def test_auto_calibrates_once_per_class_across_100_edits(self):
-        options = ("--capsule_engine=arena", "--capsule_admission=auto")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
         graphs = (self.fixture(24), self.fixture(48))
         for edit in range(100):
             # Exercise different selected components under the same CLI demand.
@@ -288,7 +288,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         import fcntl
 
         self.fixture(1)
-        options = ("--capsule_engine=arena", "--capsule_admission=auto")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
         self.generate(extra=options, execute=False)
         writer = next((self.root / ".omktr-generations").glob("*/.writer"))
         prior = os.readlink(writer.parent / "current")
@@ -301,8 +301,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 for path in stats:
                     processes.append(subprocess.Popen(
-                        [str(BINARY), "--ninja", "--graph_capsules=reuse",
-                         *options, f"--stats_json={path}", "all"],
+                        [str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         *options, f"--stats-json={path}", "all"],
                         cwd=self.root, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT))
                 effects = self.root / "effects"
@@ -335,7 +335,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_auto_attempt_survives_failed_publication(self):
         self.fixture(36)
-        options = ("--capsule_engine=arena", "--capsule_admission=auto")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
         launcher = self.root / "ninja.sh"
         launcher.mkdir()
         failed = self.generate(extra=options, check=False, execute=False)
@@ -359,8 +359,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_failed_auto_attempt_is_carried_by_compatible_forced_publication(self):
         self.fixture(36)
-        auto = ("--capsule_engine=arena", "--capsule_admission=auto")
-        forced = ("--capsule_engine=arena", "--capsule_admission=forced")
+        auto = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
+        forced = ("--internal-capsule-engine=arena", "--internal-capsule-admission=forced")
         launcher = self.root / "ninja.sh"
         launcher.mkdir()
         failed = self.generate(extra=auto, check=False, execute=False)
@@ -387,14 +387,14 @@ class Capsules(CapsuleFixture, unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "process-group interruption")
     def test_auto_attempt_survives_kill_before_publication(self):
         self.fixture(1)
-        options = ("--capsule_engine=arena", "--capsule_admission=auto")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
         self.generate(extra=options, execute=False)
         current = next((self.root / ".omktr-generations").glob("*/current"))
         prior = os.readlink(current)
         journal = current.parent / ".admission-attempts"
         self.fixture(2000)
         process = subprocess.Popen(
-            [str(BINARY), "--ninja", "--graph_capsules=reuse", *options, "all"],
+            [str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", *options, "all"],
             cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True)
         try:
@@ -422,8 +422,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
     def test_forced_refusal_does_not_start_calibration(self):
         text = self.fixture(24)
         self.write(text + "DEPFILE =\np0.cap: .KATI_DEPFILE = $(DEPFILE)\n")
-        self.generate(extra=("--capsule_engine=arena",
-                             "--capsule_admission=forced"), execute=False)
+        self.generate(extra=("--internal-capsule-engine=arena",
+                             "--internal-capsule-admission=forced"), execute=False)
         self.assertGreater(self.count("refused_metadata_effect"), 0)
         self.assertEqual(self.count("admission.calibration_reserved"), 0)
         self.assertEqual(self.count("admission.calibration_attempt"), 0)
@@ -432,12 +432,12 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_admission_control_preserves_model_compatibility(self):
         self.fixture(24)
-        auto = ("--capsule_engine=arena", "--capsule_admission=auto")
-        forced = ("--capsule_engine=arena", "--capsule_admission=forced")
+        auto = ("--internal-capsule-engine=arena", "--internal-capsule-admission=auto")
+        forced = ("--internal-capsule-engine=arena", "--internal-capsule-admission=forced")
         self.generate(extra=auto)
         self.assertEqual(self.count("admission.horizon"), 1)
         self.assertEqual(self.count("admission.calibration_attempt"), 1)
-        self.run_command([BINARY, "--ninja", "--graph_capsules=reuse",
+        self.run_command([BINARY, "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
                           *forced, "all"])
         for horizon in (3, 4, 5):
             self.generate(extra=forced)
@@ -447,24 +447,24 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         current = next((self.root / ".omktr-generations").glob("*/current"))
         store = (current / ".kati_capsules").read_bytes()
         model = (current / ".kati_capsules.chunk-paged-admission").read_bytes()
-        self.assertIn(b"--capsule_admission=forced", store)
-        self.assertNotIn(b"--capsule_admission=forced", model)
+        self.assertIn(b"--internal-capsule-admission=forced", store)
+        self.assertNotIn(b"--internal-capsule-admission=forced", model)
         self.generate(extra=auto)
         self.assertEqual(self.count("admission.horizon"), 6)
         self.assertEqual(self.count("admission.calibration_attempt"), 0)
         self.assertEqual(self.count("store.loaded_bytes"), 0)
 
-        self.generate(extra=(*auto, "OPTION=--capsule_admission=forced"))
+        self.generate(extra=(*auto, "OPTION=--internal-capsule-admission=forced"))
         self.assertEqual(self.count("admission.changed_demand"), 1)
         self.assertEqual(self.count("admission.horizon"), 1)
-        self.generate(extra=(*auto, "--capsule_snapshot=offset"))
+        self.generate(extra=(*auto, "--internal-capsule-snapshot=offset"))
         self.assertEqual(self.count("admission.changed_options"), 1)
         self.assertEqual(self.count("admission.horizon"), 1)
 
     def test_larger_mixed_reuse_does_not_form_cost_candidate(self):
         self.fixture(24)
-        forced = ("--capsule_engine=arena", "--capsule_admission=forced")
-        self.generate(extra=("--capsule_engine=arena", "--capsule_admission=auto"))
+        forced = ("--internal-capsule-engine=arena", "--internal-capsule-admission=forced")
+        self.generate(extra=("--internal-capsule-engine=arena", "--internal-capsule-admission=auto"))
         self.assertGreater(self.count("admission.nodes"), 64)
         self.assertEqual(self.count("admission.ordinary_sample_clean"), 1)
         self.assertEqual(self.count("store.loaded_bytes"), 0)
@@ -491,14 +491,14 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         print(json.dumps({"mixed_admission": {
             name: value for name, value in self.counters.items()
             if name.startswith("capsule.admission.")}}, sort_keys=True), flush=True)
-        self.generate(extra=("--capsule_engine=arena", "--capsule_admission=auto"))
+        self.generate(extra=("--internal-capsule-engine=arena", "--internal-capsule-admission=auto"))
         self.assertEqual(self.count("admission.refused_unknown_ownership"), 1,
                          self.counters)
         self.assertEqual(self.count("store.loaded_bytes"), 0)
 
     def test_arena_safety_certificates_survive_new_process(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.generate(extra=options)
         self.assertGreater(self.count("safety.certificate_builds"), 0)
         self.write(text)
@@ -521,7 +521,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_retained_metadata_certificate_rechecks_shell_binding(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(4):
             self.generate(extra=options)
         self.assertGreater(self.count("accepted_packets"), 0)
@@ -547,8 +547,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             (self.root / name).write_text("input")
         for name in ("bundle.cap", "one", "two"):
             (self.root / name).write_text("first")
-        options = ("--capsule_engine=arena", "--capsule_snapshot=arena",
-                   "--no_builtin_rules")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                   "--no-builtin-rules")
         self.generate(extra=options)
         self.assertGreater(self.count("safety.component_certificates_staged"), 0,
                            self.counters)
@@ -576,7 +576,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.generate(extra=options)
         self.assertEqual(self.count("safety.component_demand_reductions"), 0)
         self.assertEqual((self.root / "bundle.cap").read_text(), "first")
-        self.generate("off", extra=("--no_builtin_rules",))
+        self.generate("off", extra=("--no-builtin-rules",))
         self.assertEqual((self.root / "bundle.cap").read_text(), "first")
         def prime_fresh():
             temp = tempfile.TemporaryDirectory(prefix="omktr-component-proof-")
@@ -606,9 +606,9 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 self.assertEqual(self.count("safety.component_demand_reductions"), 0)
                 self.assertEqual(self.count("consumer_entries"), 0)
                 expected = (self.root / "watch").read_bytes()
-                self.generate("off", extra=("--no_builtin_rules",))
+                self.generate("off", extra=("--no-builtin-rules",))
                 self.assertEqual((self.root / "watch").read_bytes(), expected)
-                self.run_command([BINARY, "--graph_capsules=off", "--no_builtin_rules", "all"])
+                self.run_command([BINARY, "--internal-graph-capsules=off", "--no-builtin-rules", "all"])
                 self.assertEqual((self.root / "watch").read_bytes(), expected)
         # Restore and prove the same settled component before changing VALUE.
         prime_fresh()
@@ -619,11 +619,11 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "bundle.cap").read_text(), "second")
         prime_fresh()
         self.write(text.replace("VALUE = first", "VALUE = second"))
-        self.generate("off", extra=("--no_builtin_rules",))
+        self.generate("off", extra=("--no-builtin-rules",))
         self.assertEqual((self.root / "bundle.cap").read_text(), "second")
         for name in ("bundle.cap", "one", "two"):
             (self.root / name).unlink(missing_ok=True)
-        self.run_command([BINARY, "--graph_capsules=off", "--no_builtin_rules", "all"])
+        self.run_command([BINARY, "--internal-graph-capsules=off", "--no-builtin-rules", "all"])
         self.assertEqual((self.root / "bundle.cap").read_text(), "second")
         prime_fresh()
         self.write(text.replace("VALUE = first", "export VALUE = exported"))
@@ -635,11 +635,11 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "bundle.cap").read_text(), "exported")
         prime_fresh()
         self.write(text.replace("VALUE = first", "export VALUE = exported"))
-        self.generate("off", extra=("--no_builtin_rules",))
+        self.generate("off", extra=("--no-builtin-rules",))
         self.assertEqual((self.root / "bundle.cap").read_text(), "exported")
         for name in ("bundle.cap", "one", "two"):
             (self.root / name).unlink()
-        self.run_command([BINARY, "--graph_capsules=off", "--no_builtin_rules", "all"])
+        self.run_command([BINARY, "--internal-graph-capsules=off", "--no-builtin-rules", "all"])
         self.assertEqual((self.root / "bundle.cap").read_text(), "exported")
         prime_fresh()
         self.write(".EXPORT_ALL_VARIABLES:\nEFFECT = $(file >>effects,seen)\n" + text)
@@ -650,7 +650,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertTrue(enabled_effects)
         prime_fresh()
         self.write(".EXPORT_ALL_VARIABLES:\nEFFECT = $(file >>effects,seen)\n" + text)
-        self.generate("off", extra=("--no_builtin_rules",))
+        self.generate("off", extra=("--no-builtin-rules",))
         self.assertEqual((self.root / "effects").read_bytes(), enabled_effects)
         self.assertEqual((self.root / "bundle.cap").read_text(), "first")
 
@@ -664,8 +664,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         (self.root / "bundle.cap").write_text("")
         environment = dict(os.environ)
         environment.pop("COMPONENT_MISSING", None)
-        options = ("--capsule_engine=arena", "--capsule_snapshot=arena",
-                   "--no_builtin_rules")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                   "--no-builtin-rules")
         self.generate(extra=options, env=environment)
         self.assertGreater(self.count("safety.component_certificates_staged"), 0,
                            self.counters)
@@ -699,10 +699,10 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.generate(extra=options, env=environment)
         self.assertGreater(self.count("safety.component_certificate_hits"), 0)
         self.write("COMPONENT_MISSING = defined\n" + text)
-        self.generate("off", extra=("--no_builtin_rules",), env=environment)
+        self.generate("off", extra=("--no-builtin-rules",), env=environment)
         self.assertEqual((self.root / "bundle.cap").read_text(), "defined")
         (self.root / "bundle.cap").unlink()
-        self.run_command([BINARY, "--graph_capsules=off", "--no_builtin_rules", "all"],
+        self.run_command([BINARY, "--internal-graph-capsules=off", "--no-builtin-rules", "all"],
                          env=environment)
         self.assertEqual((self.root / "bundle.cap").read_text(), "defined")
 
@@ -714,7 +714,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.write(text)
         (self.root / "source").write_text("input")
         for _ in range(3):
-            self.generate(extra=("--capsule_engine=arena",))
+            self.generate(extra=("--internal-capsule-engine=arena",))
             self.assertEqual((self.root / "out.cap").read_text(),
                              "inherited pattern exact")
         self.assertGreater(self.count("arena.scoped_authoritative_adoptions"), 0)
@@ -724,20 +724,20 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual(self.count("deoptimizations"), 0)
         self.assertNotIn("capsule.ordinary_reconstructions", self.counters)
         self.write(text.replace("PARENT = inherited", "PARENT = changed"))
-        self.generate(extra=("--capsule_engine=arena",))
+        self.generate(extra=("--internal-capsule-engine=arena",))
         self.assertEqual((self.root / "out.cap").read_text(), "changed pattern exact")
         self.generate("off")
         self.assertEqual((self.root / "out.cap").read_text(), "changed pattern exact")
         (self.root / "out.cap").unlink()
-        self.run_command([BINARY, "--graph_capsules=reuse", "--capsule_engine=arena", "all"])
+        self.run_command([BINARY, "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena", "all"])
         self.assertEqual((self.root / "out.cap").read_text(), "changed pattern exact")
         (self.root / "out.cap").unlink()
-        self.run_command([BINARY, "--graph_capsules=off", "all"])
+        self.run_command([BINARY, "--internal-graph-capsules=off", "all"])
         self.assertEqual((self.root / "out.cap").read_text(), "changed pattern exact")
 
     def test_arena_offset_safety_survives_new_process(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena", "--capsule_snapshot=offset")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-snapshot=offset")
         self.generate(extra=options)
         self.assertGreater(self.count("safety.certificate_builds"), 0)
         self.write(text)
@@ -754,7 +754,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         stats = self.root / "offset-resident-stats.jsonl"
         arguments = [*self.ninja_args(), *options]
         with CapsuleWorker(BINARY, self.root) as worker:
-            result = worker.request([*arguments, f"--stats_json={stats}", "all"])
+            result = worker.request([*arguments, f"--stats-json={stats}", "all"])
             self.assertEqual(result["returncode"], 0, result["stderr"])
             counters = json.loads(stats.read_text().splitlines()[-1])["counters"]
             self.assertGreater(counters.get("capsule.store.resident_records", 0), 0)
@@ -766,7 +766,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             self.assertTrue((self.root / ".kati_capsules").is_file())
             cold_stats = self.root / "offset-cold-stats.jsonl"
             self.write(text.replace("VALUE = initial", "VALUE = cold"))
-            result = worker.request([*arguments, f"--stats_json={cold_stats}",
+            result = worker.request([*arguments, f"--stats-json={cold_stats}",
                                      "DEMAND_CONTEXT=changed", "all"])
             self.assertEqual(result["returncode"], 0, result["stderr"])
             counters = json.loads(cold_stats.read_text().splitlines()[-1])["counters"]
@@ -788,7 +788,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.write(text)
         for name in ("source-a", "source-b"):
             (self.root / name).write_text("input")
-        options = ("--capsule_engine=arena", "--capsule_snapshot=arena")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena")
         for _ in range(3):
             self.generate(extra=options)
         self.assertGreater(self.count("arena.scoped_authoritative_adoptions"), 0,
@@ -823,11 +823,11 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.write(text)
         (self.root / "source").write_text("input")
         for _ in range(3):
-            self.generate(extra=("--capsule_engine=arena",))
+            self.generate(extra=("--internal-capsule-engine=arena",))
         self.assertEqual(self.count("arena.scoped_authoritative_adoptions"), 0)
         self.assertEqual((self.root / "out.cap").read_text(), "initial appended")
         self.write(text.replace("VALUE = initial", "VALUE = changed"))
-        self.generate(extra=("--capsule_engine=arena",))
+        self.generate(extra=("--internal-capsule-engine=arena",))
         self.assertEqual((self.root / "out.cap").read_text(), "changed appended")
         self.generate("off")
         self.assertEqual((self.root / "out.cap").read_text(), "changed appended")
@@ -849,8 +849,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         env = dict(os.environ)
         env.pop("OMKTR_VALIDATION_PROBE_NAME", None)
         env.pop("OMKTR_ANCESTOR_PROBE", None)
-        options = ("--capsule_engine=arena", "--use_ninja_validations")
-        self.generate("off", extra=("--use_ninja_validations",), env=env)
+        options = ("--internal-capsule-engine=arena", "--use-ninja-validations")
+        self.generate("off", extra=("--use-ninja-validations",), env=env)
         expected = (self.root / "check.cap").read_text()
         self.assertEqual(expected, "ancestor|absent|scoped|absent")
         for _ in range(3):
@@ -859,7 +859,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             self.generate(extra=options, env=env)
             self.assertEqual((self.root / "check.cap").read_text(), expected)
     def test_arena_retained_safety_rechecks_scoped_recursive_binding(self):
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         template = (self.fixture(3) + "OUTER = $(INNER)\n"
                     "p0.cap: {binding}\n"
                     "p0.cap: ; @printf '%s' '$(OUTER)' > $@\n")
@@ -876,7 +876,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "p0.cap").read_text(), "second")
 
     def test_arena_retained_safety_binding_transitions(self):
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         template = (self.fixture(3) + "OUTER = $(INNER)\n"
                     "{global_binding}\n{scope_binding}\n"
                     "p0.cap: ; @printf '%s' '$(OUTER)' > $@\n")
@@ -906,7 +906,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_oversized_certificate_preserves_other_records(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         self.assertGreater(self.count("arena.authoritative_adoptions"), 0)
@@ -922,7 +922,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         text = (self.fixture(3) + "SCOPE_BINDING\n"
                 "p0.cap: ; @printf '%s|%s' '$(INNER)' "
                 '"$${INNER-absent}" > $@\n')
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         before = "p0.cap: INNER = value"
         self.write(text.replace("SCOPE_BINDING", before))
         for _ in range(3):
@@ -940,7 +940,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_owned_record_survives_separate_component_edit(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         self.assertEqual(self.count("arena.authoritative_adoptions"), 3)
@@ -958,7 +958,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
     def test_arena_changed_scope_and_parent_preserve_inheritance(self):
         text = self.fixture(2).replace("'$(VALUE) $+ $|'",
                                        "'$(VALUE) $(LATER) $+ $|'")
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.write(text)
         for _ in range(3):
             self.generate(extra=options)
@@ -976,7 +976,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_unrelated_global_edit_keeps_checked_records(self):
         text = self.fixture(3) + "UNUSED = before\n"
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.write(text)
         for _ in range(3):
             self.generate(extra=options)
@@ -996,7 +996,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
     def test_arena_retained_safety_tracks_global_origin(self):
         text = self.fixture(3).replace("'$(VALUE) $+ $|'",
                                        "'$(origin VALUE):$(VALUE)'", 1)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.write(text)
         for _ in range(3):
             self.generate(extra=options)
@@ -1011,7 +1011,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_retained_records_obey_live_enumeration_guard(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         self.assertGreater(self.count("arena.authoritative_adoptions"), 0)
@@ -1034,7 +1034,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_retained_records_preserve_zero_input_export_effect(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         self.write(text + "all: effect-target\n"
@@ -1049,7 +1049,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_retained_records_keep_shell_status_and_eval_effects(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         changed = ("EVAL_STATUS := $(shell exit 3)\n" + text.replace(
@@ -1071,7 +1071,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_arena_recipe_target_update_keeps_effects_once(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         text += (".PHONY: update-target changed-target\n"
@@ -1212,7 +1212,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         }}, sort_keys=True))
 
     def test_canonical_cold_plan_and_changed_context(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("one")
         (self.root / "b.c").write_text("two")
         text = "ACTION = cat $< > $@\nCOMPILE = $($(1))\nUNUSED = old\n.PHONY: all\nall: a.o b.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\nb.o: b.c\n\t@$(call COMPILE,ACTION)\n"
@@ -1239,11 +1239,11 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual(self.count("consumer_entries"), 2)
         # Switching identity strategies must not consume a canonical plan as a
         # prior-success trace plan, even in the same output directory.
-        self.generate(extra=("--capsule_recipe_identity=observed",))
+        self.generate(extra=("--internal-capsule-recipe-identity=observed",))
         self.assertEqual(self.count("consumer_entries"), 0)
 
     def test_projected_context_depfiles_selectors_undefined_and_exports(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("source")
         text = "SELECT = VALUE\nVALUE = one\nACTION = printf '%s' '$($(SELECT)):$(MISSING)' > $@\nCOMPILE = $($(1))\n-include generated.d\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\n"
         self.write(text)
@@ -1274,7 +1274,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertIn("generated.d", (self.root / "a.o").read_text())
 
     def test_projected_definition_location_is_not_recipe_identity(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("source")
         text = "VALUE = same\nACTION = printf '%s' '$(VALUE)' > $@\nCOMPILE = $($(1))\n-include generated.d\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\n"
         self.write(text)
@@ -1326,7 +1326,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "a.cap").read_text(), "onesharedchanged-gate")
 
     def test_arena_strip_only_target_binding_keeps_equal_recipe_identity(self):
-        options = ("--capsule_engine=arena", "--capsule_recipe_identity=full")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full")
         for name in ("a.c", "b.c"):
             (self.root / name).write_text(name)
         text = ("READ = global\nFLAGS =\n"
@@ -1373,8 +1373,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                             "a.o: FLAGS += -DREAD=$(strip $(READ))\n"
                             f"ACTION = printf '%s|%s' {reads} > $@; echo run >> actions\n"
                             "COMPILE = $($(1))\na.o: a.c\n\t@$(call COMPILE,ACTION)\n")
-                args = [str(BINARY), "--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                        "--capsule_engine=arena", "--capsule_recipe_identity=full", "a.o"]
+                args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                        "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full", "a.o"]
                 (root / "Makefile").write_text(fixture("scoped"))
                 for _ in range(2):
                     subprocess.run(args, cwd=root, check=True, capture_output=True, timeout=120)
@@ -1390,7 +1390,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 self.assertEqual((root / "actions").read_text(), before + "run\n")
 
     def test_arena_strip_projection_keeps_nested_concatenation_exact(self):
-        options = ("--capsule_engine=arena", "--capsule_recipe_identity=full")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full")
         (self.root / "a.c").write_text("source")
         text = (".SUFFIXES:\nINNER = global\n"
                 "a.o: INNER = first\na.o: READ = $(INNER)x\n"
@@ -1406,7 +1406,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "a.o").read_text(), "first x")
 
     def test_canonical_binding_memo_rechecks_shadowed_and_undefined_bindings(self):
-        options = ("--capsule_engine=arena", "--capsule_recipe_identity=full")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full")
         outputs = ("left.o", "global.o", "right.o", "other.o")
         (self.root / "source").write_text("source")
         text = (".SUFFIXES:\nSHADOW = global\nSTABLE := shared\n"
@@ -1443,7 +1443,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 self.assertEqual(after, before[output])
 
     def test_projected_target_shadow_and_corrupt_definition_publication(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         for name in ("a.c", "b.c"):
             (self.root / name).write_text(name)
         text = "VALUE = global-old\nACTION = printf '%s' '$(VALUE)' > $@\nCOMPILE = $($(1))\n.PHONY: all\nall: a.o b.o\na.o: VALUE = first\nb.o: VALUE = second\na.o: a.c\n\t@$(call COMPILE,ACTION)\nb.o: b.c\n\t@$(call COMPILE,ACTION)\n"
@@ -1466,7 +1466,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "b.o").read_text(), "second")
 
     def test_canonical_automatic_lists_change_with_old_prerequisites(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         for name in ("a.c", "b.c", "gate", "other"):
             (self.root / name).write_text(name)
             os.utime(self.root / name, (1, 1))
@@ -1482,7 +1482,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertGreater(self.count("consumer_entries"), 0)
 
     def test_canonical_unknown_automatic_selector_refuses_before_effect(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("source")
         self.write("a.c = $(file >>effects,run)printf '%s' correct > $@\nACTION = $($<)\nCOMPILE = $($(1))\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\n")
         self.generate(extra=options, execute=False)
@@ -1495,7 +1495,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual(self.count("consumer_entries"), 0)
 
     def test_canonical_unobserved_old_input_preserves_command_identity(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         for name in ("a.c", "unused"):
             (self.root / name).write_text(name)
             os.utime(self.root / name, (1, 1))
@@ -1510,7 +1510,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "a.o").read_text(), "a.c")
 
     def test_canonical_checks_implicit_command_line_exports(self):
-        options = ("--capsule_recipe_identity=full",
+        options = ("--internal-capsule-recipe-identity=full",
                    "EXPORTED=$(shell cat config)")
         (self.root / "a.c").write_text("source")
         (self.root / "config").write_text("one")
@@ -1528,7 +1528,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "a.o").read_text(), "two")
 
     def test_canonical_structural_condition_keeps_runtime_effects_lazy(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("source")
         text = "CHECK = $(if $(filter FORCE, $^),,$(warning missing FORCE))\nACTION = $(CHECK)cat $< > $@\nCOMPILE = $($(1))\n.PHONY: all FORCE\nall: a.o\na.o: a.c FORCE\n\t@$(call COMPILE,ACTION)\n"
         self.write(text)
@@ -1550,7 +1550,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertIn("missing FORCE", result.stdout)
 
     def test_canonical_phony_condition_respects_foreach_shadowing(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("source")
         self.write("CHECK = $(foreach ^,not-FORCE,$(if $(filter FORCE, $^),,$(warning local branch)))\nACTION = $(CHECK)cat $< > $@\nCOMPILE = $($(1))\n.PHONY: all FORCE\nall: a.o\na.o: a.c FORCE\n\t@$(call COMPILE,ACTION)\n")
         result = self.generate(extra=options, execute=False)
@@ -1561,7 +1561,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "a.o").read_text(), "source")
 
     def test_canonical_freshness_condition_never_specializes_current_mtime(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("source")
         self.write("ACTION = $(if $?,cat $< > $@,$(warning runtime branch)cat $< > $@)\nCOMPILE = $($(1))\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\n")
         result = self.generate(extra=options, execute=False)
@@ -1573,7 +1573,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
     def test_runtime_transport_cannot_choose_a_proof_time_selector(self):
         (self.root / "a.c").write_text("source")
         self.write("ACTION = $($(MAKEFLAGS))printf correct > $@\nCOMPILE = $($(1))\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\n")
-        result = self.generate(extra=("--capsule_recipe_identity=full",), execute=False)
+        result = self.generate(extra=("--internal-capsule-recipe-identity=full",), execute=False)
         self.assertEqual(self.count("captured_packets"), 0)
         self.assertNotIn("correct", result.stdout)
         self.run_command(["ninja", "-j4"])
@@ -1581,7 +1581,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_canonical_plan_does_not_replace_execution_success_authority(self):
         self.deferred_fixture()
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         self.generate(extra=options)
         self.generate(extra=options)
         self.generate(extra=options)
@@ -1600,7 +1600,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.assertEqual((self.root / "b.o").read_text(), "two")
 
     def test_canonical_identity_refuses_effectful_expansion(self):
-        options = ("--capsule_recipe_identity=full",)
+        options = ("--internal-capsule-recipe-identity=full",)
         (self.root / "a.c").write_text("one")
         self.write("ACTION = printf '%s' '$(shell cat a.c)' > $@\nCOMPILE = $($(1))\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call COMPILE,ACTION)\n")
         self.generate(extra=options)
@@ -1620,8 +1620,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         def request(worker, environment=None):
             self.sequence += 1
             stats = self.root / f"resident-{self.sequence}.jsonl"
-            result = worker.request(["--ninja", "--graph_capsules=reuse",
-                                     "--stats_json=" + str(stats), "all"],
+            result = worker.request(["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                                     "--stats-json=" + str(stats), "all"],
                                     env=environment)
             self.assertEqual(result["returncode"], 0, result["stderr"])
             counters = json.loads(stats.read_text())["counters"]
@@ -1691,7 +1691,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         baseline = (self.root / "effects").read_text()
         self.assertEqual(baseline, "executed\n")
         (self.root / "effects").unlink()
-        self.generate(extra=("--capsule_recipe_identity=full",))
+        self.generate(extra=("--internal-capsule-recipe-identity=full",))
         self.assertEqual(self.count("consumer_entries"), 0)
         self.assertEqual((self.root / "effects").read_text(), baseline)
 
@@ -1702,8 +1702,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         text = self.fixture(4)
         self.seed()
         stats = self.root / "refresh-stats.jsonl"
-        args = ["--ninja", "--graph_capsules=reuse",
-                "--stats_json=" + str(stats), "all"]
+        args = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                "--stats-json=" + str(stats), "all"]
         with CapsuleWorker(BINARY, self.root) as worker:
             for i in (0, 1, 2, 0):
                 lines = text.splitlines(keepends=True)
@@ -1743,7 +1743,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.seed()
         stats = self.root / "large-refresh.jsonl"
         # Job flags are part of seed compatibility. Change only the last root.
-        args = [*self.ninja_args(), "--stats_json=" + str(stats), "all"]
+        args = [*self.ninja_args(), "--stats-json=" + str(stats), "all"]
         with CapsuleWorker(BINARY, self.root) as worker:
             self.write(text.replace("p599.cap: m599", "p599.cap: m599 marker"))
             (self.root / "marker").write_text("marker")
@@ -1765,7 +1765,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         from capsule_worker import CapsuleWorker
-        options = ("--capsule_recipe_identity=full", "--capsule_snapshot=offset")
+        options = ("--internal-capsule-recipe-identity=full", "--internal-capsule-snapshot=offset")
         text = self.fixture(12)
         for _ in range(3):
             self.generate(extra=options)
@@ -1780,7 +1780,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         for _ in range(3):
             self.generate(extra=options)
         with CapsuleWorker(BINARY, self.root) as worker:
-            args = ["--ninja", "--graph_capsules=reuse", *options, "all"]
+            args = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", *options, "all"]
             result = worker.request(args)
             self.assertEqual(result["returncode"], 0, result["stderr"])
             self.write(text.replace("VALUE = initial", "VALUE = changed"))
@@ -1804,15 +1804,15 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         from capsule_worker import CapsuleWorker
-        options = ("--capsule_recipe_identity=full", "--capsule_snapshot=offset")
+        options = ("--internal-capsule-recipe-identity=full", "--internal-capsule-snapshot=offset")
         text = self.fixture(1)
         (self.root / "extra").write_text("extra")
         self.write(text.replace("p0.cap: m0", "p0.cap: m0 extra"))
         for _ in range(3):
             self.generate(extra=options)
         stats = self.root / "smaller-root.jsonl"
-        args = ["--ninja", "--graph_capsules=reuse", *options,
-                "--stats_json=" + str(stats), "all"]
+        args = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", *options,
+                "--stats-json=" + str(stats), "all"]
         with CapsuleWorker(BINARY, self.root) as worker:
             self.write(text)
             result = worker.request(args)
@@ -1832,10 +1832,10 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.deferred_fixture()
         jobs = os.environ.get("OMKTR_TEST_NINJA_JOBS")
         serial = ["-j" + jobs] if jobs else []
-        args = ["--ninja", *serial, "--graph_capsules=reuse"]
+        args = ["--emit-ninja=.", "--no-cache", *serial, "--internal-graph-capsules=reuse"]
         with CapsuleWorker(BINARY, self.root) as worker:
             warm_stats = self.root / "resident-proof-warm.jsonl"
-            result = worker.request([*args, f"--stats_json={warm_stats}", "all"])
+            result = worker.request([*args, f"--stats-json={warm_stats}", "all"])
             self.assertEqual(result["returncode"], 0, result["stderr"])
             warm = json.loads(warm_stats.read_text())["counters"]
             self.assertGreater(warm.get("capsule.consumer_entries", 0), 0, warm)
@@ -1848,7 +1848,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             self.assertGreater(proof.stat().st_size, 0)
             proof.unlink()
             stats = self.root / "resident-proof-loss.jsonl"
-            result = worker.request([*args, f"--stats_json={stats}", "all"])
+            result = worker.request([*args, f"--stats-json={stats}", "all"])
             self.assertEqual(result["returncode"], 0, result["stderr"])
             counters = json.loads(stats.read_text())["counters"]
             self.assertGreater(counters.get("capsule.deoptimizations", 0), 0,
@@ -1877,9 +1877,9 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         # Keep the worker's required Ninja mode first and change the seeded
         # invocation by omitting or spelling out the serial job count.
         with CapsuleWorker(BINARY, self.root) as worker:
-            result = worker.request(["--ninja", *different_jobs,
-                                     "--graph_capsules=reuse",
-                                     f"--stats_json={stats}", "all"])
+            result = worker.request(["--emit-ninja=.", "--no-cache", *different_jobs,
+                                     "--internal-graph-capsules=reuse",
+                                     f"--stats-json={stats}", "all"])
             self.assertEqual(result["returncode"], 0, result["stderr"])
         counters = json.loads(stats.read_text())["counters"]
         self.assertEqual(counters.get("capsule.consumer_entries", 0), 0, counters)
@@ -1922,7 +1922,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             self.seed()
             with CapsuleWorker(BINARY, self.root) as worker:
                 self.write("$(shell : > permission-witness)\n" + text)
-                args = ["--ninja", "--graph_capsules=reuse", "all"]
+                args = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", "all"]
                 result = worker.request(args)
                 self.assertEqual(result["returncode"], 0, result["stderr"])
                 witness = self.root / "permission-witness"
@@ -1955,9 +1955,9 @@ class Capsules(CapsuleFixture, unittest.TestCase):
             self.root.mkdir()
             self.write("$(shell printf changed > forbidden-effect)\nall:\n\t@:\n")
             with self.assertRaises(RuntimeError):
-                worker.request(["--ninja", "--graph_capsules=reuse", "all"])
+                worker.request(["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", "all"])
             with self.assertRaisesRegex(RuntimeError, "workspace/executable changed"):
-                worker.refresh(["--ninja", "--graph_capsules=reuse", "all"])
+                worker.refresh(["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", "all"])
             self.assertFalse((self.root / "forbidden-effect").exists())
             self.assertFalse((moved / "forbidden-effect").exists())
 
@@ -1965,15 +1965,15 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         self.full_identity_recursive_transport()
 
     def test_offset_recursive_transport_reaches_cold_child(self):
-        self.full_identity_recursive_transport(("--capsule_snapshot=offset",))
+        self.full_identity_recursive_transport(("--internal-capsule-snapshot=offset",))
 
     def full_identity_recursive_transport(self, extra=()):
         child = self.root / "sub"
         child.mkdir()
         (child / "a.c").write_text("input")
         (child / "Makefile").write_text("ACTION = cp $< $@\nINDIRECT = $($(1))\n.PHONY: all\nall: a.o\na.o: a.c\n\t@$(call INDIRECT,ACTION)\n")
-        self.write(".PHONY: all\nall:\n\t@$(MAKE) --ninja -C sub --stats_json=child.jsonl all\n")
-        self.generate(extra=("--capsule_recipe_identity=full", *extra))
+        self.write(".PHONY: all\nall:\n\t@$(MAKE) --emit-ninja=. -C sub --stats-json=child.jsonl all\n")
+        self.generate(extra=("--internal-capsule-recipe-identity=full", *extra))
         counters = json.loads((child / "child.jsonl").read_text())["counters"]
         self.assertGreater(counters.get("capsule.captured_packets", 0), 0)
         if extra:
@@ -2137,7 +2137,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
     def test_explain_uses_complete_ordinary_graph(self):
         self.fixture(2); self.seed()
         (self.root / "s0").write_text("changed")
-        self.generate(extra=("--explain",))
+        self.generate(extra=("--why",))
         self.assertEqual(self.count("accepted_packets"), 0)
 
     def test_live_boundary_peer_pruning_precedes_validation(self):
@@ -2220,7 +2220,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
                 time.sleep(.01)
             for i in range(3):
                 self.write(text.replace("VALUE = old", f"VALUE = new{i}"))
-                self.run_command([BINARY, "--ninja", "--graph_capsules=reuse", "all"])
+                self.run_command([BINARY, "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", "all"])
             self.assertTrue(old.is_dir(), "active capsule generation was collected")
             (self.root / "ready").touch()
             output = process.communicate(timeout=20)[0]
@@ -2239,8 +2239,8 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "process-group interruption")
     def test_interrupted_offset_generation_keeps_previous_bundle(self):
-        self.interrupted_generation(("--capsule_snapshot=offset",
-                                     "--capsule_recipe_identity=full"))
+        self.interrupted_generation(("--internal-capsule-snapshot=offset",
+                                     "--internal-capsule-recipe-identity=full"))
 
     def interrupted_generation(self, extra=()):
         text = self.fixture(3)
@@ -2252,7 +2252,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         # Leave a long publication phase, without an artificial runtime fault.
         self.write(text + "all: " + " ".join(f"added{i}" for i in range(2000)) +
                    "\n" + "".join(f"added{i}: s0\n\t@printf new > $@\n" for i in range(2000)))
-        process = subprocess.Popen([str(BINARY), "--ninja", "--graph_capsules=reuse", *extra, "all"],
+        process = subprocess.Popen([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", *extra, "all"],
                                    cwd=self.root, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -2278,7 +2278,7 @@ class Capsules(CapsuleFixture, unittest.TestCase):
         for profile in ["default", "features", "off"]:
             self.generate(mode=None, extra=graph_flags(profile))
             self.assertEqual(self.count("accepted_packets"), 0)
-        self.generate(extra=("--disable_graph_optimization=graph_capsules",))
+        self.generate(extra=("--internal-disable-graph-optimization=graph_capsules",))
         self.assertEqual(self.count("accepted_packets"), 0)
         self.generate(mode="shadow")
         self.assertEqual(self.count("accepted_packets"), 0)
@@ -2295,9 +2295,9 @@ class Capsules(CapsuleFixture, unittest.TestCase):
 
     def test_direct_ignores_capsules_and_mutual_exclusion(self):
         self.fixture(2)
-        self.run_command([BINARY, "--graph_capsules=reuse", "-j4", "all"])
+        self.run_command([BINARY, "--internal-graph-capsules=reuse", "-j4", "all"])
         self.assertTrue((self.root / "p0.cap").exists())
-        result = self.generate(extra=("--resolved_subgraphs=reuse",), check=False)
+        result = self.generate(extra=("--internal-resolved-subgraphs=reuse",), check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("require resolved/preparation/emission reuse off", result.stdout)
 

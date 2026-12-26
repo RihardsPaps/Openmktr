@@ -20,7 +20,7 @@ import time
 def main():
     if os.environ.get('OMKTR_PORTAGE_VALIDATION') != '1' or os.geteuid() != 0 or not Path('/etc/gentoo-release').exists():
         raise RuntimeError('requires explicit disposable-container validation')
-    helper = Path('/usr/bin/omktr-manager')
+    helper = Path('/usr/libexec/openmktr/omktr-manager')
     sys.path = [p for p in sys.path if Path(p).resolve() != Path(__file__).resolve().parent]
     # Executable helpers have no .py suffix; use an explicit source loader.
     from importlib.machinery import SourceFileLoader
@@ -38,7 +38,7 @@ def main():
     rule = Path('/etc/polkit-1/rules.d/00-openmktr-validation.rules')
     if rule.exists(): raise RuntimeError('test rule already exists')
     code = ("import importlib.util,json,sys; from importlib.machinery import SourceFileLoader; "
-            "s=importlib.util.spec_from_loader('manager',SourceFileLoader('manager','/usr/bin/omktr-manager')); "
+            "s=importlib.util.spec_from_loader('manager',SourceFileLoader('manager','/usr/libexec/openmktr/omktr-manager')); "
             "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
             "m.save(m.Backend(),json.load(sys.stdin))")
     def demote():
@@ -56,7 +56,7 @@ def main():
         print('Real pkexec denial preserves configuration')
         rule.write_text('polkit.addRule(function(action, subject) {\n'
                         ' if (action.id == "org.freedesktop.policykit.exec" &&\n'
-                        '     action.lookup("program") == "/usr/bin/omktr-manager" &&\n'
+                        '     action.lookup("program") == "/usr/libexec/openmktr/omktr-manager" &&\n'
                         '     subject.user == "omktr-manager-test") return polkit.Result.YES;\n'
                         '});\n')
         deadline = time.monotonic() + 10

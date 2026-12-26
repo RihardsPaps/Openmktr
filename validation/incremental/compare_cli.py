@@ -13,10 +13,12 @@ def check(directory, binary, make):
     directory.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="omktr-cli-") as scratch:
         # The evidence upload only needs the results, never another binary.
-        tool = Path(shutil.copy(binary, Path(scratch) / "omktr"))
-        helper = Path(scratch) / "omktr-compare"
+        tool = Path(scratch) / "bin/omktr"
+        tool.parent.mkdir()
+        shutil.copy(binary, tool)
+        helper = Path(scratch) / "libexec/openmktr/compare.py"
+        helper.parent.mkdir(parents=True)
         shutil.copy(Path(__file__).resolve().parents[1] / "incremental.py", helper)
-        helper.chmod(0o755)
         check_commands(directory, tool, make)
 
 

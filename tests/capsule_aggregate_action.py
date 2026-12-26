@@ -29,9 +29,9 @@ with tempfile.TemporaryDirectory(prefix="omktr-aggregate-action-direct-") as nam
             os.utime(root / "output", (1, 1))
         stats = root / f"stats-{sequence}.jsonl"
         subprocess.run(
-            [str(binary), "--ninja", "--graph_capsules=reuse",
-             "--capsule_engine=arena", "--capsule_recipe_identity=full",
-             f"--stats_json={stats}", "all"],
+            [str(binary), "--emit-ninja=.", "--internal-graph-capsules=reuse",
+             "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+             f"--stats-json={stats}", "all"],
             cwd=root, env=env, check=True,
         )
         subprocess.run(["ninja", "-j1", "all"], cwd=root, env=env, check=True)
@@ -73,8 +73,8 @@ with tempfile.TemporaryDirectory(prefix="omktr-aggregate-action-direct-") as nam
     retained_builds = [line for line in (root / "build.ninja").read_text().splitlines()
                        if line.startswith("build ")]
     subprocess.run(
-        [str(binary), "--ninja", "--graph_capsules=off",
-         "--capsule_engine=arena", "--capsule_recipe_identity=full", "all"],
+        [str(binary), "--emit-ninja=.", "--internal-graph-capsules=off",
+         "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full", "all"],
         cwd=root, env=env, check=True,
     )
     ordinary_builds = [line for line in (root / "build.ninja").read_text().splitlines()
@@ -104,9 +104,9 @@ def negative_case(mode):
         def convert(label, capsules="reuse"):
             stats = root / f"{label}.jsonl"
             subprocess.run(
-                [str(binary), "--ninja", f"--graph_capsules={capsules}",
-                 "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                 f"--stats_json={stats}", "all"],
+                [str(binary), "--emit-ninja=.", f"--internal-graph-capsules={capsules}",
+                 "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                 f"--stats-json={stats}", "all"],
                 cwd=root, env=env, check=True,
             )
             counters = {}

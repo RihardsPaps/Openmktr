@@ -19,21 +19,12 @@ import textwrap
 BEGIN = '# BEGIN openmktr-manager\n'
 END = '# END openmktr-manager\n'
 PREFIX = 'openmktr-manager-'
-OPT_INS = {'recursive', 'monitor', 'depfiles', 'statement_replay', 'pinned_recipes'}
-FEATURE_LISTS = {
-    'disabled_graph_optimizations': OPT_INS | {'evaluation', 'includes', 'compact', 'pattern_index', 'resolution'},
-    'enabled_graph_optimizations': OPT_INS,
-}
 OPTIONS = {
-    'disabled_graph_optimizations': ('', 'comma-separated features', 'Use none in the TUI to clear. Disable evaluation, includes, compact, pattern_index, resolution or any optional feature. Exclusions take priority.'),
-    'enabled_graph_optimizations': ('', 'comma-separated features', 'Use none in the TUI to clear. Enable recursive, monitor, depfiles, statement_replay or pinned_recipes. Leave recursive unset for automatic selection.'),
     'build_stats': (False, 'boolean', 'Print build timing and optimization statistics; may increase log output.'),
     'regen_debug': (False, 'boolean', 'Explain Ninja regeneration decisions; useful for diagnosing repeated builds.'),
     'mode': ('direct', 'direct|ninja', 'Build mode; Ninja applies to compilation only.'),
     'jobs': ('', 'positive integer', 'Inherit Portage MAKEOPTS or set a fixed job count. The CPU shortcut overrides inheritance using the current CPU limit.'),
     'load': ('', 'nonnegative number', 'Empty inherits the load limit; zero serializes.'),
-    'graph': ('default', 'default|off', 'Default selects graph optimizations automatically. Off disables all graph optimizations, including opt-ins.'),
-    'recursive_cache': (False, 'boolean', 'Conservative recursive no-op certificates.'),
     'strict': (False, 'boolean', 'Reject known incompatible Make constructs.'),
     'workspace': (False, 'boolean', 'Retain prepared sources and outputs; requires Ninja and hooks.'),
     'root': ('/var/cache/openmktr/workspaces', 'absolute path', 'Cache owned by the Portage build user.'),
@@ -45,16 +36,8 @@ def settings(values):
         raise ValueError('unknown setting')
     result = {k: v[0] for k, v in OPTIONS.items()}
     result.update(values)
-    for key, allowed in FEATURE_LISTS.items():
-        value = result[key]
-        if not isinstance(value, str):
-            raise ValueError('invalid ' + key)
-        features = set(value.split(',')) if value else set()
-        if features - allowed:
-            raise ValueError('invalid ' + key)
-        result[key] = ','.join(sorted(features))
-    if result['mode'] not in ('direct', 'ninja') or result['graph'] not in ('off', 'default'):
-        raise ValueError('invalid build mode or graph setting')
+    if result['mode'] not in ('direct', 'ninja'):
+        raise ValueError('invalid build mode')
     for key, (default, kind, _) in OPTIONS.items():
         if not isinstance(result[key], type(default)):
             raise ValueError(key + ' must be ' + ('boolean' if kind == 'boolean' else 'text'))
@@ -75,20 +58,12 @@ def option_value(name, value):
         if value.lower() not in ('true', 'false'):
             raise ValueError(name + ' must be true or false')
         return value.lower() == 'true'
-    return '' if (name in ('jobs', 'load') and value == 'inherit') or (name in FEATURE_LISTS and value == 'none') else value
+    return '' if name in ('jobs', 'load') and value == 'inherit' else value
 
 
-def environment(values, legacy=False):
+def environment(values):
     v = settings(values)
-    if legacy:
-        for key in (*FEATURE_LISTS, 'build_stats', 'regen_debug'): v.pop(key)
-    return _render_environment(v)
-
-
-def _render_environment(v):
-    lines = [f'export MAKE="/usr/bin/omktr-portage"', f'export OMKTR_PORTAGE_MODE="{v["mode"]}"',
-             f'export OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS="{v["graph"]}"',
-             f'export OMKTR_PORTAGE_RECURSIVE_CACHE="{int(v["recursive_cache"])}"',
+    lines = [f'export MAKE="/usr/libexec/openmktr/omktr-portage"', f'export OMKTR_PORTAGE_MODE="{v["mode"]}"',
              f'export OMKTR_PORTAGE_STRICT_COMPAT="{int(v["strict"])}"']
     flags = (' -j' + str(v['jobs']) if v['jobs'] else '') + (' -l' + str(v['load']) if v['load'] else '')
     if flags:
@@ -96,10 +71,8 @@ def _render_environment(v):
     if v['workspace']:
         lines += ['export OMKTR_WORKSPACE_ROOT=' + shlex.quote(v['root']),
                   'export EXTRA_ECONF="${EXTRA_ECONF} --enable-dependency-tracking"']
-    if 'enabled_graph_optimizations' in v:
-        lines.append(f'export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS="{v["enabled_graph_optimizations"]}"')
-    if 'disabled_graph_optimizations' in v:
-        lines += [f'export OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS="{v["disabled_graph_optimizations"]}"', f'export OMKTR_PORTAGE_BUILD_STATS="{int(v["build_stats"])}"', f'export OMKTR_PORTAGE_REGEN_DEBUG="{int(v["regen_debug"])}"']
+    lines += [f'export OMKTR_PORTAGE_BUILD_STATS="{int(v["build_stats"])}"',
+              f'export OMKTR_PORTAGE_REGEN_DEBUG="{int(v["regen_debug"])}"']
     return '# SPDX-License-Identifier: MPL-2.0\n# settings: ' + json.dumps(v, sort_keys=True) + '\n' + '\n'.join(lines) + '\n'
 
 
@@ -107,17 +80,8 @@ def managed_settings(text):
     stored = json.loads(text.split('# settings: ', 1)[1].splitlines()[0])
     if not isinstance(stored, dict):
         raise ValueError('invalid settings')
-    # Verify the exact previous file format before upgrading on a reviewed save.
-    graph = stored.get('graph')
-    if 'enabled_graph_optimizations' not in stored and graph in ('safe', 'aggressive', 'off'):
-        values = settings(dict(stored, graph='off' if graph == 'off' else 'default'))
-        previous = dict(values, graph=graph)
-        del previous['enabled_graph_optimizations']
-        if 'disabled_graph_optimizations' not in stored:
-            for key in ('disabled_graph_optimizations', 'build_stats', 'regen_debug'): del previous[key]
-        return values, text == _render_environment(previous)
     values = settings(stored)
-    return values, text == environment(values) or text == environment(values, legacy=True)
+    return values, text == environment(values)
 
 
 class Portage:
@@ -285,7 +249,7 @@ class Backend:
                 if name not in ('openmktr-direct', 'openmktr-ninja'):
                     raise RuntimeError('custom environment cannot be adopted: ' + name)
                 mode = name.split('-')[-1]
-                expected = f'export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="{mode}"\n'
+                expected = f'export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="{mode}"\n'
                 text = self.read(Path('env') / name)
                 clean = '\n'.join(x for x in text.splitlines() if x.strip() and not x.lstrip().startswith('#')) + '\n'
                 if clean != expected:
@@ -430,7 +394,7 @@ def save(backend, plan):
     if os.geteuid() == 0:
         backend.apply(plan)
         return
-    helper = Path('/usr/bin/omktr-manager')
+    helper = Path('/usr/libexec/openmktr/omktr-manager')
     if not helper.exists():
         raise RuntimeError('install the manager before elevation, or run the CLI with administrative privileges')
     result = subprocess.run(['pkexec', str(helper), '_apply'], input=json.dumps(plan), text=True, capture_output=True)
@@ -445,7 +409,7 @@ def trial_files(tree):
         dirs[:] = [item for item in dirs if item != '.openmktr']
         for name in names:
             path = Path(folder) / name
-            if not path.is_symlink() and path.is_file() and name != '.openmktr.lock':
+            if not path.is_symlink() and path.is_file() and name != '.openmktr/build.lock':
                 info = path.stat()
                 records[str(path.relative_to(tree))] = [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     return records
@@ -471,9 +435,9 @@ def trial(backend, package, values, source, phases, adapter=None):
     reverse = {'changes': {path: dict(before=change['after'], after=change['before'])
                            for path, change in plan['changes'].items()}}
     adapter = Path(adapter) if adapter else Path(__file__).resolve().with_name('omktr-portage')
-    binary = adapter.with_name('omktr')
+    binary = adapter.parents[2] / 'bin/omktr'
     if not adapter.is_file() or not binary.is_file():
-        raise RuntimeError('install the adapter and omktr in the same directory')
+        raise RuntimeError('install the Portage adapter and omktr under the same prefix')
     record = dict(schema=1, package=package, adapter=str(adapter), activation=diff(plan),
                   rollback=diff(reverse), persistent_workspace=actual['workspace'],
                   ccache_in_path=bool(shutil.which('ccache')), phases=[], applied=False)
@@ -496,10 +460,10 @@ def trial(backend, package, values, source, phases, adapter=None):
                 env[key] = value
         env.update(DESTDIR=str(stage), D=str(stage), MAKE=str(adapter))
         if actual['workspace']:
-            prefix = [binary, 'workspace', 'run', '--name', package, '--root', temporary / 'cache']
+            prefix = [binary, '--workspace', 'run', '--name', package, '--root', temporary / 'cache']
             subprocess.run([*prefix, '--source', tree, '--', '/bin/true'], env=env,
                            cwd=temporary, check=True, stdout=sys.stderr)
-            tree = Path(subprocess.check_output([binary, 'workspace', 'path', '--name', package,
+            tree = Path(subprocess.check_output([binary, '--workspace', 'path', '--name', package,
                                                 '--root', temporary / 'cache'], env=env, text=True).strip())
             record['profile'] = tree.parent.parent.name
         else:
@@ -590,10 +554,10 @@ def workspace(request, elevate=True):
     except (FileNotFoundError, PermissionError):
         owned = False
     if elevate and not owned and os.geteuid() != 0:
-        result = subprocess.run(['pkexec', '/usr/bin/omktr-manager', '_workspace'],
+        result = subprocess.run(['pkexec', '/usr/libexec/openmktr/omktr-manager', '_workspace'],
                                 input=json.dumps(request), text=True, capture_output=True)
     else:
-        command = ['/usr/bin/omktr', 'workspace', action, '--root', root]
+        command = ['/usr/bin/omktr', '--workspace', action, '--root', root]
         for key in ('name', 'profile'):
             value = request.get(key)
             if value:
@@ -759,8 +723,8 @@ def gui(backend):
     variables, fields, inherits, pages = {}, {}, {}, {}
     inherit_fields = {}
     reset_buttons = []
-    groups = [('Build', ('mode', 'strict')), ('Performance', ('jobs', 'load', 'graph', 'recursive_cache', 'enabled_graph_optimizations', 'disabled_graph_optimizations', 'build_stats', 'regen_debug')), ('Workspaces', ('workspace', 'root'))]
-    labels = dict(enabled_graph_optimizations='Optional graph optimizations', disabled_graph_optimizations='Excluded graph optimizations', build_stats='Build statistics', regen_debug='Regeneration explanations', mode='Build mode', strict='Strict compatibility', jobs='Parallel jobs', load='Load limit', graph='Graph optimizations', recursive_cache='Recursive no-op cache', workspace='Persistent workspace', root='Workspace cache root')
+    groups = [('Build', ('mode', 'strict')), ('Performance', ('jobs', 'load', 'build_stats', 'regen_debug')), ('Workspaces', ('workspace', 'root'))]
+    labels = dict(build_stats='Build statistics', regen_debug='Regeneration explanations', mode='Build mode', strict='Strict compatibility', jobs='Parallel jobs', load='Load limit', workspace='Persistent workspace', root='Workspace cache root')
     error = tk.StringVar(app)
     status = tk.StringVar(app, value='Loading package catalog...')
 
@@ -820,7 +784,7 @@ def gui(backend):
             variables[key] = variable
             if type(default) is bool:
                 field = ttk.Checkbutton(page, text='Enabled', variable=variable, command=lambda k=key: changed(k))
-            elif key in ('mode', 'graph'):
+            elif key == 'mode':
                 field = ttk.Combobox(page, textvariable=variable, width=12, values=kind.split('|') + ['Mixed (unchanged)'], state='readonly')
                 field.bind('<<ComboboxSelected>>', lambda e, k=key: changed(k))
             else:
@@ -1244,9 +1208,7 @@ def tui(backend):
                     values = {}
                     if action in ('configure', 'adopt'):
                         initial = controller.initial_settings(sorted(selected), information)
-                        order = ['mode', 'jobs', 'load', 'strict', 'graph', 'recursive_cache',
-                                 'enabled_graph_optimizations', 'disabled_graph_optimizations',
-                                 'build_stats', 'regen_debug', 'workspace', 'root']
+                        order = ['mode', 'jobs', 'load', 'strict', 'build_stats', 'regen_debug', 'workspace', 'root']
                         for name in order:
                             _, kind, help_text = OPTIONS[name]
                             current = initial[name] if initial[name] is not None else '<mixed>'
@@ -1310,7 +1272,7 @@ def tui(backend):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="omktr --portage", description=__doc__)
     parser.add_argument('action', choices=('packages', 'show', 'trial', 'configure', 'disable', 'adopt', 'setup-workspaces', 'workspaces', 'tui', 'gui', 'recover', '_apply', '_workspace'))
     parser.add_argument('packages', nargs='*')
     parser.add_argument('--json', action='store_true')
@@ -1343,7 +1305,7 @@ def main():
         print(workspace(json.loads(sys.stdin.read(65536)), elevate=False), end='')
     elif args.action == 'recover':
         if os.geteuid() != 0:
-            raise RuntimeError('run omktr-manager recover with administrative privileges')
+            raise RuntimeError('run omktr --portage recover with administrative privileges')
         backend.recover()
     elif args.action == '_apply':
         if os.geteuid() != 0:
@@ -1404,5 +1366,5 @@ if __name__ == '__main__':
     try:
         main()
     except (ValueError, RuntimeError, OSError, KeyError, subprocess.SubprocessError) as error:
-        print('omktr-manager: ' + str(error), file=sys.stderr)
+        print('omktr --portage: ' + str(error), file=sys.stderr)
         sys.exit(1)

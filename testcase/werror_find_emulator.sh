@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -31,17 +32,17 @@ all:
 EOF
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
-  # Make doesn't use find emulator, or support --werror_find_emulator, so write
+  # Make doesn't use find emulator, or support --werror-find-emulator, so write
   # expected output.
   echo 'find: "does/not/exist": No such file or directory'
   echo 'Nothing to be done for "all".'
   echo 'Clean exit'
 else
-  ${mk} --use_find_emulator 2>&1 && echo "Clean exit"
+  ${mk} --use-find-emulator 2>&1 && echo "Clean exit"
 fi
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   echo 'find: "does/not/exist": No such file or directory'
 else
-  ${mk} --use_find_emulator --werror_find_emulator 2>&1 && echo "Clean exit"
+  ${mk} --use-find-emulator --werror-find-emulator 2>&1 && echo "Clean exit"
 fi

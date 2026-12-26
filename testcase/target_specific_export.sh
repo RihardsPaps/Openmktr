@@ -32,7 +32,7 @@ EOF
 [ "$(cat "$tmp/other.result")" = "unset" ]
 
 rm -f "$tmp/child.result" "$tmp/other.result"
-(cd "$tmp" && "$kati" --ninja --regen -f Makefile all >/dev/null 2>&1)
+(cd "$tmp" && "$kati" --emit-ninja=. -f Makefile all >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 all >/dev/null)
 [ "$(cat "$tmp/child.result")" = "global-target" ]
 [ "$(cat "$tmp/other.result")" = "unset" ]

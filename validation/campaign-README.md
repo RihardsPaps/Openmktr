@@ -1,11 +1,11 @@
 # Default performance campaign
 
-This external campaign compares `omktr build` at its default settings
+This external campaign compares `omktr --ninja` at its default settings
 against GNU Make 4.4.1 on the user's PC. Leave `candidate_options` empty.
 For separate feature comparisons, use `benchmark_ninja.py` and repeat
-`--candidate-option=--enable_graph_optimization=FEATURE` or
-`--candidate-option=--disable_graph_optimization=FEATURE`. The `--monitor`
-test also needs `--candidate-option=--enable_graph_optimization=monitor`.
+`--candidate-option=--internal-enable-graph-optimization=FEATURE` or
+`--candidate-option=--internal-disable-graph-optimization=FEATURE`. The `--monitor`
+test also needs `--candidate-option=--internal-enable-graph-optimization=monitor`.
 
 GNU prerequisites remain outside the portable project build/test gate. No NAS
 access is permitted. The six release identities come from

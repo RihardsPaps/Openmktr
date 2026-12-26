@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
-MODES = ((), ("build",))
+MODES = ((), ("--ninja",))
 
 
 class BuildTools(unittest.TestCase):
@@ -42,7 +42,7 @@ class BuildTools(unittest.TestCase):
     def test_recursive_build_goal_and_explicit_subdirectory(self):
         (self.root / "Makefile").write_text(
             "all:\n\t@printf wrong > out\nentry:\n\t@$(MAKE) build\n"
-            "build:\n\t@printf right > out\nnested:\n\t@$(MAKE) build -C sub all\n")
+            "build:\n\t@printf right > out\nnested:\n\t@$(MAKE) --ninja -C sub all\n")
         sub = self.root / "sub"
         sub.mkdir()
         (sub / "Makefile").write_text("all:\n\t@touch ran\n")
@@ -52,7 +52,7 @@ class BuildTools(unittest.TestCase):
                 self.assertEqual((self.root / "out").read_text(), "right")
                 (self.root / "out").unlink()
             self.invoke(*mode, "nested")
-            self.assertTrue((sub / ".openmktr/build.ninja").is_file())
+            self.assertTrue((sub / ".openmktr/ninja/build.ninja").is_file())
             (sub / "ran").unlink()
         self.invoke("--", "build")
         self.assertEqual((self.root / "out").read_text(), "right")
@@ -91,7 +91,7 @@ class BuildTools(unittest.TestCase):
         self.assertIn("cp input result", preview.stdout)
         self.assertEqual((self.root / "result").read_text(), "current")
         for _ in range(2):
-            output = self.invoke("build", "-w", "all").stdout
+            output = self.invoke("--ninja", "-w", "all").stdout
             self.assertEqual(output.count("Entering directory"), 1)
             self.assertEqual(output.count("Leaving directory"), 1)
 
@@ -109,7 +109,7 @@ class BuildTools(unittest.TestCase):
             self.assertTrue(rows["clean"]["phony"])
             self.assertEqual(rows["x"]["file"], "extra.mk")
             self.assertEqual(rows["all"]["order_only"], ["setup"])
-            report = json.loads(self.invoke(*mode, "--explain", "--json", "all").stdout)
+            report = json.loads(self.invoke(*mode, "--why", "--json", "all").stdout)
             self.assertIn("outdated", report["targets"][-1]["decision"])
             self.assertFalse((self.root / "ran").exists())
             self.assertFalse((self.root / "setup").exists())
@@ -218,7 +218,7 @@ class BuildTools(unittest.TestCase):
             + "".join(f"t{i}: t{i+1}\n\t@touch $@\n" for i in range(80))
             + "t80:\n\t@touch $@\n")
         for mode in MODES:
-            rows = json.loads(self.invoke(*mode, "--explain", "--json").stdout)["targets"]
+            rows = json.loads(self.invoke(*mode, "--why", "--json").stdout)["targets"]
             by_target = {row["target"]: row for row in rows}
             self.assertEqual(by_target["all"]["cause_path"], ["all", "short"])
             self.assertFalse(by_target["all"]["cause_path_truncated"])
@@ -295,45 +295,48 @@ class BuildTools(unittest.TestCase):
 
     def test_recursive_explicit_same_directory_does_not_wait_for_parent(self):
         (self.root / "Makefile").write_text(
-            "all:\n\t@$(MAKE) build -C . sub\nsub:\n\t@touch ran\n")
-        child = subprocess.run([BINARY, "build", "all"], cwd=self.root, env=self.env,
+            "all:\n\t@$(MAKE) --ninja -C . sub\nsub:\n\t@touch ran\n")
+        child = subprocess.run([BINARY, "--ninja", "all"], cwd=self.root, env=self.env,
                                text=True, capture_output=True, timeout=5)
         self.assertNotEqual(child.returncode, 0)
         self.assertIn("active parent directory", child.stderr + child.stdout)
 
     def test_completion_never_evaluates_makefile(self):
         (self.root / "Makefile").write_text(
-            "$(shell touch ran)\ninclude extra.mk\nall clean: x\n\t@touch also-ran\n"
+            "$(shell touch ran)\ninclude extra.mk\nall build clean: x\n\t@touch also-ran\n"
             "var := foo\n$(generated):\n")
-        self.assertEqual(self.invoke("--complete").stdout.splitlines(), ["all", "clean"])
+        self.assertEqual(self.invoke("--complete").stdout.splitlines(), ["all", "build", "clean"])
         for shell in ("fish", "zsh"):
-            self.assertIn("omktr --complete", self.invoke("--completion=" + shell).stdout)
+            script = self.invoke("--completion=" + shell).stdout
+            self.assertIn("omktr --complete", script)
+            self.assertNotIn("build", script)
+            self.assertEqual(script.count("check-compat"), 1)
         self.assertFalse((self.root / "ran").exists())
 
     def test_comparison_help_needs_no_external_oracle(self):
         result = self.invoke("--compare", "--help")
+        self.assertIn("usage: omktr --compare", result.stdout)
+        self.assertNotIn("--omktr OMKTR", result.stdout)
         self.assertIn("--source", result.stdout)
         self.assertIn("--artifact", result.stdout)
 
-    def test_help_and_identity(self):
+    def test_identity(self):
         for mode in MODES:
-            self.assertIn("--ignore-errors", self.invoke(*mode, "--help").stdout)
-            self.assertIn("Usage:", self.invoke(*mode, "-h").stdout)
             self.assertEqual(json.loads(self.invoke(*mode, "--version-json").stdout)["name"], "omktr")
             self.assertIn("GNU Make 4.2.1", self.invoke(*mode, "--version").stdout)
 
     def test_build_explains_the_managed_graph_without_rebuilding(self):
         (self.root / "Makefile").write_text("out: in\n\t@cp in out\n")
         (self.root / "in").write_text("original")
-        self.invoke("build", "out")
-        stamp = self.root / ".openmktr/.kati_stamp"
+        self.invoke("--ninja", "out")
+        stamp = self.root / ".openmktr/ninja/.kati_stamp"
         before = stamp.stat().st_mtime_ns
         (self.root / "in").write_text("changed")
         os.utime(self.root / "out", (1, 1))
-        result = self.invoke("build", "--explain", "out")
+        result = self.invoke("--ninja", "--why", "out")
         self.assertIn("Regeneration: recorded inputs unchanged", result.stdout)
         self.assertIn("Outdated prerequisite: in", result.stdout)
-        detail = json.loads(self.invoke("build", "--explain", "--json", "out").stdout)
+        detail = json.loads(self.invoke("--ninja", "--why", "--json", "out").stdout)
         self.assertFalse(detail["regeneration_required"])
         self.assertIn("ninja explain:", detail["ninja"])
         self.assertIn("in", detail["targets"][-1]["outdated_prerequisites"])

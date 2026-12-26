@@ -9,6 +9,7 @@ import subprocess
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from graph_features import ALL_FEATURES
 
@@ -37,9 +38,9 @@ class SelectionQueries(unittest.TestCase):
         env = dict(os.environ)
         for name in ("MAKEFLAGS", "MFLAGS", "KATI_GRAPH_SETTINGS"):
             env.pop(name, None)
-        command = [str(BINARY)] + (["build"] if mode == "build" else [])
-        command += [*ALL_FEATURES, "--selection_queries=" + experiment,
-                    "--stats_json=stats.jsonl", "-j4", *extra, "all"]
+        command = [str(BINARY)] + (["--ninja"] if mode == "build" else [])
+        command += [*ALL_FEATURES, "--internal-selection-queries=" + experiment,
+                    "--stats-json=stats.jsonl", "-j4", *extra, "all"]
         result = subprocess.run(command, cwd=root, env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -192,8 +193,17 @@ class SelectionQueries(unittest.TestCase):
                   "%.o: %.c\n\t@cp $< $@\nsymbols:\n"
                   "\t@printf '%s' '$(.KATI_SYMBOLS)' > symbols\n")
         values = {}
-        # Keep absolute CWD identical: path-valued interned strings can change
-        # unordered symbol-table bucket order even for two off-mode runs.
+        # Both the absolute CWD and a per-process jobserver path can change
+        # interned string bucket order even between two off-mode runs. Share
+        # the same four slots across the comparisons and check the full list.
+        fifo = self.root / "jobs"
+        os.mkfifo(fifo)
+        descriptor = os.open(fifo, os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        os.write(descriptor, b"++++")
+        jobserver = patch.dict(os.environ, KATI_JOBSERVER_FIFO=str(fifo))
+        jobserver.start()
+        self.addCleanup(jobserver.stop)
         for mode in ("direct", "build"):
             root = self.root / mode
             for experiment in ("off", "shadow", "reuse"):
@@ -236,7 +246,7 @@ class SelectionQueries(unittest.TestCase):
             invoke()
             self.assertEqual((root / "item.o").read_text(), "input")
             self.graph_edit(root, "\n.PHONY: another\nanother: ;\n")
-            counters, _ = invoke("--disable_graph_optimization=selection_queries")
+            counters, _ = invoke("--internal-disable-graph-optimization=selection_queries")
             self.assertEqual(counters.get("selection_hits", 0), 0)
 
     def test_selection_and_preparation_modes_survive_recursive_transport(self):
@@ -250,7 +260,7 @@ class SelectionQueries(unittest.TestCase):
                     (root / "child/Makefile").write_text(
                         ".PHONY: all\nall:\n\t@printf '%s' \"$$KATI_GRAPH_SETTINGS\" > settings\n")
                     self.invoke(root, "build", selection,
-                                ("--recipe_preparation=" + preparation,))
+                                ("--internal-recipe-preparation=" + preparation,))
                     settings = (root / "child/settings").read_text()
                     self.assertIn(":selection=" + selection, settings)
                     self.assertIn(":preparation=" + preparation, settings)
@@ -265,7 +275,7 @@ class SelectionQueries(unittest.TestCase):
                 ".PHONY: all\nall:\n\t@printf '%s' \"$$KATI_GRAPH_SETTINGS\" > settings\n")
             self.invoke(root, "build", experiment)
             self.assertIn("selection=" + experiment, (root / "child/settings").read_text())
-        result = subprocess.run([str(BINARY), "--selection_queries=invalid"],
+        result = subprocess.run([str(BINARY), "--internal-selection-queries=invalid"],
                                 cwd=self.root, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=10)
         self.assertNotEqual(result.returncode, 0)

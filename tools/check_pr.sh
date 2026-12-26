@@ -18,6 +18,7 @@ done
 python tests/version_generator.py
 python tests/correctness.py
 python tests/semantics_compat.py
+python tests/build_reliability.py
 python tests/make_compat_regressions.py
 python tests/regression.py
 sh testcase/dump/run.sh

@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Follow live global bindings in target appends and reject stale identities.
+// Resolve directory edges only as declared and retain explicit chain targets.
+// Use the automatic depfile policy in dependency proofs.
 // Resolve explicit default goals using the same paths as rule declarations.
 // Resolve each double-colon rule with its own implicit recipe and inputs.
 // Keep deferred and mixed prerequisites in declaration order.
@@ -185,20 +188,33 @@ bool UseCapsuleSession() {
 // separator. Keep the inherited expression live until the consuming recipe.
 class TargetAppendValue : public Value {
  public:
+  bool IdentityCurrent() const override {
+    if (global_.IsValid()) {
+      const Var* var = global_.PeekMaterializedGlobalVar();
+      return var && revision_ && var->FingerprintRevision() == revision_;
+    }
+    if (const auto* var = dynamic_cast<const RecursiveVar*>(base_))
+      return var->Expression()->IdentityCurrent();
+    return true;
+  }
   bool SupportsFingerprintMemoization() const override {
     const auto* base = dynamic_cast<const Value*>(base_);
-    return (!base_ || (base && base->SupportsFingerprintMemoization())) &&
+    return !global_.IsValid() &&
+           (!base_ || (base && base->SupportsFingerprintMemoization())) &&
            suffix_->SupportsFingerprintMemoization();
   }
   bool AppendIncrementalIdentity(std::string* data) const override {
+    if (global_.IsValid())
+      revision_ = global_.PeekGlobalVar()->FingerprintRevision();
+    const auto* base = Base();
     std::string prefix;
-    if (const auto* value = dynamic_cast<const Value*>(base_)) {
+    if (const auto* value = dynamic_cast<const Value*>(base)) {
       prefix = value->IncrementalIdentity();
-    } else if (const auto* var = dynamic_cast<const RecursiveVar*>(base_)) {
+    } else if (const auto* var = dynamic_cast<const RecursiveVar*>(base)) {
       prefix = var->Expression()->IncrementalIdentity();
     } else {
       AppendGraphString("literal", &prefix);
-      const auto* simple = dynamic_cast<const Var*>(base_);
+      const auto* simple = dynamic_cast<const Var*>(base);
       AppendGraphString(simple ? simple->String() : "", &prefix);
     }
     if (prefix.empty() || suffix_->IncrementalIdentity().empty())
@@ -208,13 +224,19 @@ class TargetAppendValue : public Value {
     AppendGraphString(suffix_->IncrementalIdentity(), data);
     return true;
   }
-  TargetAppendValue(const Loc& loc, const Evaluable* base, Value* suffix)
-      : Value(loc), base_(base), suffix_(suffix) {}
+  TargetAppendValue(const Loc& loc,
+                    const Evaluable* base,
+                    Value* suffix,
+                    Symbol global = Symbol())
+      : Value(loc),
+        base_(global.IsValid() ? nullptr : base),
+        suffix_(suffix),
+        global_(global) {}
 
   void Eval(Evaluator* ev, std::string* out) const override {
     std::string prefix;
-    if (base_)
-      base_->Eval(ev, &prefix);
+    if (const auto* base = Base())
+      base->Eval(ev, &prefix);
     std::string suffix;
     suffix_->Eval(ev, &suffix);
     if (prefix.empty() && !suffix.empty() && suffix.front() == ' ')
@@ -224,15 +246,25 @@ class TargetAppendValue : public Value {
   }
 
   bool IsFunc(Evaluator* ev) const override {
-    return (base_ && base_->IsFunc(ev)) || suffix_->IsFunc(ev);
+    const auto* base = Base();
+    return (base && base->IsFunc(ev)) || suffix_->IsFunc(ev);
   }
 
  protected:
   std::string DebugString_() const override { return "target append"; }
 
  private:
+  const Evaluable* Base() const {
+    if (!global_.IsValid())
+      return base_;
+    const auto* var = global_.PeekGlobalVar();
+    return var->IsDefined() && !var->Private() ? var : nullptr;
+  }
+
   const Evaluable* base_;
   Value* suffix_;
+  Symbol global_;
+  mutable uint64_t revision_ = 0;
 };
 
 static constexpr const char* kDefaultSuffixes[] = {
@@ -1088,12 +1120,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   DepBuilder(Evaluator* ev,
              const std::vector<const Rule*>& rules,
              const std::unordered_map<Symbol, Vars*>& rule_vars,
-             bool add_parent_directory_edges,
+             bool main_graph,
              std::vector<std::unique_ptr<DepNode>>* storage)
       : storage_(storage),
         ev_(ev),
         rule_vars_(rule_vars),
-        add_parent_directory_edges_(add_parent_directory_edges),
+        main_graph_(main_graph),
         implicit_rules_(new RuleTrie()),
         depfile_var_name_(Intern(".KATI_DEPFILE")),
         implicit_outputs_var_name_(Intern(".KATI_IMPLICIT_OUTPUTS")),
@@ -1123,8 +1155,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     const bool capsule_configured =
         g_flags.GraphOptimizationEnabled("graph_capsules") &&
         g_flags.generate_ninja && !g_flags.explain &&
-        !g_flags.is_syntax_check_only && add_parent_directory_edges_ &&
-        !g_flags.import_root;
+        !g_flags.is_syntax_check_only && main_graph_ && !g_flags.import_root;
     // Typed replay checks the same default bit as ordinary resolution, but
     // can finish without entering Build. Never force a recursive expression
     // during speculative admission.
@@ -1137,17 +1168,15 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         capsule_mode_ || ordinary_recipe_proof) {
       resolved_contexts_ = std::make_shared<resolved_graph::ContextTable>();
       if (g_flags.stats_json)
-        RecordStatCounter(add_parent_directory_edges_
-                              ? "resolved.builders.main_role"
-                              : "resolved.builders.include_role");
+        RecordStatCounter(main_graph_ ? "resolved.builders.main_role"
+                                      : "resolved.builders.include_role");
       // Whole-invocation refusal protects mutable shared-node/scope semantics.
       // Keep generated-include builds and imports on their established path.
       resolved_allowed_ =
-          g_flags.generate_ninja && add_parent_directory_edges_ &&
-          !ev_->has_private() && !g_flags.import_root && !has_extra_prereqs_ &&
-          !has_groups_ && notparallel_targets_.size() == 0 &&
-          !g_flags.strict_compat && !g_flags.enable_debug &&
-          !g_flags.dump_include_graph &&
+          g_flags.generate_ninja && main_graph_ && !ev_->has_private() &&
+          !g_flags.import_root && !has_extra_prereqs_ && !has_groups_ &&
+          notparallel_targets_.size() == 0 && !g_flags.strict_compat &&
+          !g_flags.enable_debug && !g_flags.dump_include_graph &&
           !g_flags.dump_variable_assignment_trace &&
           !g_flags.warn_real_to_phony && !g_flags.werror_real_to_phony &&
           !g_flags.warn_phony_looks_real && !g_flags.werror_phony_looks_real &&
@@ -1285,7 +1314,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                 resolved_contexts_.get());
             if (g_flags.stats_json)
               LOG_STAT("resolved builder role=%s loaded=%zu",
-                       add_parent_directory_edges_ ? "main" : "include",
+                       main_graph_ ? "main" : "include",
                        resolved_cache_->loaded_records());
           }
         }
@@ -1296,7 +1325,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         if (ordinary_recipe_proof)
           graph_capsule::Current().ordinary_recipe_proof = false;
         RecordStatCounter("resolved.refused_invocation");
-        if (!add_parent_directory_edges_)
+        if (!main_graph_)
           RecordStatCounter("resolved.invocation.include_remake");
         else if (!g_flags.generate_ninja)
           RecordStatCounter("resolved.invocation.direct");
@@ -1539,8 +1568,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       capsules->admission.BeginResolution();
 
     if (resolved_allowed_ && capsules && capsules->ordinary_recipe_proof &&
-        add_parent_directory_edges_ && !ev_->vpaths().empty() &&
-        g_flags.ArenaCapsules() && g_flags.capsule_arena_snapshot &&
+        main_graph_ && !ev_->vpaths().empty() && g_flags.ArenaCapsules() &&
+        g_flags.capsule_arena_snapshot &&
         g_flags.graph_capsules == Flags::IncrementalEmission::kReuse &&
         g_flags.capsule_validation == Flags::CapsuleValidation::kScan &&
         g_flags.capsule_refresh == Flags::CapsuleRefresh::kDelta &&
@@ -1685,8 +1714,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                                 empty_target_scope);
     }
     if ((capsule_mode_ && graph_capsule::Enabled()) ||
-        (add_parent_directory_edges_ && capsules &&
-         capsules->ordinary_recipe_proof)) {
+        (main_graph_ && capsules && capsules->ordinary_recipe_proof)) {
       ReuseAttribution safety("capsule.cost.frontend_safety");
       auto& state = graph_capsule::Current();
       bool safe = state.recipe_epoch == ev_->recipe_snapshot_epoch();
@@ -1907,7 +1935,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     if (resolved_cache_) {
       if (g_flags.stats_json)
         LOG_STAT("resolved finish role=%s retained=%zu",
-                 add_parent_directory_edges_ ? "main" : "include",
+                 main_graph_ ? "main" : "include",
                  resolved_cache_->retained_records());
       resolved_cache_->Save();
     }
@@ -2422,8 +2450,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       AppendGraphString(ResolvedQueryFlags(source), &proof);
     }
     AppendGraphString(g_flags.GraphOptimizationIdentity(), &proof);
-    for (bool option : {g_flags.detect_depfiles, g_flags.emit_sandbox_disabled})
-      AppendGraphString(option ? "1" : "0", &proof);
+    AppendGraphString(g_flags.emit_sandbox_disabled ? "1" : "0", &proof);
     for (const char* option :
          {g_flags.default_pool, g_flags.ninja_dir, g_flags.ninja_suffix})
       AppendGraphString(option ? option : "", &proof);
@@ -3455,8 +3482,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   // Without VPATH the provider can only be the lexical name or empty.
   // Keep the full observation stream for capture and include certificates.
   bool NeedsProviderProbe(Symbol name) const {
-    return !ev_->vpaths().empty() || !add_parent_directory_edges_ ||
-           ObservationLog::Active() || name.str().size() >= PATH_MAX;
+    return !ev_->vpaths().empty() || !main_graph_ || ObservationLog::Active() ||
+           name.str().size() >= PATH_MAX;
   }
 
   bool Exists(Symbol target) {
@@ -5667,29 +5694,24 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         Var* new_var = var;
         if (var->op() == AssignOp::PLUS_EQ) {
           Var* old_var = ev_->LookupVar(name);
-          if (old_var->IsDefined()) {
-            // TODO: This would be incorrect and has a leak.
-            std::shared_ptr<std::string> s = std::make_shared<std::string>();
-            if (var->TargetAppend()) {
-              Value* appended = new TargetAppendValue(var->Location(), old_var,
-                                                      var->TargetAppend());
-              new_var = new RecursiveVar(appended, old_var->Origin(),
-                                         definition_frame, n->loc,
-                                         std::string_view("*target append*"));
-            } else {
-              old_var->Eval(ev_, s.get());
-              if (!s->empty())
-                *s += ' ';
-              new_var->Eval(ev_, s.get());
-              new_var = new SimpleVar(*s, old_var->Origin(), definition_frame,
-                                      n->loc);
-            }
-          } else if (var->TargetAppend()) {
-            Value* appended = new TargetAppendValue(var->Location(), nullptr,
-                                                    var->TargetAppend());
+          if (var->TargetAppend()) {
+            // Scoped bindings belong to the graph. A global can be replaced
+            // (and freed) by $(eval ...) between two recipes.
+            const bool global = name.PeekMaterializedGlobalVar() == old_var;
+            auto* appended = new TargetAppendValue(
+                var->Location(), old_var->IsDefined() ? old_var : nullptr,
+                var->TargetAppend(), global ? name : Symbol());
             new_var =
                 new RecursiveVar(appended, var->Origin(), definition_frame,
                                  n->loc, std::string_view("*target append*"));
+          } else if (old_var->IsDefined()) {
+            std::string value;
+            old_var->Eval(ev_, &value);
+            if (!value.empty())
+              value += ' ';
+            new_var->Eval(ev_, &value);
+            new_var = new SimpleVar(value, old_var->Origin(), definition_frame,
+                                    n->loc);
           }
         } else if (var->op() == AssignOp::QUESTION_EQ) {
           Var* old_var = ev_->LookupVar(name);
@@ -5797,16 +5819,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         child->rule_vars->Set(item.first, item.second);
         changed = true;
       }
-    if (!child->resolved_result.empty() || child->capsule)
-      for (const auto* names :
-           {&parent->rule_vars->exported(), &parent->rule_vars->unexported()})
-        for (Symbol name : *names)
-          if (!(names == &parent->rule_vars->exported()
-                    ? child->rule_vars->exported()
-                    : child->rule_vars->unexported())
-                   .exists(name))
-            changed = true;
-    child->rule_vars->MergeExportStateFrom(*parent->rule_vars, true);
+    changed |= child->rule_vars->MergeExportStateFrom(
+        source, /*inheriting=*/true, /*fill_missing=*/true);
     // A later parent may add missing bindings/export attributes even though
     // the first traversal owns the producer. The old result no longer covers
     // the final recipe environment; use the full live preparation key.
@@ -8688,54 +8702,6 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
   }
 
-  void AddParentDirectory(DepNode* n) {
-    // Glibc and other projects commonly define a generic `%/` rule for
-    // creating directories and rely on make to build a target's parent
-    // directory first. Ninja's writer supplies directory edges for file
-    // outputs, but direct Kati execution must resolve that make rule too.
-    const std::string& target_path = n->output.str();
-    const size_t slash = target_path.find_last_of('/');
-    if (slash == std::string::npos || slash + 1 == target_path.size())
-      return;
-    const std::string parent_path = target_path.substr(0, slash + 1);
-    const bool local = ObserveVpathKind(parent_path) == S_IFDIR;
-    // A local directory already satisfies this edge. Only a proof or an
-    // instrumented lookup needs the redundant provider observation.
-    if (local && !ObservationLog::Active() && !FactCensusEnabled() &&
-        !g_flags.stats_json)
-      return;
-    Symbol symbol = Intern(parent_path);
-    const auto provider = ev_->ResolveVpath(symbol);
-    const bool in_vpath =
-        !provider.empty() && ObserveVpathKind(provider) == S_IFDIR;
-    if (local || in_vpath)
-      return;
-    for (const auto& dep : n->order_onlys)
-      if (dep.first == symbol)
-        return;
-
-    // Recipes may create their own directories. Only insert an edge if
-    // there is a producer and the new dependency will not create a cycle.
-    DepNode* parent = BuildPlan(symbol, n->output);
-    if (!parent->has_rule && !parent->is_phony)
-      return;
-    std::vector<const DepNode*> pending{parent};
-    std::unordered_set<const DepNode*> visited;
-    while (!pending.empty()) {
-      const DepNode* dependency = pending.back();
-      pending.pop_back();
-      if (!visited.insert(dependency).second)
-        continue;
-      if (dependency->output == n->output)
-        return;
-      for (const auto* edges : {&dependency->deps, &dependency->order_onlys,
-                                &dependency->validations})
-        for (const auto& edge : *edges)
-          pending.push_back(edge.second);
-    }
-    n->order_onlys.emplace_back(symbol, parent);
-  }
-
   DepNode* BuildPlanUncached(Symbol output,
                              Symbol needed_by,
                              const RuleSet* used = nullptr,
@@ -8868,7 +8834,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     // Keep full probes when recording evidence for generation or includes.
     const auto probe_provider = [&](Symbol name) {
       return NeedsProviderProbe(name) &&
-             (g_flags.generate_ninja || !add_parent_directory_edges_ ||
+             (g_flags.generate_ninja || !main_graph_ ||
               ObservationLog::Active() || FactCensusEnabled() ||
               name.get(0) != '/' || normalized_output != name.str() ||
               name.str().back() == '/' || name.str().size() >= PATH_MAX);
@@ -8951,8 +8917,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     const bool precious_pattern = pattern_rule && n->output_pattern.IsValid() &&
                                   precious_.exists(n->output_pattern);
 
-    // A generated target in an implicit-rule chain is intermediate. The
-    // recipe-bearing catch-all `%:` rule is GNU make's last-resort rule and
+    // Explicit targets, even those declaring only order-only prerequisites,
+    // survive an implicit chain. The recipe-bearing catch-all `%:` rule
+    // is GNU make's last-resort rule and
     // its outputs are intermediate even when an explicit target names them
     // directly as prerequisites. Existing files found through a fallback
     // pattern rule are sources, not generated intermediates.
@@ -8961,7 +8928,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         pattern_rule->output_patterns.front() == Intern("%") &&
         pattern_rule->inputs.empty() && pattern_rule->order_only_inputs.empty();
     if (!needed_by.empty() && pattern_rule &&
-        ((ImplicitChain(needed_by, n->lexical_output) &&
+        ((!rule_merger && ImplicitChain(needed_by, n->lexical_output) &&
           !explicit_prerequisites_.exists(n->lexical_output)) ||
          last_resort_rule) &&
         ((precious_pattern && !last_resort_rule) ||
@@ -9286,7 +9253,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       if (!g_flags.use_ninja_validations) {
         ERROR_LOC(
             n->loc,
-            ".KATI_VALIDATIONS not allowed without --use_ninja_validations");
+            ".KATI_VALIDATIONS not allowed without --use-ninja-validations");
       }
       Symbol input = validation;
       if (!BuildResolvedChild(n, &input, validation, 2, nullptr, stack))
@@ -9302,8 +9269,6 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           return !edge.second->is_phony && ::Exists(edge.first.str());
         }))
       n->cmds.clear();
-    if (add_parent_directory_edges_ && !g_flags.generate_ninja && !n->is_phony)
-      AddParentDirectory(n);
 
     // Block on werror_writable/werror_phony_looks_real, because otherwise we
     // can't rely on is_phony being valid for this check.
@@ -9411,7 +9376,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   std::unique_ptr<VpathBinding[]> vpath_bindings_;
   uint64_t vpath_inputs_token_ = 0;
   uint64_t vpath_inputs_revision_ = 0;
-  bool add_parent_directory_edges_;
+  bool main_graph_;
   struct CapsuleFact {
     uint64_t region = 0;
     bool accepted = false;
@@ -9568,16 +9533,16 @@ void MakeDep(Evaluator* ev,
              const std::vector<Symbol>& targets,
              std::vector<NamedDepNode>* nodes,
              std::vector<std::unique_ptr<DepNode>>* storage,
-             bool add_parent_directory_edges) {
+             bool main_graph) {
   ScopedTimeReporter tr("make dep (build)");
   if (UseCapsuleSession()) {
     CurrentCapsuleDemandSafety() = {};
-    auto db = std::make_shared<DepBuilder>(ev, rules, rule_vars,
-                                           add_parent_directory_edges, storage);
+    auto db =
+        std::make_shared<DepBuilder>(ev, rules, rule_vars, main_graph, storage);
     graph_capsule::Current().builder_owners.push_back(db);
     db->Build(targets, nodes);
   } else {
-    DepBuilder db(ev, rules, rule_vars, add_parent_directory_edges, storage);
+    DepBuilder db(ev, rules, rule_vars, main_graph, storage);
     db.Build(targets, nodes);
   }
   if (!g_flags.generate_ninja)
@@ -9591,11 +9556,11 @@ void MakeDep(Evaluator* ev,
              const std::vector<Symbol>& targets,
              std::vector<ResolvedRoot>* nodes,
              std::vector<std::unique_ptr<DepNode>>* storage,
-             bool add_parent_directory_edges) {
+             bool main_graph) {
   if (UseCapsuleSession()) {
     CurrentCapsuleDemandSafety() = {};
-    auto db = std::make_shared<DepBuilder>(ev, rules, rule_vars,
-                                           add_parent_directory_edges, storage);
+    auto db =
+        std::make_shared<DepBuilder>(ev, rules, rule_vars, main_graph, storage);
     graph_capsule::Current().builder_owners.push_back(db);
     AggregateResolvedRoot aggregate;
     auto& admission = graph_capsule::Current().admission;
@@ -9661,8 +9626,7 @@ void MakeDep(Evaluator* ev,
     return;
   }
   std::vector<NamedDepNode> live;
-  MakeDep(ev, rules, rule_vars, targets, &live, storage,
-          add_parent_directory_edges);
+  MakeDep(ev, rules, rule_vars, targets, &live, storage, main_graph);
   for (const auto& root : live)
     nodes->emplace_back(root);
 }

@@ -24,7 +24,7 @@ def probe(binary, source, files, observe, mutate):
             (root / "Makefile").write_text(source)
             for name, text in files.items():
                 (root / name).write_text(text)
-            command = [str(binary), *(["build"] if mode == "cached" else []), "all"]
+            command = [str(binary), *(["--ninja"] if mode == "cached" else []), "all"]
             for iteration in range(2):
                 if iteration:
                     mutate(root)

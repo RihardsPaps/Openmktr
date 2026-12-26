@@ -29,7 +29,7 @@ omktr CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=clang-18 \
   'build=-f $(srctree)/scripts/Makefile.build -f '"$helper"' obj' all
 ```
 
-Use `omktr build` in place of `omktr` for the Ninja workflow. This replaces
+Use `omktr --ninja` in place of `omktr` for the Ninja workflow. This replaces
 the default `build` assignment from U-Boot's `scripts/Kbuild.include`.
 Check that assignment before using the helper on another release or a
 custom tree. Only use generated Makefiles from a trusted build directory.

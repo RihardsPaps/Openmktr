@@ -31,7 +31,7 @@ EOF
   if [ "$mode" = direct ]; then
     (cd "$tmp" && "$mk" -f Makefile all >/dev/null)
   else
-    (cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+    (cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
     (cd "$tmp" && ./ninja.sh -j2 >/dev/null)
   fi
 

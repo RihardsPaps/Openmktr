@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Distinguish directive replacement from raw export state restoration.
 // Track individual graph switches independently of default behavior.
 // Verify duplicate child and edge names in the resolved graph wire format.
 // Check exact emission sizing and graph-cache wire bytes.
@@ -2090,7 +2091,12 @@ void TestResolvedRecords() {
     arena_copy.SetExported(name, false);
     auto arena_unexported = contexts.ArenaScope(&arena_copy, true);
     assert(arena_unexported && arena_unexported != arena_exported);
+    // A later directive replaces the earlier one. Raw scope records can
+    // still contain both bits, which must remain distinct in the arena.
+    const auto unexported_names = arena_copy.unexported();
     arena_copy.SetExported(name, true);
+    assert(contexts.ArenaScope(&arena_copy, true) == arena_exported);
+    arena_copy.RestoreExportState(scope.exported(), unexported_names);
     auto arena_both = contexts.ArenaScope(&arena_copy, true);
     assert(arena_both && arena_both != arena_exported &&
            arena_both != arena_unexported);

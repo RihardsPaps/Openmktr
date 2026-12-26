@@ -224,9 +224,9 @@ class Campaign:
         if mode != "make":
             options += getattr(self.args, "omktr_option", [])
         if mode == "build":
-            self.run(tree, ["{omktr}", "build"] + options, label, interrupt)
+            self.run(tree, ["{omktr}", "--ninja"] + options, label, interrupt)
         elif mode == "ninja":
-            self.run(tree, ["{omktr}", "--ninja", "--regen"] + options,
+            self.run(tree, ["{omktr}", "--emit-ninja=."] + options,
                      label + "-generate")
             self.run(tree, ["sh", "./ninja.sh", "-j" + str(self.args.jobs)],
                      label, interrupt)
@@ -560,7 +560,9 @@ def validate_projects(args, manifest, source_base):
 
 
 def main():
+    integrated = sys.argv[1:2] == ["--omktr"]
     parser = argparse.ArgumentParser(
+        prog="omktr --compare" if integrated else None,
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n"
                "  omktr --compare --source ./project --artifact app --output ./proof\n"
@@ -589,7 +591,8 @@ def main():
                         help="Print the exact shareable summary without uploading it")
     parser.add_argument("--output", type=Path, required=True,
                         help="New directory for trees, logs and report")
-    parser.add_argument("--omktr", type=Path, required=True)
+    parser.add_argument("--omktr", type=Path, required=True,
+                        help=argparse.SUPPRESS if integrated else "Candidate executable")
     parser.add_argument("--omktr-option", action="append", default=[],
                         help="extra Openmktr option only, repeat with =--OPTION")
     parser.add_argument("--make", default="make")

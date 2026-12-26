@@ -55,21 +55,19 @@ ReadyQueueStats RunReadyQueue(
   std::function<void()> work;
   work = [&]() {
     try {
+      std::unique_lock<std::mutex> lock(mutex);
       for (;;) {
-        size_t id;
-        {
-          std::unique_lock<std::mutex> lock(mutex);
-          available.wait(
-              lock, [&] { return stopping || !ready.empty() || active == 0; });
-          if (stopping)
-            return;
-          if (ready.empty())
-            throw std::logic_error("cycle in ready task graph");
-          id = ready.front();
-          ready.pop_front();
-          ++active;
-          stats.peak_active = std::max(stats.peak_active, active);
-        }
+        available.wait(
+            lock, [&] { return stopping || !ready.empty() || active == 0; });
+        if (stopping)
+          return;
+        if (ready.empty())
+          throw std::logic_error("cycle in ready task graph");
+        const size_t id = ready.front();
+        ready.pop_front();
+        ++active;
+        stats.peak_active = std::max(stats.peak_active, active);
+        lock.unlock();
         bool admitted = false;
         execute(id, [&] {
           if (admitted)
@@ -78,7 +76,7 @@ ReadyQueueStats RunReadyQueue(
           // Only expand when all participants are busy. With a shared
           // jobserver, this leaves one prospective reader instead of a
           // full local pool blocked in every recursive invocation.
-          std::lock_guard<std::mutex> lock(mutex);
+          std::lock_guard<std::mutex> guard(mutex);
           ++blocking;
           if (!stopping && !ready.empty() && blocking > workers.size() &&
               blocking < jobs) {
@@ -88,24 +86,32 @@ ReadyQueueStats RunReadyQueue(
             });
           }
         });
-        bool wake;
-        {
-          std::lock_guard<std::mutex> lock(mutex);
-          if (admitted)
-            --blocking;
-          else
-            ++stats.inline_tasks;
-          --active;
-          ++finished;
-          for (size_t dependent : dependents[id])
-            if (--remaining[dependent] == 0)
-              ready.push_front(dependent);
-          if (finished == tasks.size())
-            stopping = true;
-          wake = !ready.empty() || active == 0 || stopping;
-        }
-        if (wake)
+        lock.lock();
+        if (stopping)
+          return;
+        if (admitted)
+          --blocking;
+        else
+          ++stats.inline_tasks;
+        --active;
+        if (++finished == tasks.size()) {
+          stopping = true;
+          lock.unlock();
           available.notify_all();
+          return;
+        }
+        // The completing worker takes the next task under this same lock.
+        // Including the caller, at most workers.size() others can be idle.
+        size_t idle = workers.size() - active;
+        for (size_t dependent : dependents[id]) {
+          if (--remaining[dependent] != 0)
+            continue;
+          if (!ready.empty() && idle) {
+            --idle;
+            available.notify_one();
+          }
+          ready.push_front(dependent);
+        }
       }
     } catch (...) {
       {

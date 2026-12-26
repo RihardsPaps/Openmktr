@@ -49,7 +49,7 @@ class ManagerTests(unittest.TestCase):
     def test_workspace_dry_run_never_dispatches_mutations(self):
         from unittest import mock
         for action in ('gc', 'unpack', 'pack'):
-            args = ['omktr-manager', 'workspaces', '--workspace-action', action, '--dry-run']
+            args = ['omktr --portage', 'workspaces', '--workspace-action', action, '--dry-run']
             with mock.patch('sys.argv', args), mock.patch.object(m, 'workspace') as helper, \
                  mock.patch('sys.stderr'), self.assertRaises(SystemExit) as result:
                 m.main()
@@ -63,51 +63,12 @@ class ManagerTests(unittest.TestCase):
                  mock.patch.object(Path, 'read_text', return_value=quota):
                 self.assertEqual(m.available_cpus(), limit)
 
-    def test_tui_can_clear_graph_exclusions(self):
-        from unittest import mock
-        import types
-        self.apply(values={'disabled_graph_optimizations':'monitor', 'enabled_graph_optimizations':'recursive'})
-        keys = iter([ord(' '), ord('c'), ord('r'), 10, ord('s'), ord('q')])
-        replies = iter([b''] * 6 + [b'none', b'none'] + [b''] * 4)
-        screen = mock.Mock()
-        screen.getmaxyx.return_value = (30, 120)
-        screen.getch.side_effect = lambda: next(keys)
-        screen.getstr.side_effect = lambda *args: next(replies)
-        fake = types.SimpleNamespace(KEY_DOWN=258, KEY_UP=259, echo=lambda:None, noecho=lambda:None, wrapper=lambda run:run(screen))
-        with mock.patch.dict('sys.modules', curses=fake), mock.patch.object(m, 'save', side_effect=lambda b, p:b.apply(p)):
-            m.tui(self.backend)
-        self.assertEqual(self.backend.show('cat/pkg')['settings']['disabled_graph_optimizations'], '')
-        self.assertEqual(self.backend.show('cat/pkg')['settings']['enabled_graph_optimizations'], '')
-
-    def test_default_graph_and_individual_features(self):
-        self.assertEqual(m.settings({})['graph'], 'default')
-        self.assertEqual(m.settings({})['enabled_graph_optimizations'], '')
-        self.apply(values={'enabled_graph_optimizations':'statement_replay,monitor,monitor',
-                           'disabled_graph_optimizations':'recursive,depfiles'})
-        info = self.backend.show('cat/pkg')
-        self.assertEqual(info['state'], 'managed')
-        self.assertEqual(info['settings']['enabled_graph_optimizations'], 'monitor,statement_replay')
-        self.assertEqual(info['settings']['disabled_graph_optimizations'], 'depfiles,recursive')
-        self.assertIn('export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS="monitor,statement_replay"',
-                      m.environment(info['settings']))
-        for invalid in ('unknown', 'monitor,', 3):
+    def test_automatic_build_settings(self):
+        for option in ('graph', 'enabled_graph_optimizations',
+                       'disabled_graph_optimizations', 'recursive_cache'):
             with self.assertRaises(ValueError):
-                m.settings({'enabled_graph_optimizations':invalid})
-
-    def test_previous_graph_settings_are_read_only_until_save(self):
-        for graph in ('safe', 'aggressive'):
-            with self.assertRaises(ValueError):
-                m.settings({'graph':graph})
-            for legacy in (True, False):
-                previous = m.environment({'jobs':'7'}, legacy=legacy).replace('"default"', f'"{graph}"')
-                previous = previous.replace('"enabled_graph_optimizations": "", ', '')
-                previous = previous.replace('export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS=""\n', '')
-                values, valid = m.managed_settings(previous)
-                self.assertTrue(valid)
-                self.assertEqual(values['graph'], 'default')
-                self.assertEqual(values['enabled_graph_optimizations'], '')
-                self.assertEqual(values['jobs'], '7')
-                self.assertFalse(m.managed_settings(previous + '# edited\n')[1])
+                m.settings({option: 'off'})
+        self.assertNotIn('GRAPH_OPTIMIZATIONS', m.environment({}))
 
     def test_snapshot_large_catalog_and_external_edit(self):
         from unittest import mock
@@ -121,7 +82,7 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(read.call_count, 2)
         snapshot = self.backend.snapshot()
         self.assertEqual(snapshot.show('cat/pkg')['state'], 'disabled')
-        (self.root / 'env/custom').write_text('export MAKE=/usr/bin/omktr-portage\n')
+        (self.root / 'env/custom').write_text('export MAKE=/usr/libexec/openmktr/omktr-portage\n')
         self.assertEqual(snapshot.show('cat/pkg')['state'], 'disabled')
         self.assertEqual(self.backend.snapshot().show('cat/pkg')['state'], 'indeterminate')
 
@@ -144,18 +105,18 @@ class ManagerTests(unittest.TestCase):
         for tree in portage.db.values():
             tree.dbapi.match.assert_called_once_with('cat/pkg')
 
-    def test_legacy_configuration_and_new_options(self):
+    def test_managed_diagnostics_and_external_edits(self):
         import hashlib
         values = m.settings({'jobs':'4'})
         name = m.PREFIX + hashlib.sha256(b'cat/pkg').hexdigest()[:24]
         (self.root / 'env').mkdir()
         path = self.root / 'env' / name
-        path.write_text(m.environment(values, legacy=True))
+        path.write_text(m.environment(values))
         (self.root / 'package.env').write_text('cat/pkg ' + name + '\n')
         self.assertEqual(self.backend.show('cat/pkg')['state'], 'managed')
-        self.apply(values={'build_stats':True, 'regen_debug':True, 'disabled_graph_optimizations':'monitor,evaluation'})
+        self.apply(values={'build_stats':True, 'regen_debug':True})
         info = self.backend.show('cat/pkg')
-        self.assertEqual(info['settings']['disabled_graph_optimizations'], 'evaluation,monitor')
+        self.assertTrue(info['settings']['regen_debug'])
         self.assertTrue(info['settings']['build_stats'])
         path.write_text(path.read_text() + '# custom edit\n')
         self.assertEqual(self.backend.show('cat/pkg')['state'], 'indeterminate')
@@ -220,7 +181,7 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): self.apply()
     def test_adoption(self):
         (self.root / 'env').mkdir()
-        (self.root / 'env/openmktr-direct').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
+        (self.root / 'env/openmktr-direct').write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
         (self.root / 'env/custom').write_text('CFLAGS="-O2"\n')
         (self.root / 'package.env').write_text('*/* custom\ncat/pkg custom openmktr-direct\n')
         self.apply('adopt')
@@ -276,9 +237,10 @@ class ManagerTests(unittest.TestCase):
         prefix.mkdir(parents=True)
         tool = Path(os.environ.get('OMKTR_BINARY', repo / 'omktr'))
         shutil.copy(tool, prefix / 'omktr')
-        adapter = prefix / 'omktr-portage'
+        helper = prefix.parent / 'libexec/openmktr/workspace.py'
+        helper.parent.mkdir(parents=True)
+        adapter = helper.with_name('omktr-portage')
         shutil.copy(repo / 'packaging/gentoo/omktr-portage', adapter)
-        helper = prefix / 'omktr-workspace'
         shutil.copy(repo / 'tools/omktr_workspace.py', helper)
         for program in (adapter, helper):
             program.chmod(0o755)
@@ -395,7 +357,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_overlapping_activation_is_still_rejected(self):
         (self.root / 'env').mkdir()
-        (self.root / 'env/openmktr-direct').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
+        (self.root / 'env/openmktr-direct').write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
         (self.root / 'package.env').write_text('*/* openmktr-direct\n')
         with self.assertRaises(RuntimeError): self.apply('adopt')
         self.assertNotIn(m.BEGIN, (self.root / 'package.env').read_text())
@@ -418,7 +380,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_adoption_initial_settings_preserve_manual_ninja(self):
         (self.root / 'env').mkdir()
-        (self.root / 'env/openmktr-ninja').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
+        (self.root / 'env/openmktr-ninja').write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
         (self.root / 'package.env').write_text('cat/pkg openmktr-ninja\n')
         controller = m.Controller(self.backend)
         self.assertEqual(controller.initial_settings(['cat/pkg'], self.backend.discover())['mode'], 'ninja')

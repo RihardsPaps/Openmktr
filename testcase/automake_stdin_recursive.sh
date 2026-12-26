@@ -32,7 +32,7 @@ EOF
 (cd "$tmp" && "$mk" all)
 test "$(cat "$tmp/child/result")" = bootstrapped
 rm "$tmp/child/result"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile all >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile all >/dev/null 2>&1)
 (cd "$tmp" && sh ./ninja.sh -j12 all >/dev/null)
 test "$(cat "$tmp/child/result")" = bootstrapped
 rm "$tmp/child/result"
@@ -60,7 +60,7 @@ cat "$tmp/restart.mk" >> "$tmp/large.mk"
 printf '$(error read a file named dash)\n' > "$tmp/-"
 for value in first second; do
   printf '.PHONY: all\nall:\n\t@printf "%s" > stdin-result\n' "$value" > "$tmp/input.mk"
-  (cd "$tmp" && cat input.mk | "$mk" --ninja --regen -f - all >/dev/null 2>&1)
+  (cd "$tmp" && cat input.mk | "$mk" --emit-ninja=. -f - all >/dev/null 2>&1)
   (cd "$tmp" && sh ./ninja.sh -j2 all >/dev/null)
   test "$(cat "$tmp/stdin-result")" = "$value"
 done

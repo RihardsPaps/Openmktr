@@ -15,7 +15,7 @@ test:
 	@false
 EOF
 
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1) || true
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1) || true
 (cd "$tmp" && ./ninja.sh -j1 test >/dev/null 2>&1) || true
 
 if [ -e "$tmp/test" ]; then

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Capture missing user-header dependencies during literal compilation.
 // Share literal driver recognition with opt-in Direct command tracking.
 // Expose literal compiler argument analysis for developer tools.
 // Use ordered node views for aggregate emission validation.
@@ -92,9 +93,12 @@ struct CompileAction {
   std::string source;
   std::string output;
   std::string depfile;
+  bool driver = false;
+  bool staging_independent = false;
+  bool infer_dependencies = false;
+  static std::string DependencyFlags(const std::string& file);
 };
 bool ParseCompileAction(const std::string& command, CompileAction* action);
-bool IsCompilerCommand(const std::string& command);
 
 bool GetDepfileFromCommand(std::string* cmd,
                            std::string* out,

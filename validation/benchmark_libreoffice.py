@@ -225,9 +225,9 @@ def main():
         prepared = run(lane+'-bootstrap', [tool, '-j'+str(args.jobs), 'MAKE='+tool, 'ALL_LANGS='+langs, 'bootstrap', 'fetch', 'install-gdb-printers'], build)
         if prepared['exit_code']:
             continue
-        prefix = [tool] if lane in ('gnu', 'direct') else [tool, 'build']
+        prefix = [tool] if lane in ('gnu', 'direct') else [tool, '--ninja']
         if lane == 'off':
-            prefix.append('--graph_optimizations=off')
+            prefix.append('--internal-graph-optimizations=off')
         command = [*prefix, '-j'+str(args.jobs), '-rs', '-f', str(source/'Makefile.gbuild'),
                    'MAKE='+tool, 'ALL_LANGS='+langs, 'build']
         extra = dict(SRCDIR=str(source),BUILDDIR=str(build),WORKDIR=str(build/'workdir'))

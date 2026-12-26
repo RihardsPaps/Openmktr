@@ -181,7 +181,7 @@ class NinjaJobserver(unittest.TestCase):
             (cwd / "Makefile").write_text(
                 "all: bad good\nbad: SHELL := /nonexistent/omktr-shell\n"
                 "bad:\n\t@echo bad\ngood:\n\t@printf ok > good\n")
-            for mode in ([], ["build"]):
+            for mode in ([], ["--ninja"]):
                 (cwd / "good").unlink(missing_ok=True)
                 result = subprocess.run([str(KATI), *mode, "-j1", "-k", "all"],
                                         cwd=cwd, capture_output=True, timeout=10)
@@ -282,7 +282,7 @@ class NinjaJobserver(unittest.TestCase):
             (cwd / "Makefile").write_text(
                 "".join(f"V{i} := $(shell printf x; exec 1>&-; sleep .001)\n" for i in range(128)) +
                 "all:\n\t@printf '%s' '" + "".join(f"$(V{i})" for i in range(128)) + "' > result\n")
-            for mode in ([], ["build"]):
+            for mode in ([], ["--ninja"]):
                 result = subprocess.run([str(KATI), *mode, "all"], cwd=cwd,
                                         capture_output=True, text=True, timeout=15,
                                         preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
@@ -355,7 +355,7 @@ class NinjaJobserver(unittest.TestCase):
                 with self.subTest(flags=flags):
                     env["MAKEFLAGS"] = f" -j8 --jobserver-auth=fifo:{auth}"
                     (cwd / "counts").write_text("[0, 0]")
-                    child = subprocess.Popen([str(KATI), "build", *flags, "all"], cwd=cwd,
+                    child = subprocess.Popen([str(KATI), "--ninja", *flags, "all"], cwd=cwd,
                                              env=env, stdout=subprocess.PIPE,
                                              stderr=subprocess.STDOUT, text=True,
                                              start_new_session=True)
@@ -387,7 +387,7 @@ class NinjaJobserver(unittest.TestCase):
                 "Path('started').touch()\ntime.sleep(60)\n")
             (cwd / "Makefile").write_text(
                 ".PHONY: all a b\nall: a b\na b:\n\t@python3 worker.py\n")
-            child = subprocess.Popen([str(KATI), "build", "all"], cwd=cwd, env=env,
+            child = subprocess.Popen([str(KATI), "--ninja", "all"], cwd=cwd, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, start_new_session=True)
             try:
@@ -403,12 +403,12 @@ class NinjaJobserver(unittest.TestCase):
                 self.assertEqual(os.read(fd, 16), b"+", "interrupt leaked a jobserver token")
                 os.write(fd, b"+")
                 (cwd / "worker.py").write_text("print('recovered')\n")
-                recovered = subprocess.run([str(KATI), "build", "all"], cwd=cwd, env=env,
+                recovered = subprocess.run([str(KATI), "--ninja", "all"], cwd=cwd, env=env,
                                            capture_output=True, text=True, timeout=10)
                 self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
                 self.assertIn("recovered", recovered.stdout)
                 self.assertIn("ninja_required_version = 1.13.2",
-                              (cwd / ".openmktr/build.ninja").read_text())
+                              (cwd / ".openmktr/ninja/build.ninja").read_text())
                 self.assertEqual(os.read(fd, 16), b"+")
             finally:
                 if child.poll() is None:
@@ -488,7 +488,7 @@ class NinjaJobserver(unittest.TestCase):
 
             check(["ninja", "-f", "control.ninja"], 2, 8, expected_peak=2)
             for fail in (False, True):
-                run([str(KATI), "--ninja", "all", f"FAIL={'fail' if fail else ''}"])
+                run([str(KATI), "--emit-ninja=.", "all", f"FAIL={'fail' if fail else ''}"])
                 self.assertIn(f"--jobserver-auth=fifo:{cwd / 'gnu-fifo'}",
                               (cwd / "env.sh").read_text())
                 for flags, jobs in (([], 2), (["-j1"], 1)):

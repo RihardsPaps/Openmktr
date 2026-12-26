@@ -37,6 +37,12 @@ enum class ObservationKind {
 };
 inline constexpr size_t kObservedContentLimit = 64 * 1024;
 
+// Shared only across pure implicit-rule queries in one filesystem epoch.
+struct ProjectionContexts {
+  std::string absolute;
+  std::string relative;
+};
+
 struct ObservationRecord {
   ObservationKind kind = ObservationKind::Intern;
   std::vector<std::string> fields;
@@ -45,10 +51,12 @@ struct ObservationRecord {
   size_t AccountedBytes() const;
   static bool Decode(std::string_view bytes, ObservationRecord* record);
   bool Validate(std::string* accepted = nullptr,
-                bool observe_metadata = false) const;
+                bool observe_metadata = false,
+                ProjectionContexts* contexts = nullptr) const;
   // Re-read the semantic projection with ordinary APIs. The returned record
   // carries the same lexical key/context, never the old expected answer.
-  bool Refresh(ObservationRecord* current) const;
+  bool Refresh(ObservationRecord* current,
+               ProjectionContexts* contexts = nullptr) const;
 };
 
 // The checked resolver subset is one literal directory and a basename

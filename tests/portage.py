@@ -24,9 +24,10 @@ class PortageWrapper(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='omktr portage ')
         self.addCleanup(self.temp.cleanup)
         self.cwd = Path(self.temp.name)
-        self.bindir = self.cwd / 'bin with spaces'
+        self.bindir = self.cwd / 'bin'
         self.bindir.mkdir()
-        self.wrapper = self.bindir / 'omktr-portage'
+        self.wrapper = self.cwd / 'libexec/openmktr/omktr-portage'
+        self.wrapper.parent.mkdir(parents=True)
         shutil.copyfile(WRAPPER, self.wrapper)
         self.wrapper.chmod(0o755)
         self.binary = self.bindir / 'omktr'
@@ -53,14 +54,14 @@ class PortageWrapper(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=15)
 
-    def test_manager_diagnostics_and_exclusions(self):
+    def test_manager_diagnostics(self):
         for mode in ('direct', 'ninja'):
-            result = self.invoke('all', OMKTR_PORTAGE_MODE=mode, EBUILD_PHASE='compile', OMKTR_PORTAGE_BUILD_STATS='1', OMKTR_PORTAGE_REGEN_DEBUG='1', OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS='evaluation,monitor')
+            result = self.invoke('all', OMKTR_PORTAGE_MODE=mode, EBUILD_PHASE='compile',
+                                 OMKTR_PORTAGE_BUILD_STATS='1', OMKTR_PORTAGE_REGEN_DEBUG='1')
             self.assertEqual(result.returncode, 0, result.stderr)
             arguments = json.loads(result.stdout)['args']
-            self.assertEqual('--regen_debug' in arguments, mode == 'ninja')
-            for flag in ('--kati_stats', '--disable_graph_optimization=evaluation', '--disable_graph_optimization=monitor'): self.assertIn(flag, arguments)
-        self.assertEqual(self.invoke(OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS='bad').returncode, 2)
+            self.assertEqual('--regen-debug' in arguments, mode == 'ninja')
+            self.assertIn('--profile', arguments)
 
     def test_modes_and_phases(self):
         for mode in ('direct', 'ninja'):
@@ -69,36 +70,15 @@ class PortageWrapper(unittest.TestCase):
                     result = self.invoke('all', OMKTR_PORTAGE_MODE=mode,
                                          EBUILD_PHASE=phase)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    prefix = ['build'] if mode == 'ninja' and phase == 'compile' else []
+                    prefix = ['--ninja'] if mode == 'ninja' and phase == 'compile' else []
                     self.assertEqual(json.loads(result.stdout)['args'], prefix + ['all'])
         self.assertEqual(json.loads(self.invoke('all').stdout)['args'], ['all'])
 
     def test_manager_defaults_precede_explicit_arguments(self):
-        result = self.invoke('--graph_optimizations=off', '-j1',
-                             OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile',
-                             OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS='default',
-                             OMKTR_PORTAGE_RECURSIVE_CACHE='1',
+        result = self.invoke('-j1', OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile',
                              OMKTR_PORTAGE_STRICT_COMPAT='1')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['args'],
-                         ['build', '--strict-compat', '--recursive_cache',
-                          '--graph_optimizations=default', '--graph_optimizations=off', '-j1'])
-        self.assertEqual(self.invoke(OMKTR_PORTAGE_RECURSIVE_CACHE='bad').returncode, 2)
-
-    def test_individual_feature_flags(self):
-        names = ('recursive', 'monitor', 'depfiles', 'statement_replay', 'pinned_recipes')
-        result = self.invoke('--enable_graph_optimization=recursive',
-                             OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS=','.join(names),
-                             OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS='recursive')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['args'],
-                         ['--enable_graph_optimization=' + name for name in reversed(names)]
-                         + ['--disable_graph_optimization=recursive', '--enable_graph_optimization=recursive'])
-        for invalid in ('monitor,', 'depfiles,,monitor', '--strict-compat'):
-            self.assertEqual(self.invoke(OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS=invalid).returncode, 2)
-        for previous in ('safe', 'aggressive'):
-            result = self.invoke(OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS=previous)
-            self.assertEqual(json.loads(result.stdout)['args'], ['--graph_optimizations=default'])
+        self.assertEqual(json.loads(result.stdout)['args'], ['--ninja', '--strict-compat', '-j1'])
 
     def test_arguments_environment_and_cwd(self):
         args = ['-j4', '-l2.5', '-C', 'a b', 'DESTDIR=/image with spaces',
@@ -113,17 +93,13 @@ class PortageWrapper(unittest.TestCase):
                                 CXX='clang++', CFLAGS='-O2 -pipe').items():
             self.assertEqual(record['env'][name], value)
 
-    def test_path_lookup(self):
-        result = subprocess.run(['omktr-portage', 'all'], cwd=self.cwd,
-                                env={**self.env, 'PATH': str(self.bindir) +
-                                     os.pathsep + self.env['PATH']},
-                                text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['env']['MAKE'], str(self.binary))
+    def test_public_path_has_only_omktr(self):
+        self.assertEqual(list(self.bindir.iterdir()), [self.binary])
+        self.assertEqual(json.loads(self.invoke('all').stdout)['env']['MAKE'], str(self.binary))
 
     def test_physical_directory_lookup(self):
         alias = self.cwd / 'directory alias'
-        alias.symlink_to(self.bindir, target_is_directory=True)
+        alias.symlink_to(self.wrapper.parent, target_is_directory=True)
         result = subprocess.run(['sh', str(alias / 'omktr-portage'), 'all'],
                                 cwd=self.cwd, env=self.env, text=True,
                                 capture_output=True, timeout=15)
@@ -147,14 +123,27 @@ class PortageWrapper(unittest.TestCase):
         result = self.invoke('-j2', '-l0.001', **env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.cwd / 'result').read_text(), 'done')
-        bundle = (self.cwd / '.openmktr/build.ninja').resolve().parent
+        bundle = (self.cwd / '.openmktr/ninja/build.ninja').resolve().parent
         self.assertIn(expected.encode(), (bundle / 'ninja.sh.launch').read_bytes())
-        result = self.invoke('-j2', '-l0.001', '--explain', '--json', **env)
+        result = self.invoke('-j2', '-l0.001', '--why', '--json', **env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout)
         self.assertFalse(report['regeneration_required'])
         self.assertIn('ninja explain:', report['ninja'])
         self.assertNotIn('wrong Ninja alternative', report['ninja'])
+
+    @unittest.skipUnless(os.environ.get('OMKTR_EXPECT_NINJA_EXECUTABLE'),
+                         'requires the Gentoo build')
+    def test_installed_manager_is_a_private_helper(self):
+        shutil.copyfile(KATI, self.binary)
+        manager = self.wrapper.with_name('omktr-manager')
+        shutil.copyfile(ROOT / 'tools/omktr_manager.py', manager)
+        manager.chmod(0o755)
+        result = subprocess.run([self.binary, '--portage', '--help'], cwd=self.cwd,
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('usage: omktr --portage', result.stdout)
+        self.assertEqual(list(self.bindir.iterdir()), [self.binary])
 
     def test_invalid_mode_missing_binary_and_failure(self):
         result = self.invoke(OMKTR_PORTAGE_MODE='unknown')
@@ -198,7 +187,7 @@ class PortageWrapper(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((image / 'tool').read_text(), 'clang')
                 self.assertFalse((self.cwd / 'build.ninja').exists())
-        self.assertTrue((self.cwd / '.openmktr/build.ninja').exists())
+        self.assertTrue((self.cwd / '.openmktr/ninja/build.ninja').exists())
         result = self.invoke('-q', OMKTR_PORTAGE_MODE='ninja', EBUILD_PHASE='compile')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('does not support', result.stderr)
@@ -251,7 +240,7 @@ class PortageWrapper(unittest.TestCase):
                 for phase in ('configure', 'compile', 'test', 'install'):
                     self.assertEqual((work / (phase + '-phase')).read_text(), phase)
                 self.assertEqual((work / 'build.ninja').read_text(), 'unrelated graph\n')
-                self.assertEqual((work / '.openmktr').exists(), mode == 'ninja')
+                self.assertEqual((work / '.openmktr/ninja').exists(), mode == 'ninja')
                 failure = run(['sh', str(self.wrapper), 'fail'], 'compile', success=False)
                 self.assertIn('intentional Portage fixture failure',
                               failure.stdout + failure.stderr)

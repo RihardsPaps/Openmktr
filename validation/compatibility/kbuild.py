@@ -24,15 +24,15 @@ def exercise(args, root, mode, jobs):
     def build(target):
         cmd = [args.omktr]
         if mode == "managed":
-            cmd.append("build")
+            cmd.extend(["--ninja", "--output-dir", graph])
         if mode == "standalone":
-            cmd.extend(["--ninja", "--regen"])
+            cmd.append(f"--emit-ninja={graph}")
         if mode == "direct":
             cmd.extend(["-C", args.kernel_dir])
         else:
             # Linux 6.13+ accepts -f. Keep Ninja's working directory and
             # managed build lock out of the read-only kernel headers.
-            cmd.extend(["--ninja_dir", graph, "-f", args.kernel_dir / "Makefile"])
+            cmd.extend(["-f", args.kernel_dir / "Makefile"])
         cmd.extend([f"-j{jobs}", f"M={module}"])
         if args.llvm:
             cmd.append("LLVM=1")

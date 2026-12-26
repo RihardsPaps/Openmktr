@@ -4,7 +4,9 @@
 
 #include "recursive_cache.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -13,16 +15,23 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "command.h"
 #include "eval.h"
+#include "exec.h"
 #include "expr.h"
 #include "file_cache.h"
 #include "fileutil.h"
 #include "flags.h"
+#include "freshness.h"
 #include "graph_optimization.h"
+#include "inspection.h"
+#include "ninja.h"
 #include "rule.h"
+#include "scoped_fd.h"
 #include "stats.h"
 #include "stmt.h"
 #include "strutil.h"
@@ -34,7 +43,43 @@ extern char** environ;
 namespace {
 constexpr size_t kMaxCache = 64 * 1024 * 1024;
 constexpr uint32_t kMaxEntries = 1000000;
-constexpr const char* kCache = ".openmktr-recursive-cache";
+constexpr const char* kCache = ".openmktr/graph";
+constexpr std::string_view kGraphHeader = "OMKTR_NOOP1\n";
+constexpr std::string_view kCommandHeader = "OMKTR_RECIPE1\n";
+constexpr const char* kCommandDir = ".openmktr/commands";
+
+bool Directory(const char* path, bool create) {
+  if (create && mkdir(path, 0700) && errno != EEXIST)
+    return false;
+  struct stat st;
+  if (lstat(path, &st))
+    return false;
+  if (S_ISDIR(st.st_mode) && st.st_uid == geteuid())
+    return true;
+  errno = EPERM;
+  return false;
+}
+
+bool RecordFile(const char* path) {
+  struct stat st;
+  return !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid();
+}
+
+// Only replace or remove records with our signature. A project can already
+// have an unrelated file (or a symlink) with the same name.
+bool Owned(int dir, const char* name, std::string_view magic) {
+  ScopedFd fd(
+      openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  char header[32];
+  return fd.get() >= 0 && magic.size() <= sizeof(header) &&
+         read(fd.get(), header, magic.size()) ==
+             static_cast<ssize_t>(magic.size()) &&
+         std::string_view(header, magic.size()) == magic;
+}
+
+std::string CommandFile(std::string_view target) {
+  return std::string(kCommandDir) + "/v1-" + GraphDigest(target);
+}
 
 bool Read(const std::string& path, std::string* data) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -157,24 +202,306 @@ bool SafeFile(const Makefile& file,
   return true;
 }
 
-void Publish(const std::string& data) {
-  char temporary[] = ".openmktr-recursive-cache-XXXXXX";
+// Publication is optional. Never truncate an existing record on a failed write.
+void Publish(const char* path,
+             const std::string& data,
+             std::string_view magic) {
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        !Owned(AT_FDCWD, path, magic))
+      return;
+  } else if (errno != ENOENT) {
+    return;
+  }
+  char temporary[] = ".openmktr/.publish-XXXXXX";
   int fd = mkstemp(temporary);
   if (fd < 0)
     return;
   const bool written = WriteGraphBytes(fd, data);
   if (close(fd) == 0 && written)
-    rename(temporary, kCache);
+    rename(temporary, path);
   unlink(temporary);
+}
+
+struct Usage {
+  size_t entries = 0, bytes = 0;
+  bool failed = false;
+};
+
+Usage VisitCommands(bool clear, bool inventory = true) {
+  Usage usage;
+  if (!Directory(kCommandDir, false))
+    return usage;
+  DIR* directory = opendir(kCommandDir);
+  if (!directory)
+    return {0, 0, true};
+  while (auto* entry = readdir(directory)) {
+    std::string_view name(entry->d_name);
+    if (!HasPrefix(name, "v1-") || name.size() <= 3 ||
+        name.find_first_not_of("0123456789", 3) != name.npos)
+      continue;
+    struct stat st;
+    if (fstatat(dirfd(directory), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (inventory && !Owned(dirfd(directory), entry->d_name, kCommandHeader)))
+      continue;
+    usage.entries++;
+    usage.bytes += st.st_size;
+    if (clear && unlinkat(dirfd(directory), entry->d_name, 0))
+      usage.failed = true;
+  }
+  closedir(directory);
+  return usage;
 }
 }  // namespace
 
+bool EnsureStateDirectory() {
+  return Directory(".openmktr", true);
+}
+
+int ManageCache(bool clear) {
+  if (!Directory(".openmktr", false)) {
+    if (errno != ENOENT) {
+      fprintf(stderr, "Refusing non-directory or unowned .openmktr\n");
+      return 2;
+    }
+    puts("Cache empty");
+    return 0;
+  }
+  ScopedFd root(
+      open(".openmktr", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (root.get() < 0 || (clear && flock(root.get(), LOCK_EX | LOCK_NB))) {
+    fprintf(stderr, "Cannot access cache while in use\n");
+    return 2;
+  }
+  Usage usage = VisitCommands(clear);
+  struct stat st;
+  if (RecordFile(kCache) && Owned(AT_FDCWD, kCache, kGraphHeader) &&
+      !lstat(kCache, &st)) {
+    usage.entries++;
+    usage.bytes += st.st_size;
+    if (clear && unlink(kCache))
+      usage.failed = true;
+  }
+  printf("%s %zu record%s (%zu bytes) in .openmktr\n",
+         clear ? "Removed" : "Found", usage.entries,
+         usage.entries == 1 ? "" : "s", usage.bytes);
+  return usage.failed ? 2 : 0;
+}
+
+namespace {
+constexpr size_t kMaxCommandRecord = 1024 * 1024;
+bool ReadCommandRecord(std::string_view target, std::string* result) {
+  if (!Directory(".openmktr", false) || !Directory(kCommandDir, false))
+    return false;
+  return ReadRecipeOutputReceipt(CommandFile(target), kMaxCommandRecord,
+                                 result);
+}
+
+void WriteCommandRecord(std::string_view target, const std::string& data) {
+  if (!EnsureStateDirectory() || !Directory(kCommandDir, true))
+    return;
+  ScopedFd root(
+      open(".openmktr", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (root.get() < 0 || flock(root.get(), LOCK_SH | LOCK_NB))
+    return;
+  // One small record per output. Stop admitting new entries at the budget.
+  static std::mutex mutex;
+  static size_t count = 0;
+  static bool initialized = false;
+  const std::string path = CommandFile(target);
+  std::lock_guard<std::mutex> guard(mutex);
+  if (!initialized) {
+    count = VisitCommands(false, false).entries;
+    initialized = true;
+  }
+  if (!RecordFile(path.c_str())) {
+    if (count >= 65536)
+      return;
+    ++count;
+  }
+  Publish(path.c_str(), data, kCommandHeader);
+}
+
+}  // namespace
+
+CompilerRecord::~CompilerRecord() {
+  if (!temporary_.empty())
+    unlink(temporary_.c_str());
+}
+
+bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
+                            std::string* digest) const {
+  std::string identities;
+  auto observe = [&](const auto& inputs) {
+    for (const auto& input : inputs) {
+      struct stat st;
+      if (!ObserveFile(input, &st))
+        return false;
+      AppendGraphString(input, &identities);
+      char buffer[256];
+      AppendGraphString(FormatStatIdentity(st, buffer, sizeof(buffer)),
+                        &identities);
+    }
+    return true;
+  };
+  if (!observe(discovered))
+    return false;
+  for (const auto& [depfile, output] : explicit_deps_) {
+    std::vector<std::string> inputs;
+    if (!ReadCompilerDependencies(depfile, output, &inputs) || !observe(inputs))
+      return false;
+  }
+  *digest = GraphDigest(identities);
+  return true;
+}
+
+const char* CompilerRecord::Check(std::string_view target,
+                                  const std::vector<Command>& commands,
+                                  const struct stat* output,
+                                  bool infer) {
+  bool staging_independent = true;
+  for (size_t i = 0; i < commands.size(); ++i) {
+    const auto& command = commands[i];
+    CompileAction action;
+    const bool compile = ParseCompileAction(command.cmd, &action);
+    tracked_ |= action.driver;
+    staging_independent &= action.staging_independent;
+    if (!compile)
+      continue;
+    if (!action.depfile.empty() && action.depfile != "-")
+      explicit_deps_.emplace_back(std::move(action.depfile),
+                                  std::move(action.output));
+    else if (infer && action.infer_dependencies && action.output == target &&
+             !command.ignore_error) {
+      if (capture_ != std::string::npos)
+        infer = false;
+      capture_ = i;
+    }
+  }
+  if (!infer)
+    capture_ = std::string::npos;
+  if (!tracked())
+    return nullptr;
+  if (g_flags.no_cache)
+    return "outdated: compiler cache bypassed";
+  char cwd[4096];
+  if (!getcwd(cwd, sizeof(cwd)))
+    return "outdated: compiler directory unavailable";
+  std::string identity;
+  AppendGraphString(cwd, &identity);
+  AppendGraphString(target, &identity);
+  for (const Command& command : commands) {
+    AppendGraphString(command.cmd, &identity);
+    AppendGraphString(command.shell, &identity);
+    AppendGraphString(command.shellflag, &identity);
+    // Jobserver endpoints, query flags and recursive transport change
+    // between equivalent builds. Explicit expansions are in command.cmd.
+    for (const auto& value : command.environment) {
+      // Expanded compiler and linker arguments are always hashed above.
+      if (staging_independent &&
+          (HasPrefix(value, "DESTDIR=") || HasPrefix(value, "PREFIX=") ||
+           HasPrefix(value, "prefix=")))
+        continue;
+      if (!HasPrefix(value, "KATI_JOBSERVER_") &&
+          !HasPrefix(value, "KATI_JOBS=") && !HasPrefix(value, "MFLAGS=") &&
+          !HasPrefix(value, "MAKEFLAGS=") && !HasPrefix(value, "MAKELEVEL=") &&
+          !HasPrefix(value, "MAKEOVERRIDES="))
+        AppendGraphString(value, &identity);
+    }
+    for (const auto& name : command.unset_environment)
+      AppendGraphString(name, &identity);
+  }
+  for (const char* key :
+       {"PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "SDKROOT"}) {
+    const char* value = getenv(key);
+    AppendGraphString(value ? value : "", &identity);
+  }
+
+  command_record_ = std::string(kCommandHeader) + GraphDigest(identity) + "\n";
+  std::string previous;
+  if (!ReadCommandRecord(target, &previous))
+    return "outdated: compiler command unverified";
+  if (!HasPrefix(previous, command_record_))
+    return "outdated: compiler command or environment changed";
+  if (!output)
+    return "outdated: compiler output missing";
+  const auto prefix = command_record_ + GetFileIdentityFromStat(*output) + "\n";
+  if (!HasPrefix(previous, prefix))
+    return "outdated: compiler output changed";
+  std::string_view remaining(previous);
+  remaining.remove_prefix(prefix.size());
+  std::string_view expected;
+  if (!Get(&remaining, &expected))
+    return "outdated: compiler dependency data unavailable";
+  std::vector<std::string> discovered;
+  while (!remaining.empty()) {
+    std::string_view path;
+    if (!Get(&remaining, &path) || path.empty() || path.find('\0') != path.npos)
+      return "outdated: compiler dependency data unavailable";
+    discovered.emplace_back(path);
+  }
+  std::string inputs;
+  const bool needs_discovery = capture_ != std::string::npos;
+  if (needs_discovery != !discovered.empty() || !Inputs(discovered, &inputs))
+    return "outdated: compiler dependency data unavailable";
+  return expected == inputs ? nullptr : "outdated: compiler inputs changed";
+}
+
+void CompilerRecord::Prepare(std::vector<Command>* commands) {
+  if (capture_ == std::string::npos || command_record_.empty() ||
+      !EnsureStateDirectory())
+    return;
+  char path[] = ".openmktr/.deps-XXXXXX";
+  ScopedFd fd(mkstemp(path));
+  if (fd.get() < 0)
+    return;
+  temporary_ = path;
+  (*commands)[capture_].cmd += CompileAction::DependencyFlags(temporary_);
+}
+
+void CompilerRecord::Save(std::string_view target) const {
+  if (command_record_.empty())
+    return;
+  const auto output = GetFileIdentity(target);
+  if (output == "missing" || output == "unreadable")
+    return;
+  std::vector<std::string> discovered;
+  if (capture_ != std::string::npos &&
+      (temporary_.empty() ||
+       !ReadCompilerDependencies(temporary_, std::string(target), &discovered)))
+    return;
+  std::string inputs;
+  if (!Inputs(discovered, &inputs))
+    return;
+  std::string record = command_record_ + output + "\n";
+  Put(&record, inputs);
+  for (const auto& path : discovered)
+    Put(&record, path);
+  if (record.size() <= kMaxCommandRecord)
+    WriteCommandRecord(target, record);
+}
+
+bool RecursiveCache::Lock() {
+  if (lock_ >= 0)
+    return true;
+  lock_ = open(".openmktr", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (lock_ < 0)
+    return false;
+  if (flock(lock_, LOCK_SH | LOCK_NB) == 0)
+    return true;
+  close(lock_);
+  lock_ = -1;
+  return false;
+}
+
 RecursiveCache::RecursiveCache(const std::string& arguments) {
-  const char* enabled = getenv("OMKTR_RECURSIVE_CACHE");
-  if (!enabled || std::string_view(enabled) != "1" || g_flags.make_level < 1 ||
-      g_flags.generate_ninja || g_flags.track_commands ||
-      g_flags.trace_commands || g_flags.is_dry_run || g_flags.is_question ||
-      g_flags.is_touch || g_flags.is_syntax_check_only ||
+  if (g_flags.no_cache || g_flags.always_make || g_flags.check_compat ||
+      g_flags.generate_ninja || g_flags.list_targets ||
+      g_flags.print_database || g_flags.explain || g_flags.ShuffleEnabled() ||
+      g_flags.timeline || g_flags.trace_commands || g_flags.is_dry_run ||
+      g_flags.is_question || g_flags.is_touch || g_flags.is_syntax_check_only ||
       g_flags.dump_include_graph || g_flags.dump_variable_assignment_trace ||
       g_flags.dump_kati_stamp || !g_flags.traced_variables_pattern.empty() ||
       g_flags.enable_debug || g_flags.warn_undefined_variables ||
@@ -191,26 +518,10 @@ RecursiveCache::RecursiveCache(const std::string& arguments) {
   for (std::string_view value : g_flags.cl_vars)
     if (value.find('$') != std::string_view::npos)
       return;
-  // Never block a recursive invocation in the same directory behind its own
-  // parent. Contention is a normal cache miss, not a build lock dependency.
-  lock_ = open(".openmktr-recursive.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (lock_ < 0)
-    return;
-  struct flock lock = {};
-  lock.l_type = F_WRLCK;
-  lock.l_whence = SEEK_SET;
-  if (fcntl(lock_, F_SETLK, &lock) != 0) {
-    close(lock_);
-    lock_ = -1;
-    return;
-  }
   char cwd[4096];
-  if (!getcwd(cwd, sizeof(cwd))) {
-    close(lock_);
-    lock_ = -1;
+  if (!getcwd(cwd, sizeof(cwd)))
     return;
-  }
-  Put(&key_, "OMKTR-NOOP-2");
+  Put(&key_, "OMKTR-NOOP-3");
   Put(&key_, cwd);
   Put(&key_, arguments);
   Put(&key_, GetFileIdentity(g_flags.executable_path));
@@ -222,11 +533,23 @@ RecursiveCache::RecursiveCache(const std::string& arguments) {
     if (value.substr(0, value.find('=')) == "KATI_JOBSERVER_FIFO" ||
         value.substr(0, value.find('=')) == "KATI_JOBSERVER_RESERVED")
       continue;
-    environment.emplace_back(value);
+    if (HasPrefix(value, "MAKEFLAGS=") || HasPrefix(value, "MFLAGS=")) {
+      std::string flags(value);
+      // Authentication names vary at each invocation. Eligible commands
+      // cannot read the make transport or the live jobserver endpoint.
+      const auto start = flags.find("--jobserver-auth=");
+      if (start != flags.npos)
+        flags.erase(start, flags.find(' ', start) - start);
+      environment.push_back(std::move(flags));
+    } else {
+      environment.emplace_back(value);
+    }
   }
   std::sort(environment.begin(), environment.end());
   for (const auto& value : environment)
     Put(&key_, value);
+  // A certificate must never contain a copy of the caller's environment.
+  key_ = GraphDigest(key_);
 }
 
 RecursiveCache::~RecursiveCache() {
@@ -235,7 +558,8 @@ RecursiveCache::~RecursiveCache() {
 }
 
 bool RecursiveCache::Reuse() {
-  if (lock_ < 0)
+  if (key_.empty() || !Directory(".openmktr", false) || !RecordFile(kCache) ||
+      !Lock())
     return false;
   eligible_sources_.clear();
   ScopedTimeReporter timer("recursive cache lookup time");
@@ -247,6 +571,9 @@ bool RecursiveCache::Reuse() {
                                          0, footer)) != data.substr(footer + 1))
     return false;
   std::string_view input(data.data(), footer), value;
+  if (!HasPrefix(input, kGraphHeader))
+    return false;
+  input.remove_prefix(kGraphHeader.size());
   if (!Get(&input, &value) || value != key_)
     return false;
   uint32_t count;
@@ -289,22 +616,21 @@ bool RecursiveCache::Reuse() {
     if (!Read(path, &current) || current != contents)
       return false;
   }
+  if (g_flags.profile)
+    fprintf(stderr, "Validated graph reused (makefiles checked: %u)\n",
+            static_cast<unsigned>(eligible_sources_.size()));
   if (g_flags.enable_stat_logs)
     fprintf(stderr, "Recursive cache hit\n");
-  const char* verbose = getenv("KATI_VERBOSE");
-  if (!g_flags.is_silent_mode && (!verbose || std::string_view(verbose) != "1"))
-    for (const auto& root : roots)
-      printf("kati: Nothing to be done for `%s'.\n", root.c_str());
+  for (const auto& root : roots)
+    AnnounceNoWork(root);
   return true;
 }
 
 void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
                           Evaluator* ev) {
-  if (lock_ < 0 || MakefileCacheManager::Get().requires_evaluation())
+  if (key_.empty() || MakefileCacheManager::Get().requires_evaluation())
     return;
   ScopedTimeReporter timer("recursive cache save time");
-  // Remove a preceding certificate before considering a replacement.
-  unlink(kCache);
   // VPATH can switch a plain prerequisite to a newly appearing local file.
   // Such absent search candidates are not part of a no-op certificate yet.
   if (ev->LookupVar(Intern("VPATH"))->IsDefined())
@@ -342,7 +668,7 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
   for (const auto& root : roots)
     if (!acyclic(root.second, 0))
       return;
-  std::string data;
+  std::string data(kGraphHeader);
   Put(&data, key_);
   std::vector<std::string> records;
   const bool sources_proven =
@@ -367,6 +693,7 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
     Put(&record, "M" + current);
     records.push_back(std::move(record));
   }
+  ScopedFileObservations observations;
   std::unordered_set<const DepNode*> root_nodes, visited;
   std::vector<const DepNode*> pending;
   for (const auto& root : roots) {
@@ -388,18 +715,20 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
       return;
     const bool root = root_nodes.count(node) != 0;
     struct stat st;
-    const bool exists = stat(node->output.c_str(), &st) == 0;
-    if ((exists && !S_ISREG(st.st_mode)) ||
+    const bool exists = ObserveFile(node->output.str(), &st);
+    if ((!exists && errno != ENOENT) || (exists && !S_ISREG(st.st_mode)) ||
         (node->is_phony && (!root || !node->cmds.empty())) ||
         (!exists && !(root && node->cmds.empty())))
       return;
-    const double timestamp = GetTimestamp(node->output.str());
+    const auto timestamp =
+        exists ? FileStamp::FromStat(st) : FileStamp::Missing();
     for (const auto& dep : node->deps) {
       // A missing/phony recipe-less prerequisite can propagate an infinite
       // logical timestamp through aggregate nodes. Never certify that graph.
-      if (dep.second->is_phony || GetTimestamp(dep.first.str()) < 0 ||
+      const auto prerequisite = FileStamp::Read(dep.first.c_str());
+      if (dep.second->is_phony || !prerequisite.exists() ||
           (dep.second->has_rule && dep.second->cmds.empty()) ||
-          (!node->cmds.empty() && GetTimestamp(dep.first.str()) > timestamp))
+          (!node->cmds.empty() && prerequisite > timestamp))
         return;
       pending.push_back(dep.second);
     }
@@ -407,10 +736,12 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
       pending.push_back(dep.second);
     std::string record;
     Put(&record, node->output.str());
-    Put(&record, GetFileIdentity(node->output.str()));
+    Put(&record, exists ? GetFileIdentityFromStat(st) : "missing");
     Put(&record, "");
     records.push_back(std::move(record));
   }
+  if (!observations.valid())
+    return;
   PutInt(&data, records.size());
   for (const auto& record : records)
     data += record;
@@ -420,5 +751,6 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
   if (data.size() > kMaxCache - 64)
     return;
   data += '\n' + GraphDigest(data);
-  Publish(data);
+  if (EnsureStateDirectory() && Lock())
+    Publish(kCache, data, kGraphHeader);
 }

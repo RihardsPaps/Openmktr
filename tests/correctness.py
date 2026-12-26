@@ -29,7 +29,7 @@ class BuildCorrectness(unittest.TestCase):
                       f"FALLBACK := {body} \\\n  $(addprefix x,tail)\n"
                       "all:\n\t@printf '%s\\n' '[$(DEPS)]' '[$(FALLBACK)]' > result\n")
         expected = "include/long-path/header.h  a.h b.h a.h " * 32
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 self.direct(*mode, "all")
                 self.assertEqual((self.directory / "result").read_text(),
@@ -53,7 +53,7 @@ class BuildCorrectness(unittest.TestCase):
                       "\t@printf '%s' '$?' > out\n")
         for name in ("a.h", "b.h", "c.h", "order"):
             (self.directory / name).touch()
-        self.direct("-j4", "--stats_json=stats", "out")
+        self.direct("-j4", "--stats-json=stats", "out")
         self.assertEqual((self.directory / "out").read_text(), "a.h b.h c.h")
         counters = json.loads((self.directory / "stats").read_text())["counters"]
         self.assertEqual(counters["scheduler_nodes"], 1)
@@ -70,10 +70,10 @@ class BuildCorrectness(unittest.TestCase):
             "all: h.h i.h h.h | h.h\n"
             "\t@printf '%s|%s' '$+' '$^' > result\n")
         (self.directory / "i.h").touch()
-        for flags in (("-j4",), ("--ninja",)):
+        for flags in (("-j4",), ("--emit-ninja=.",)):
             with self.subTest(flags=flags):
                 self.direct(*flags, "all")
-                if "--ninja" in flags:
+                if "--emit-ninja=." in flags:
                     self.run_command("sh", "./ninja.sh", "-j4", "all")
                 self.assertEqual((self.directory / "result").read_text(),
                                  "h.h i.h h.h|h.h i.h")
@@ -86,7 +86,7 @@ class BuildCorrectness(unittest.TestCase):
             "z:\n\t@touch z z.peer\n"
             "a: .KATI_IMPLICIT_OUTPUTS = $(file >>ordered,a)a.peer\n"
             "a:\n\t@touch a a.peer\nall:\n\t@:\n")
-        for flags in ((), ("--ninja",)):
+        for flags in ((), ("--emit-ninja=.",)):
             with self.subTest(flags=flags):
                 self.direct(*flags, "all")
                 ordered = self.directory / "ordered"
@@ -99,10 +99,10 @@ class BuildCorrectness(unittest.TestCase):
                       "".join(f"n{i}: n{i+1}\n" for i in range(depth)) +
                       f"n{depth}:\n\t@echo reached > marker\n")
         marker = self.directory / "marker"
-        for flags in (("-j1",), ("-j4",), ("--ninja",)):
+        for flags in (("-j1",), ("-j4",), ("--emit-ninja=.",)):
             with self.subTest(flags=flags):
                 self.direct(*flags, "n0")
-                if "--ninja" in flags:
+                if "--emit-ninja=." in flags:
                     self.run_command("sh", "./ninja.sh", "-j1", "n0")
                 self.assertEqual(marker.read_text(), "reached\n")
                 marker.unlink()
@@ -124,12 +124,12 @@ class BuildCorrectness(unittest.TestCase):
                                   "result: dir\n\t@cp dir/value result\n")
                     flags = (*graph_flags(profile), "all")
                     if mode == "legacy":
-                        self.direct("--ninja", *flags)
+                        self.direct("--emit-ninja=.", *flags)
                     def build():
                         if mode == "legacy":
                             self.run_command("sh", "./ninja.sh", "-j2", "all")
                         else:
-                            self.direct(*(("build",) if mode == "build" else ()), *flags)
+                            self.direct(*(("--ninja",) if mode == "build" else ()), *flags)
                     build()
                     self.assertEqual((self.directory / "result").read_text(), "one")
                     time.sleep(0.02)
@@ -157,12 +157,12 @@ class BuildCorrectness(unittest.TestCase):
                         expansion = '"' + expansion + '"'
                     self.makefile(".PHONY: all\nall:\n\t@unset X; printf '%s\\n' " +
                                   expansion + " > result\n")
-                    flags = ("--enable_graph_optimization=depfiles", "all")
+                    flags = ("--internal-enable-graph-optimization=depfiles", "all")
                     if mode == "legacy":
-                        self.direct("--ninja", *flags)
+                        self.direct("--emit-ninja=.", *flags)
                         self.run_command("sh", "./ninja.sh", "-j2", "all")
                     else:
-                        self.direct(*(("build",) if mode == "build" else ()), *flags)
+                        self.direct(*(("--ninja",) if mode == "build" else ()), *flags)
                     value = expected if quoted else "\n".join(expected.split())
                     self.assertEqual((self.directory / "result").read_text(), value + "\n")
         self.directory = root
@@ -176,12 +176,12 @@ class BuildCorrectness(unittest.TestCase):
                 self.directory.mkdir()
                 self.makefile(".ONESHELL:\n.PHONY: all\nall:\n"
                               "\t@cat > generated.sh <<'EOF'\n\t" + expected + "\tEOF\n")
-                flags = ("--enable_graph_optimization=depfiles", "all")
+                flags = ("--internal-enable-graph-optimization=depfiles", "all")
                 if mode == "legacy":
-                    self.direct("--ninja", *flags)
+                    self.direct("--emit-ninja=.", *flags)
                     self.run_command("sh", "./ninja.sh", "-j2", "all")
                 else:
-                    self.direct(*(("build",) if mode == "build" else ()), *flags)
+                    self.direct(*(("--ninja",) if mode == "build" else ()), *flags)
                 self.assertEqual((self.directory / "generated.sh").read_text(), expected)
         self.directory = root
 
@@ -199,16 +199,16 @@ class BuildCorrectness(unittest.TestCase):
                                   f"\t@{directory_command} sub && "
                                   "clang -c -MMD -MF first.d -o first.o first.c && "
                                   "clang -c -MMD -MF second.d -o second.o second.c\n")
-                    flags = ("--enable_graph_optimization=depfiles", "all")
+                    flags = ("--internal-enable-graph-optimization=depfiles", "all")
                     if mode == "legacy":
-                        self.direct("--ninja", *flags)
+                        self.direct("--emit-ninja=.", *flags)
                         self.run_command("sh", "./ninja.sh", "-j2", "all")
                     else:
-                        self.direct(*(("build",) if mode == "build" else ()), *flags)
+                        self.direct(*(("--ninja",) if mode == "build" else ()), *flags)
                     for name in ("first", "second"):
                         self.assertTrue((self.directory / "sub" / (name + ".o")).is_file())
                     if mode != "direct":
-                        graph = self.directory / (".openmktr/build.ninja" if mode == "build"
+                        graph = self.directory / (".openmktr/ninja/build.ninja" if mode == "build"
                                                    else "build.ninja")
                         self.assertNotIn("omktr_depfile =", graph.read_text())
         self.directory = root
@@ -219,9 +219,9 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile(".ONESHELL:\n.PHONY: all\nall:\n"
                       "\t@cd sub\n"
                       "\tclang -c -MMD -MF out.d -o out.o source.c\n")
-        self.direct("build", "--enable_graph_optimization=depfiles", "all")
+        self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "all")
         self.assertTrue((self.directory / "sub/out.o").is_file())
-        graph = (self.directory / ".openmktr/build.ninja").read_text()
+        graph = (self.directory / ".openmktr/ninja/build.ninja").read_text()
         self.assertNotIn("omktr_depfile =", graph)
 
     def test_inferred_compiler_preserves_supported_wrappers(self):
@@ -236,9 +236,9 @@ class BuildCorrectness(unittest.TestCase):
                 self.makefile("all: out.o\nout.o: source.c\n"
                               f"\t@{wrapper} clang -c -MMD -MF out.d -o out.o source.c\n")
                 (self.directory / "source.c").write_text("int value;\n")
-                self.direct("build", "--enable_graph_optimization=depfiles", "all")
+                self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "all")
                 self.assertTrue((self.directory / "out.o").is_file())
-                graph = (self.directory / ".openmktr/build.ninja").read_text()
+                graph = (self.directory / ".openmktr/ninja/build.ninja").read_text()
                 if wrapper_name in ("ccache", "sccache"):
                     self.assertIn("omktr_depfile = out.d.tmp\n", graph)
                 else:
@@ -254,12 +254,12 @@ class BuildCorrectness(unittest.TestCase):
             (self.directory / (name + ".c")).write_text(
                 f'#include "{name}.h"\nint value = VALUE;\n')
             (self.directory / (name + ".h")).write_text("#define VALUE 1\n")
-        command = ("build", "--enable_graph_optimization=depfiles", "all")
+        command = ("--ninja", "--internal-enable-graph-optimization=depfiles", "all")
         for name, other in (("second", "first"), ("first", "second")):
             (self.directory / "selection").write_text(name)
             self.direct(*command)
             original = (self.directory / "out.o").read_bytes()
-            _, dependencies = self.run_command("ninja", "-f", ".openmktr/build.ninja",
+            _, dependencies = self.run_command("ninja", "-f", ".openmktr/ninja/build.ninja",
                                                 "-t", "deps", "out.o")
             self.assertIn(name + ".h", dependencies)
             self.assertNotIn(other + ".h", dependencies)
@@ -278,12 +278,12 @@ class BuildCorrectness(unittest.TestCase):
                     self.makefile("all: dir\ndir:\n\t@mkdir dir\n")
                     flags = (*graph_flags(profile), "all")
                     if mode == "legacy":
-                        self.direct("--ninja", *flags)
+                        self.direct("--emit-ninja=.", *flags)
                     for _ in range(2):
                         if mode == "legacy":
                             self.run_command("sh", "./ninja.sh", "-j2", "all")
                         else:
-                            self.direct(*(("build",) if mode == "build" else ()), *flags)
+                            self.direct(*(("--ninja",) if mode == "build" else ()), *flags)
                     self.assertTrue((self.directory / "dir").is_dir())
                     if mode != "direct":
                         self.assertTrue(list((self.directory / "dir").glob(
@@ -298,12 +298,12 @@ class BuildCorrectness(unittest.TestCase):
             '#include "header.h"\nint value = VALUE;\n')
         (self.directory / "header.h").write_text("#define VALUE 1\n")
         (self.directory / "cached.o").write_bytes(b"cached object")
-        command = ("build", "--enable_graph_optimization=depfiles", "all")
+        command = ("--ninja", "--internal-enable-graph-optimization=depfiles", "all")
         self.direct(*command)
         self.assertEqual((self.directory / "out.o").read_bytes(), b"cached object")
         self.assertFalse((self.directory / "out.d").exists())
         self.assertIn("omktr_depfile = out.d.tmp\n",
-                      (self.directory / ".openmktr/build.ninja").read_text())
+                      (self.directory / ".openmktr/ninja/build.ninja").read_text())
         (self.directory / "out.o").unlink()
         (self.directory / "cached.o").unlink()
         self.direct(*command)
@@ -315,10 +315,10 @@ class BuildCorrectness(unittest.TestCase):
 
     def test_current_directory_normal_prerequisite_still_invalidates_output(self):
         self.makefile("all: result\nresult: .\n\t@printf x >> result\n")
-        self.direct("build", "all")
+        self.direct("--ninja", "all")
         directory_stamp = (self.directory / "result").stat().st_mtime_ns + 2_000_000_000
         os.utime(self.directory, ns=(directory_stamp, directory_stamp))
-        self.direct("build", "all")
+        self.direct("--ninja", "all")
         self.assertEqual((self.directory / "result").read_text(), "xx")
 
     def test_inferred_depfile_remains_available_to_direct_builds(self):
@@ -327,7 +327,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "source.c").write_text(
             '#include "header.h"\nint value = VALUE;\n')
         (self.directory / "header.h").write_text("#define VALUE 1\n")
-        self.direct("build", "--enable_graph_optimization=depfiles", "all")
+        self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "all")
         self.assertTrue((self.directory / "out.d").is_file())
         before = (self.directory / "out.o").read_bytes()
         (self.directory / "header.h").write_text("#define VALUE 2\n")
@@ -340,7 +340,7 @@ class BuildCorrectness(unittest.TestCase):
                       "out.o: source.c\n"
                       "\t@clang -MMD -MF out.d -c source.c -o out.o\n")
         (self.directory / "source.c").write_text("int value;\n")
-        command = ("build", "--enable_graph_optimization=depfiles", "all")
+        command = ("--ninja", "--internal-enable-graph-optimization=depfiles", "all")
         self.direct(*command)
         self.direct(*command)
         with (self.directory / "out.d").open("a") as depfile:
@@ -356,7 +356,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "noop").write_text("keep")
         (self.directory / "input").write_text("input")
         (self.directory / "noop.d").write_text("noop: input\n")
-        self.direct("--ninja", "noop")
+        self.direct("--emit-ninja=.", "noop")
         self.run_command("sh", "./ninja.sh", "noop")
         _, dependencies = self.run_command("ninja", "-t", "deps", "noop")
         self.assertIn("    input\n", dependencies)
@@ -367,7 +367,7 @@ class BuildCorrectness(unittest.TestCase):
             ".PHONY: all noop\n.KATI_RESTAT: noop\nall: out\n"
             "noop:\n\t@:\nout: noop\n\t@printf x >> $@\n")
         (self.directory / "noop").write_text("keep")
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         for _ in range(2):
             self.run_command("sh", "./ninja.sh", "-j4", "all")
             self.assertEqual((self.directory / "out").read_text(), "x")
@@ -379,12 +379,12 @@ class BuildCorrectness(unittest.TestCase):
             "parent: input\n\t@test -e $@ || touch $@\n"
             "child: parent\n\t@printf c >> effects; touch $@\n")
         (self.directory / "input").touch()
-        self.direct("build", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
         self.assertEqual((self.directory / "effects").read_text(), "c")
 
         future = (self.directory / "child").stat().st_mtime + 2
         os.utime(self.directory / "input", (future, future))
-        self.direct("build", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
         self.assertEqual((self.directory / "effects").read_text(), "c")
 
     def test_ninja_silent_phony_noops_preserve_freshness_and_recipe_effects(self):
@@ -407,12 +407,12 @@ class BuildCorrectness(unittest.TestCase):
                     "exported: seed\n\t@:\nechoed:\n\t:\n")
                 (self.directory / "noop").write_text("keep")
                 if mode == "legacy":
-                    self.direct("--ninja", "all")
+                    self.direct("--emit-ninja=.", "all")
                 for repeat in (1, 2):
                     if mode == "legacy":
                         _, output = self.run_command("sh", "./ninja.sh", "-j4", "all")
                     else:
-                        _, output = self.direct(*(("build",) if mode == "build" else ()),
+                        _, output = self.direct(*(("--ninja",) if mode == "build" else ()),
                                                 "-j4", "all")
                     self.assertIn("+ :", output)
                     self.assertEqual((self.directory / "result").read_text(), "x" * repeat)
@@ -420,7 +420,7 @@ class BuildCorrectness(unittest.TestCase):
                     self.assertEqual((self.directory / "custom-runs").read_text(), "custom" * repeat)
                     self.assertEqual((self.directory / "exports").read_text(), "seed\n" + "exported\n" * repeat)
                 if mode != "direct":
-                    graph = ".openmktr/build.ninja" if mode == "build" else "build.ninja"
+                    graph = ".openmktr/ninja/build.ninja" if mode == "build" else "build.ninja"
                     _, commands = self.run_command("ninja", "-f", graph, "-t", "commands", "echoed")
                     self.assertIn(":", commands)
 
@@ -466,11 +466,11 @@ class BuildCorrectness(unittest.TestCase):
 
     def test_structured_statistics_do_not_invalidate_graph(self):
         self.makefile("all: result\nresult:\n\t@printf ok > result\n")
-        self.direct("build", "all")
-        graph = self.directory / ".openmktr/build.ninja"
+        self.direct("--ninja", "all")
+        graph = self.directory / ".openmktr/ninja/build.ninja"
         before = graph.stat().st_mtime_ns
         trace = self.directory / "stats.jsonl"
-        self.direct("build", "--stats_json", str(trace), "all")
+        self.direct("--ninja", "--stats-json", str(trace), "all")
         self.assertEqual(graph.stat().st_mtime_ns, before)
         records = [json.loads(line) for line in trace.read_text().splitlines()]
         self.assertGreaterEqual(len(records), 2)
@@ -508,7 +508,7 @@ class BuildCorrectness(unittest.TestCase):
             if budget != "max":
                 ceiling = min(ceiling, (int(budget) + int(period) - 1) // int(period))
         for count in sorted({1, min(2, len(cpus)), len(cpus)}):
-            for mode in ((), ("build",)):
+            for mode in ((), ("--ninja",)):
                 with self.subTest(count=count, mode=mode):
                     result = subprocess.run(
                         [str(KATI), *mode, "all"], cwd=self.directory,
@@ -539,7 +539,7 @@ class BuildCorrectness(unittest.TestCase):
                         "headers/%:\n\t$(COMMAND)\n\t$(COMMAND)\n")
                     args = [*graph_flags(profile), "-j4", "all"]
                     if mode == "ninja":
-                        args.insert(0, "build")
+                        args.insert(0, "--ninja")
                     self.direct(*args)
                     for output in outputs:
                         self.assertEqual(output.read_text(), "new")
@@ -566,7 +566,7 @@ class BuildCorrectness(unittest.TestCase):
                     "response = $(file >response.txt,content)response.txt\n"
                     "all: result\nresult:\n"
                     "\t@RESPONSE=$(response); cat $$RESPONSE > $@; rm $$RESPONSE\n")
-                self.direct(*(["build"] if mode == "ninja" else []), "all")
+                self.direct(*(["--ninja"] if mode == "ninja" else []), "all")
                 self.assertEqual((self.directory / "result").read_text(), "content\n")
 
     def test_synthetic_parent_directory_does_not_invent_cycle(self):
@@ -586,7 +586,7 @@ class BuildCorrectness(unittest.TestCase):
                     "result: prepare\n\t$(COMMAND)\n"
                     ".PHONY: prepare\nprepare:\n"
                     "\t$(eval result: COMMAND := printf new > result)\n")
-                self.direct(*(["build"] if mode == "ninja" else []), "all")
+                self.direct(*(["--ninja"] if mode == "ninja" else []), "all")
                 self.assertEqual((self.directory / "result").read_text(), "new")
 
     def test_recipe_target_assignment_updates_active_binding(self):
@@ -603,7 +603,7 @@ class BuildCorrectness(unittest.TestCase):
                         "\t$(COMMAND)\n")
                     args = [*graph_flags(profile), "all"]
                     if mode == "ninja":
-                        args.insert(0, "build")
+                        args.insert(0, "--ninja")
                     self.direct(*args)
                     self.assertEqual((self.directory / "result").read_text(), "new")
 
@@ -666,7 +666,7 @@ class BuildCorrectness(unittest.TestCase):
                     if mode == "direct":
                         self.direct("all")
                     else:
-                        self.direct("build", "-j2", "all")
+                        self.direct("--ninja", "-j2", "all")
                 self.assertEqual((self.directory / "output").read_text(), "value=#hash")
                 self.assertIn("$(pound)", (self.directory / "output.cmd").read_text())
                 self.assertEqual((self.directory / "runs").read_text(), "x")
@@ -682,7 +682,7 @@ class BuildCorrectness(unittest.TestCase):
                     if mode == "direct":
                         self.direct("all")
                     else:
-                        self.direct("build", "-j2", "all")
+                        self.direct("--ninja", "-j2", "all")
                     self.assertEqual((self.directory / "result").read_text(), "done")
 
     def test_deferred_recursive_assignment_operators_preserve_values(self):
@@ -705,7 +705,7 @@ class BuildCorrectness(unittest.TestCase):
                         if mode == "direct":
                             self.direct("all")
                         else:
-                            self.direct("build", "-j2", "all")
+                            self.direct("--ninja", "-j2", "all")
                         self.assertEqual((self.directory / "result").read_text(),
                                          "-DREQUIRED")
 
@@ -725,7 +725,7 @@ class BuildCorrectness(unittest.TestCase):
                             if mode == "direct":
                                 self.direct("all")
                             else:
-                                self.direct("build", "-j2", "all")
+                                self.direct("--ninja", "-j2", "all")
                             self.assertEqual((self.directory / "result").read_text(),
                                              "done")
 
@@ -734,7 +734,7 @@ class BuildCorrectness(unittest.TestCase):
                       "\t@clang -c -MMD -MF deps.d -o $@ $<\n")
         (self.directory / "source.c").write_text("#error expected failure\n")
         (self.directory / "deps.d").write_text("out.o: stale.h\n")
-        self.direct("--ninja", "--detect_depfiles")
+        self.direct("--emit-ninja=.")
         status, output = self.run_command("sh", "./ninja.sh", "-j2", success=False)
         self.assertNotEqual(status, 0)
         self.assertIn("expected failure", output)
@@ -747,9 +747,9 @@ class BuildCorrectness(unittest.TestCase):
             '#include "header.h"\nint value = VALUE;\n')
         header = self.directory / "header.h"
         header.write_text("#define VALUE 1\n")
-        self.direct("--ninja", "--disable_graph_optimization=depfiles")
+        self.direct("--emit-ninja=.", "--internal-disable-graph-optimization=depfiles")
         self.assertNotIn(" depfile =", (self.directory / "build.ninja").read_text())
-        self.direct("--ninja", "--detect_depfiles")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         original = (self.directory / "out.o").read_bytes()
         self.assertTrue((self.directory / "deps.d").exists())
@@ -768,14 +768,14 @@ class BuildCorrectness(unittest.TestCase):
             '#include "header.h"\nint value = VALUE;\n')
         header = self.directory / "header.h"
         header.write_text("#define VALUE 1\n")
-        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
+        self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "-j2", "all")
         self.assertIn("omktr_depfile = out.d.tmp\n",
-                      (self.directory / ".openmktr/build.ninja").read_text())
+                      (self.directory / ".openmktr/ninja/build.ninja").read_text())
         original = (self.directory / "out.o").read_bytes()
         header.write_text("#define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2
         os.utime(header, (future, future))
-        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
+        self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "-j2", "all")
         self.assertNotEqual((self.directory / "out.o").read_bytes(), original)
 
     def test_depfile_inference_imports_nasm_depfiles(self):
@@ -785,19 +785,19 @@ class BuildCorrectness(unittest.TestCase):
             "%include \"header.inc\"\nsection .data\nvalue: db VALUE\n")
         header = self.directory / "header.inc"
         header.write_text("%define VALUE 1\n")
-        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
+        self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "-j2", "all")
         self.assertIn("omktr_depfile = out.d.tmp\n",
-                      (self.directory / ".openmktr/build.ninja").read_text())
+                      (self.directory / ".openmktr/ninja/build.ninja").read_text())
         original = (self.directory / "out.o").read_bytes()
         header.write_text("%define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2
         os.utime(header, (future, future))
-        self.direct("build", "--enable_graph_optimization=depfiles", "-j2", "all")
+        self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "-j2", "all")
         self.assertNotEqual((self.directory / "out.o").read_bytes(), original)
 
     def test_detection_declines_compound_recipes_without_changing_failure(self):
         self.makefile("all:\n\t@printf '%s' ' -c -MD -o out.o ' > result; false\n")
-        self.direct("--ninja", "--detect_depfiles")
+        self.direct("--emit-ninja=.")
         self.assertNotIn(" depfile =", (self.directory / "build.ninja").read_text())
         status, _ = self.run_command("sh", "./ninja.sh", "-j2", success=False)
         self.assertNotEqual(status, 0)
@@ -827,7 +827,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "source.c").write_text(
             '#include "generated.h"\nint value = VALUE;\n')
         (self.directory / "seed").write_text("#define VALUE 1\n")
-        self.direct("--ninja", "--detect_depfiles")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "log").read_text(), "built")
@@ -851,13 +851,13 @@ class BuildCorrectness(unittest.TestCase):
             '#include "header.h"\nint value = VALUE;\n')
         header = self.directory / "header.h"
         header.write_text("#define VALUE 1\n")
-        self.direct("build", "-j2", "all")
-        self.direct("build", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
         self.assertEqual((self.directory / "log").read_text(), "built")
         header.write_text("#define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2
         os.utime(header, (future, future))
-        self.direct("build", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
         self.assertEqual((self.directory / "log").read_text(), "builtbuilt")
 
     def test_multi_target_implicit_patterns_do_not_claim_unrequested_peers(self):
@@ -867,10 +867,10 @@ class BuildCorrectness(unittest.TestCase):
             "%.h %_template.c: seed\n"
             "\t@cp seed $@\n")
         (self.directory / "seed").write_text("ready\n")
-        self.direct("build", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
         self.assertEqual((self.directory / "config.h").read_text(), "ready\n")
         self.assertFalse((self.directory / "config_template.c").exists())
-        _, output = self.direct("build", "-j2", "all")
+        _, output = self.direct("--ninja", "-j2", "all")
         self.assertIn("no work to do", output)
 
     def test_translation_propagates_failure_between_recipe_lines(self):
@@ -881,7 +881,7 @@ class BuildCorrectness(unittest.TestCase):
                 if mode == "direct":
                     status, _ = self.direct(success=False)
                 else:
-                    self.direct("--ninja")
+                    self.direct("--emit-ninja=.")
                     status, _ = self.run_command("sh", "./ninja.sh", "-j2",
                                                  success=False)
                 self.assertNotEqual(status, 0)
@@ -896,8 +896,8 @@ class BuildCorrectness(unittest.TestCase):
             "\t+@printf '%s' '$(VALUE) $< $@' > $@\n"
             ".PHONY: ready\nready:\n\t+@touch ran\n")
         (self.directory / "input").write_text("source")
-        for mode in ((), ("--ninja", "--regen")):
-            _, output = self.direct(*mode, "--explain", "out")
+        for mode in ((), ("--emit-ninja=.",)):
+            _, output = self.direct(*mode, "--why", "out")
             self.assertIn("Source: rules.mk:2", output)
             self.assertIn("Recipe source: rules.mk:3", output)
             self.assertIn("Prerequisites: input", output)
@@ -914,13 +914,13 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "out").write_text("old")
         os.utime(self.directory / "input", (1000000000, 1000000000))
         os.utime(self.directory / "out", (1000000010, 1000000010))
-        _, output = self.direct("--explain", "out")
+        _, output = self.direct("--why", "out")
         self.assertIn("Target: out\n  Source: Makefile:1\n"
                       "  Decision: up to date", output)
         self.assertIn("cp input out", output)
         self.assertNotIn("Outdated prerequisite: ready", output)
         os.utime(self.directory / "input", (1000000020, 1000000020))
-        _, output = self.direct("--explain", "out")
+        _, output = self.direct("--why", "out")
         self.assertIn("outdated: prerequisite is newer", output)
         self.assertIn("Outdated prerequisite: input", output)
         self.assertEqual((self.directory / "out").read_text(), "old")
@@ -934,7 +934,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "out").write_text("existing")
         os.utime(self.directory / "all", (1000000010, 1000000010))
         os.utime(self.directory / "out", (1000000000, 1000000000))
-        _, output = self.direct("--explain", "all")
+        _, output = self.direct("--why", "all")
         self.assertIn("Outdated prerequisite: out (newer or would be rebuilt)", output)
         self.assertIn("child graph is not flattened", output)
         self.assertFalse((self.directory / "input").exists())
@@ -943,13 +943,13 @@ class BuildCorrectness(unittest.TestCase):
     def test_explain_regeneration_preserves_generated_files(self):
         self.makefile("out: input\n\t@cp $< $@\n")
         (self.directory / "input").write_text("source")
-        self.direct("--ninja", "--regen", "out")
+        self.direct("--emit-ninja=.", "out")
         names = ("build.ninja", "ninja.sh", "env.sh", ".kati_stamp")
         before = {name: (self.directory / name).read_bytes() for name in names}
-        _, output = self.direct("--ninja", "--regen", "--explain", "out")
+        _, output = self.direct("--emit-ninja=.", "--why", "out")
         self.assertIn("Regeneration: recorded inputs unchanged", output)
         self.makefile("out: input\n\t@printf changed > $@\n")
-        _, output = self.direct("--ninja", "--regen", "--explain", "out")
+        _, output = self.direct("--emit-ninja=.", "--why", "out")
         self.assertIn("Regeneration: required", output)
         self.assertIn("Makefile was modified", output)
         self.assertIn("printf changed > out", output)
@@ -960,12 +960,12 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile("out:: input\n\t@cp $< $@\nout::\n\t@touch $@\n")
         (self.directory / "input").write_text("source")
         (self.directory / "out").write_text("existing")
-        _, output = self.direct("--explain", "out")
+        _, output = self.direct("--why", "out")
         self.assertIn("double-colon group is unconditional", output)
         self.assertIn("Double-colon group 2: outdated (unconditional)", output)
         self.assertIn("touch out", output)
         (self.directory / "input").unlink()
-        status, output = self.direct("--explain", "out", success=False)
+        status, output = self.direct("--why", "out", success=False)
         self.assertNotEqual(status, 0)
         self.assertIn("missing input with no producing rule", output)
 
@@ -975,13 +975,13 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "out").write_text("existing")
         os.utime(self.directory / "input", (1000000000, 1000000000))
         os.utime(self.directory / "out", (1000000010, 1000000010))
-        for mode in ((), ("--ninja", "--regen")):
-            _, output = self.direct(*mode, "--explain", "out")
+        for mode in ((), ("--emit-ninja=.",)):
+            _, output = self.direct(*mode, "--why", "out")
             self.assertIn("all double-colon groups are current", output)
             self.assertIn("cp input out", output)
-            _, output = self.direct(*mode, "--explain", "-W", "input", "out")
+            _, output = self.direct(*mode, "--why", "-W", "input", "out")
             self.assertIn("input (forced by -W)", output)
-            _, output = self.direct(*mode, "--explain", "-W", "input",
+            _, output = self.direct(*mode, "--why", "-W", "input",
                                      "-o", "out", "out")
             self.assertIn("kept unchanged by -o", output)
 
@@ -990,24 +990,24 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "src" / "input").write_text("source")
         self.makefile("VPATH = src\nexport VALUE = top\nout: VALUE = local\n"
                       "out: input\n\t@printf '%s' '$(VALUE) $<' > $@\n")
-        for mode in ((), ("--ninja", "--regen")):
-            _, output = self.direct(*mode, "--explain", "out")
+        for mode in ((), ("--emit-ninja=.",)):
+            _, output = self.direct(*mode, "--why", "out")
             self.assertIn("Prerequisites: src/input", output)
             self.assertIn("local src/input", output)
             self.assertFalse((self.directory / "out").exists())
 
     def test_explain_option_value_is_part_of_regeneration_identity(self):
         # A Makefile can itself be named like the diagnostic option.
-        (self.directory / "--explain").write_text("all:\n\t@:\n")
-        args = ("--ninja", "--regen", "-f", "--explain", "all")
+        (self.directory / "--why").write_text("all:\n\t@:\n")
+        args = ("--emit-ninja=.", "-f", "--why", "all")
         self.direct(*args)
-        _, output = self.direct(*args, "--explain", "--explain")
+        _, output = self.direct(*args, "--why", "--why")
         self.assertIn("Regeneration: recorded inputs unchanged", output)
 
     def test_explain_requires_current_generated_makefiles(self):
         self.makefile("include generated.mk\nall:\n\t@touch ran\n"
                       "generated.mk:\n\t@printf 'X = value\\n' > $@\n")
-        status, output = self.direct("--explain", "all", success=False)
+        status, output = self.direct("--why", "all", success=False)
         self.assertNotEqual(status, 0)
         self.assertIn("generated Makefiles need rebuilding", output)
         self.assertFalse((self.directory / "generated.mk").exists())
@@ -1015,7 +1015,7 @@ class BuildCorrectness(unittest.TestCase):
 
     def test_strict_compat_rejects_known_gaps_with_source(self):
         self.makefile(".NOTINTERMEDIATE: out\n.INTERMEDIATE: out\nall:\n\t@:\n")
-        for mode in ((), ("--ninja",)):
+        for mode in ((), ("--emit-ninja=.",)):
             status, output = self.direct(*mode, "--strict-compat", success=False)
             self.assertNotEqual(status, 0)
             self.assertIn("Makefile:1:", output)
@@ -1023,8 +1023,8 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile("all: temp\n.INTERMEDIATE: temp\ntemp:\n\t@touch $@\n")
         self.direct("--strict-compat", "all")
         self.assertFalse((self.directory / "temp").exists())
-        for extra in ((), ("--explain",)):
-            status, output = self.direct("--ninja", "--strict-compat", *extra,
+        for extra in ((), ("--why",)):
+            status, output = self.direct("--emit-ninja=.", "--strict-compat", *extra,
                                          "all", success=False)
             self.assertNotEqual(status, 0)
             self.assertIn("intermediate target 'temp'", output)
@@ -1032,10 +1032,10 @@ class BuildCorrectness(unittest.TestCase):
 
     def test_strict_compat_rejects_recipe_eval_and_preserves_graph(self):
         self.makefile("all:\n\t@:\n")
-        self.direct("--ninja", "--regen")
+        self.direct("--emit-ninja=.")
         before = (self.directory / ".kati_stamp").read_bytes()
         self.makefile("all:\n\t$(eval X := changed)\n\t@printf '$(X)' > result\n")
-        status, output = self.direct("--ninja", "--strict-compat", success=False)
+        status, output = self.direct("--emit-ninja=.", "--strict-compat", success=False)
         self.assertNotEqual(status, 0)
         self.assertIn("Makefile:2:", output)
         self.assertIn("$(eval) in a recipe", output)
@@ -1049,7 +1049,7 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("--strict-compat", "-j2")
         self.assertEqual((self.directory / "result").read_text(), "preserved")
         (self.directory / "result").unlink()
-        self.direct("--ninja", "--regen", "--strict-compat")
+        self.direct("--emit-ninja=.", "--strict-compat")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text(), "preserved")
 
@@ -1061,7 +1061,7 @@ class BuildCorrectness(unittest.TestCase):
             if mode == "direct":
                 status, output = self.direct("--strict-compat", success=False)
             else:
-                self.direct("--ninja", "--strict-compat")
+                self.direct("--emit-ninja=.", "--strict-compat")
                 status, output = self.run_command("sh", "./ninja.sh", "-j2",
                                                   success=False)
             self.assertNotEqual(status, 0)
@@ -1072,10 +1072,10 @@ class BuildCorrectness(unittest.TestCase):
     def test_explain_rejects_conflicting_execution_modes(self):
         self.makefile("all:\n\t+@touch ran\n")
         for mode in ("-t", "-n", "-q"):
-            status, output = self.direct("--explain", mode, success=False)
+            status, output = self.direct("--why", mode, success=False)
             self.assertNotEqual(status, 0)
-            self.assertIn("--explain cannot be combined", output)
-        status, output = self.direct("build", "--explain")
+            self.assertIn("--why cannot be combined", output)
+        status, output = self.direct("--ninja", "--why")
         self.assertEqual(status, 0)
         self.assertIn("Regeneration: required", output)
         self.assertIn("Target: all", output)
@@ -1093,11 +1093,11 @@ class BuildCorrectness(unittest.TestCase):
     def run_command(self, *args, success=True):
         extra = test_features()
         if (extra and args and args[0] == str(KATI) and
-                ("--ninja" in args or (len(args) > 1 and args[1] == "build")) and
-                not any(arg.startswith(("--graph_optimizations=", "--enable_graph_optimization="))
+                ("--emit-ninja=." in args or (len(args) > 1 and args[1] == "--ninja")) and
+                not any(arg.startswith(("--internal-graph-optimizations=", "--internal-enable-graph-optimization="))
                         for arg in args)):
             # Test defaults precede case-specific overrides, including disables.
-            insertion = 2 if args[1] == "build" else 1
+            insertion = 2 if args[1] == "--ninja" else 1
             args = (*args[:insertion], *extra, *args[insertion:])
         result = subprocess.run(
             args, cwd=self.directory, stdout=subprocess.PIPE,
@@ -1112,7 +1112,7 @@ class BuildCorrectness(unittest.TestCase):
         return self.run_command(str(KATI), *args, success=success)
 
     def ninja(self):
-        self.direct("--ninja", "--regen")
+        self.direct("--emit-ninja=.")
         return self.run_command("sh", "./ninja.sh", "-j2")
 
     def test_current_generated_include_finishes_assignment_trace_once(self):
@@ -1120,9 +1120,9 @@ class BuildCorrectness(unittest.TestCase):
                       "all:\n\t@echo $(VALUE) > result\n")
         for path in ("source", "config.mk"):
             (self.directory / path).write_text("VALUE := included\n")
-        for args in ((), ("--ninja",)):
+        for args in ((), ("--emit-ninja=.",)):
             with self.subTest(args=args):
-                self.direct(*args, "--dump_variable_assignment_trace=trace", "all")
+                self.direct(*args, "--dump-variable-assignment-trace=trace", "all")
                 trace = json.loads((self.directory / "trace").read_text())
                 self.assertIn("VALUE", [item["name"] for item in trace["assignments"]])
 
@@ -1132,22 +1132,22 @@ class BuildCorrectness(unittest.TestCase):
                       "config.mk: seed\n\t@cp seed $@\n")
         (self.directory / "seed").write_text("VALUE := one\n")
         (self.directory / "config.mk").write_text("VALUE := one\n")
-        self.direct("build")
+        self.direct("--ninja")
         (self.directory / "seed").write_text("VALUE := two\n")
-        self.direct("build")
+        self.direct("--ninja")
         self.assertEqual((self.directory / "result").read_text(), "two")
         self.makefile(".PHONY: all\nall:\n\t@printf one > result\n")
-        self.direct("build")
+        self.direct("--ninja")
         stamp = (self.directory / "Makefile").stat()
         self.makefile(".PHONY: all\nall:\n\t@printf two > result\n")
         os.utime(self.directory / "Makefile", ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        self.direct("build")
+        self.direct("--ninja")
         self.assertEqual((self.directory / "result").read_text(), "two")
 
     def test_build_repeats_observable_evaluation_output(self):
         self.makefile("$(info evaluated)\n$(warning diagnostic)\nall:\n\t@:\n")
         for _ in range(2):
-            _, output = self.direct("build")
+            _, output = self.direct("--ninja")
             self.assertIn("evaluated", output)
             self.assertIn("diagnostic", output)
 
@@ -1159,9 +1159,9 @@ class BuildCorrectness(unittest.TestCase):
         (child / "empty.mk").write_text("")
         (child / "input").write_text("one")
         self.makefile(".PHONY: all\nall:\n"
-                      "\t@$(MAKE) --recursive_cache --kati_stats -C child all\n")
+                      "\t@$(MAKE) --kati-stats -C child all\n")
         self.direct("-j32")
-        cache = child / ".openmktr-recursive-cache"
+        cache = child / ".openmktr/graph"
         self.assertTrue(cache.exists())
         _, output = self.direct("-j32")
         self.assertIn("Recursive cache hit", output)
@@ -1187,7 +1187,7 @@ class BuildCorrectness(unittest.TestCase):
     def test_recursive_cache_declines_dynamic_evaluation(self):
         child = self.directory / "child"
         child.mkdir()
-        self.makefile("all:\n\t@$(MAKE) --recursive_cache --kati_stats -C child all\n")
+        self.makefile("all:\n\t@$(MAKE) --kati-stats -C child all\n")
         for source in ("$(info observable)\nall:\n\t@:\n",
                        "X := $(shell printf dynamic)\nall:\n\t@:\n",
                        "export X := exported\nall:\n\t@:\n",
@@ -1196,7 +1196,7 @@ class BuildCorrectness(unittest.TestCase):
             for _ in range(2):
                 _, output = self.direct("-j32")
                 self.assertNotIn("Recursive cache hit", output)
-                self.assertFalse((child / ".openmktr-recursive-cache").exists())
+                self.assertFalse((child / ".openmktr/graph").exists())
 
     def test_recursive_cache_declines_untracked_search_candidates(self):
         child = self.directory / "child"
@@ -1204,7 +1204,7 @@ class BuildCorrectness(unittest.TestCase):
         (child / "headers").mkdir()
         (child / "headers/config.mk").write_text("CONFIG := first\n")
         (child / "headers/input").write_text("input")
-        self.makefile("all:\n\t@$(MAKE) --recursive_cache --kati_stats -C child "
+        self.makefile("all:\n\t@$(MAKE) --kati-stats -C child "
                       "-I headers $(OPTIONS) all\n")
         for source, option in (
                 ("include config.mk\nall: out\nout:\n\t@printf '%s' '$(CONFIG)' > $@\n", ""),
@@ -1215,7 +1215,7 @@ class BuildCorrectness(unittest.TestCase):
                 for _ in range(2):
                     _, output = self.direct("OPTIONS=" + option)
                     self.assertNotIn("Recursive cache hit", output)
-                    self.assertFalse((child / ".openmktr-recursive-cache").exists())
+                    self.assertFalse((child / ".openmktr/graph").exists())
                 if not option:
                     (child / "config.mk").write_text("CONFIG := second\nout: newer\n")
                     (child / "newer").write_text("new prerequisite")
@@ -1226,7 +1226,7 @@ class BuildCorrectness(unittest.TestCase):
         children = [f"child{i}" for i in range(4)]
         self.makefile(".PHONY: all " + " ".join(children) + "\nall: " +
                       " ".join(children) + "\n" + "".join(
-                          f"{name}:\n\t@$(MAKE) build -C {name} all\n"
+                          f"{name}:\n\t@$(MAKE) --ninja -C {name} all\n"
                           for name in children))
         for name in children:
             (self.directory / name).mkdir()
@@ -1244,7 +1244,7 @@ class BuildCorrectness(unittest.TestCase):
             "        json.dump([active, max(active, peak), done + (delta < 0)], f)\n"
             "        f.truncate()\n"
             "update(1)\ntime.sleep(0.02)\nupdate(-1)\n")
-        self.direct("--ninja", "-j32")
+        self.direct("--emit-ninja=.", "-j32")
         fifo = self.directory / "fifo"
         os.mkfifo(fifo)
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
@@ -1298,14 +1298,14 @@ class BuildCorrectness(unittest.TestCase):
                         if mode == "direct":
                             status, _ = self.direct("-j32", success=False)
                         else:
-                            self.direct("--ninja", "--regen")
+                            self.direct("--emit-ninja=.")
                             status, _ = self.run_command("sh", "./ninja.sh", "-j2", success=False)
                         self.assertNotEqual(status, 0)
                         self.assertFalse(result.exists())
 
     def test_recursive_cache_contention_does_not_deadlock_same_directory(self):
-        self.makefile("all:\n\t@$(MAKE) --recursive_cache child\n"
-                      "child:\n\t@$(MAKE) --recursive_cache leaf\n"
+        self.makefile("all:\n\t@$(MAKE) child\n"
+                      "child:\n\t@$(MAKE) leaf\n"
                       "leaf:\n\t@printf ready > result\n")
         self.direct("-j32")
         self.assertEqual((self.directory / "result").read_text(), "ready")
@@ -1318,7 +1318,7 @@ class BuildCorrectness(unittest.TestCase):
         (child / "Makefile").write_text(
             "include config.mk\nall: out\nout: input\n\t@cp $< $@\n")
         self.makefile(".PHONY: all\nall:\n"
-                      "\t@$(MAKE) --recursive_cache --kati_stats -C child MODE=$(MODE)\n")
+                      "\t@$(MAKE) --kati-stats -C child MODE=$(MODE)\n")
         self.direct("MODE=one")
         _, output = self.direct("MODE=one")
         self.assertIn("Recursive cache hit", output)
@@ -1349,18 +1349,18 @@ class BuildCorrectness(unittest.TestCase):
         include.write_text("VALUE = first\n")
         self.makefile("include config.mk\nall:\n"
                       "\t@printf '%s' '$(VALUE):$(MODE)' > result\n")
-        self.direct("build", "-j2", "all", "MODE=one")
+        self.direct("--ninja", "-j2", "all", "MODE=one")
         self.assertEqual((self.directory / "result").read_text(), "first:one")
-        graph = self.directory / ".openmktr/build.ninja"
+        graph = self.directory / ".openmktr/ninja/build.ninja"
         graph_time = graph.stat().st_mtime_ns
-        _, output = self.direct("build", "-j2", "all", "MODE=one")
+        _, output = self.direct("--ninja", "-j2", "all", "MODE=one")
         self.assertIn("No need to regenerate", output)
         self.assertEqual(graph.stat().st_mtime_ns, graph_time)
         include.write_text("VALUE = second\n")
-        self.direct("build", "-j2", "all", "MODE=two")
+        self.direct("--ninja", "-j2", "all", "MODE=two")
         self.assertEqual((self.directory / "result").read_text(), "second:two")
         self.makefile("all:\n\t@printf changed > result\n")
-        self.direct("build", "-j2", "all")
+        self.direct("--ninja", "-j2", "all")
         self.assertEqual((self.directory / "result").read_text(), "changed")
         self.assertEqual(project_graph.read_text(), "# unrelated project graph\n")
 
@@ -1368,24 +1368,24 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile("all:\n\t@printf '%s' '$(BUILD_VALUE)' > result\n")
         for value in ("first", "second"):
             result = subprocess.run(
-                [str(KATI), "build", "all"], cwd=self.directory,
+                [str(KATI), "--ninja", "all"], cwd=self.directory,
                 env=dict(os.environ, BUILD_VALUE=value), capture_output=True,
                 timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((self.directory / "result").read_text(), value)
-        (self.directory / ".openmktr/env.sh").unlink()
-        self.direct("build", "all")
-        self.assertTrue((self.directory / ".openmktr/env.sh").exists())
+        (self.directory / ".openmktr/ninja/env.sh").unlink()
+        self.direct("--ninja", "all")
+        self.assertTrue((self.directory / ".openmktr/ninja/env.sh").exists())
 
     def test_build_stops_on_generation_or_recipe_failure(self):
         self.makefile("all:\n\t@printf old >> ran\n")
-        self.direct("build", "all")
+        self.direct("--ninja", "all")
         self.makefile("$(error generation failed)\nall:\n\t@printf stale >> ran\n")
-        status, _ = self.direct("build", "all", success=False)
+        status, _ = self.direct("--ninja", "all", success=False)
         self.assertNotEqual(status, 0)
         self.assertEqual((self.directory / "ran").read_text(), "old")
         self.makefile("all:\n\t@false\n")
-        status, _ = self.direct("build", "all", success=False)
+        status, _ = self.direct("--ninja", "all", success=False)
         self.assertNotEqual(status, 0)
 
     def test_build_serializes_generation_and_execution(self):
@@ -1393,7 +1393,7 @@ class BuildCorrectness(unittest.TestCase):
                       "\t@mkdir running; sleep 0.2; "
                       "printf '%s\\n' '$(VALUE)' >> results; rmdir running\n")
         builds = [subprocess.Popen(
-            [str(KATI), "build", "-j2", "all", "VALUE=" + value],
+            [str(KATI), "--ninja", "-j2", "all", "VALUE=" + value],
             cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             for value in ("first", "second")]
         for process in builds:
@@ -1410,7 +1410,7 @@ class BuildCorrectness(unittest.TestCase):
         (child / "child.mk").write_text(
             "all:\n\t@printf '%s' '$(VALUE)' > result\n")
         for output_dir in ("graph ' dir", str(child / "absolute graph")):
-            self.direct("build", "-C", "project", "--ninja_dir", output_dir,
+            self.direct("--ninja", "-C", "project", "--output-dir", output_dir,
                         "-j2", "all", "MODE=exported")
             self.assertEqual((child / "result").read_text(), "exported")
 
@@ -1418,7 +1418,7 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile("all:\n\t@touch result\n")
         graph = self.directory / "build.ninja"
         graph.write_text("# project-owned\n")
-        status, output = self.direct("build", "--ninja_dir=.", success=False)
+        status, output = self.direct("--ninja", "--output-dir=.", success=False)
         self.assertNotEqual(status, 0)
         self.assertIn("refusing to overwrite", output)
         self.assertEqual(graph.read_text(), "# project-owned\n")
@@ -1427,28 +1427,28 @@ class BuildCorrectness(unittest.TestCase):
     def test_build_argument_boundaries_invalidate_graph(self):
         self.makefile(".PHONY: all y\nall y:\n"
                       "\t@printf '%s' '$(A):$(B)' > result\n")
-        self.direct("build", "all", "A=x y", "B=z")
+        self.direct("--ninja", "all", "A=x y", "B=z")
         self.assertEqual((self.directory / "result").read_text(), "x y:z")
-        self.direct("build", "all", "A=x", "y", "B=z")
+        self.direct("--ninja", "all", "A=x", "y", "B=z")
         self.assertEqual((self.directory / "result").read_text(), "x:z")
 
     def test_build_restarts_for_generated_includes(self):
         self.makefile("include generated.mk\nall:\n"
                       "\t@printf '%s' '$(VALUE)' > result\n"
                       "generated.mk:\n\t@printf 'VALUE = remade\\n' > $@\n")
-        self.direct("build", "all")
+        self.direct("--ninja", "all")
         self.assertEqual((self.directory / "result").read_text(), "remade")
 
     def test_build_stdin_and_dry_run(self):
         for value in ("first", "second"):
             result = subprocess.run(
-                [str(KATI), "build", "-f", "-", "all"], cwd=self.directory,
+                [str(KATI), "--ninja", "-f", "-", "all"], cwd=self.directory,
                 input="all:\n\t@printf " + value + " > result\n", text=True,
                 capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((self.directory / "result").read_text(), value)
         self.makefile("all:\n\t@touch dry-run-result\n")
-        self.direct("build", "-n", "all")
+        self.direct("--ninja", "-n", "all")
         self.assertFalse((self.directory / "dry-run-result").exists())
 
     def test_build_interrupt_releases_lock(self):
@@ -1464,7 +1464,7 @@ class BuildCorrectness(unittest.TestCase):
             (self.directory / name).unlink(missing_ok=True)
         self.makefile(makefile)
         process = subprocess.Popen(
-            [str(KATI), "build", "all"], cwd=self.directory,
+            [str(KATI), "--ninja", "all"], cwd=self.directory,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 10
@@ -1480,7 +1480,7 @@ class BuildCorrectness(unittest.TestCase):
                 process.kill()
                 process.communicate(timeout=5)
         self.makefile("all:\n\t@touch recovered\n")
-        self.direct("build", "all")
+        self.direct("--ninja", "all")
         self.assertTrue((self.directory / "recovered").exists())
         self.assertFalse((self.directory / "stale").exists())
 
@@ -1498,7 +1498,7 @@ class BuildCorrectness(unittest.TestCase):
             with self.subTest(target=target):
                 self.makefile(makefile.replace("a/b", target).replace(
                     "a_b", target.replace("/", "_")))
-                self.direct("--ninja", "all")
+                self.direct("--emit-ninja=.", "all")
                 graph = (self.directory / "build.ninja").read_text()
                 barriers = [line.split(":", 1)[0] for line in graph.splitlines()
                             if line.startswith("build .kati_wait_")]
@@ -1534,7 +1534,7 @@ class BuildCorrectness(unittest.TestCase):
         expected = (self.directory / "result").read_text()
         self.assertEqual(expected, "space and quote'")
         (self.directory / "result").unlink()
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         graph = (self.directory / "build.ninja").read_text()
         commands = [line for line in graph.splitlines()
                     if line.startswith(" command = ")]
@@ -1550,7 +1550,7 @@ class BuildCorrectness(unittest.TestCase):
         status, _ = self.direct("all", success=False)
         self.assertNotEqual(status, 0)
         self.assertFalse((self.directory / "result").exists())
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         status, _ = self.run_command("sh", "./ninja.sh", success=False)
         self.assertNotEqual(status, 0)
         self.assertFalse((self.directory / "result").exists())
@@ -1565,7 +1565,7 @@ class BuildCorrectness(unittest.TestCase):
         self.direct("all")
         self.assertEqual((self.directory / "shell-used").read_text(), "x")
         (self.directory / "result").unlink()
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         self.run_command("sh", "./ninja.sh")
         self.assertEqual((self.directory / "shell-used").read_text(), "xx")
         self.assertEqual((self.directory / "result").read_text(), "done")
@@ -1638,7 +1638,7 @@ class BuildCorrectness(unittest.TestCase):
         output = self.directory / "output"
         first.write_text("first\n")
         second.write_text("second\n")
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual(output.read_text(), "first second")
 
@@ -1664,7 +1664,7 @@ class BuildCorrectness(unittest.TestCase):
         output = self.directory / "output"
         first.write_text("first\n")
         second.write_text("second\n")
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         self.run_command("sh", "./ninja.sh", "-j2")
 
         base = (int(time.time()) - 10) * 1_000_000_000
@@ -1913,7 +1913,7 @@ class BuildCorrectness(unittest.TestCase):
             "\t@printf '%s' '$+' > result\n"
             "$(deps):\n"
         )
-        for flags in ((), ("build",)):
+        for flags in ((), ("--ninja",)):
             with self.subTest(flags=flags):
                 extra = self.directory / second
                 if extra.exists():
@@ -1941,7 +1941,7 @@ class BuildCorrectness(unittest.TestCase):
             ".PHONY: all\n"
             "all:\n\t@printf '%s' '$(RESULT)' > result\n"
         )
-        for flags in ((), ("build",)):
+        for flags in ((), ("--ninja",)):
             with self.subTest(flags=flags):
                 self.direct(*flags, "FLAG=cli", "all")
                 result = self.directory / "result"
@@ -1966,7 +1966,7 @@ class BuildCorrectness(unittest.TestCase):
             "all:\n"
             "\t@printf '%s' '$(SELECTED)|$(alpha_LABEL)|${beta_LABEL}|$(beta_OBJ)' > result\n"
         )
-        for flags in ((), ("build",)):
+        for flags in ((), ("--ninja",)):
             with self.subTest(flags=flags):
                 self.direct(*flags, "all")
                 result = self.directory / "result"
@@ -1990,7 +1990,7 @@ class BuildCorrectness(unittest.TestCase):
             "all:\n\t@test '$(RESULT.one.cc)' = alpha\n"
         )
         self.direct("all")
-        self.direct("--ninja", "all")
+        self.direct("--emit-ninja=.", "all")
         self.run_command("sh", "./ninja.sh", "-j2")
 
     def test_tab_indented_conditional_after_eval_in_else_branch(self):
@@ -2020,7 +2020,7 @@ class BuildCorrectness(unittest.TestCase):
         self.assertEqual((self.directory / "result").read_text(), "ready")
         for name in ("result", "dependent.mk", "versions.mk", "stamp"):
             (self.directory / name).unlink()
-        self.direct("--ninja", "--regen", "all")
+        self.direct("--emit-ninja=.", "all")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text(), "ready")
 
@@ -2034,7 +2034,7 @@ class BuildCorrectness(unittest.TestCase):
             "all: SNAP := $(LOCAL)\n"
             "all:\n\t@printf '%s' '[$(LDFLAGS_vmlinux)][$(DEFERRED)]"
             "[$(LOCAL)][$(SNAP)]' > result\n")
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 self.direct(*mode, "all")
                 result = self.directory / "result"
@@ -2048,7 +2048,7 @@ class BuildCorrectness(unittest.TestCase):
             "all:\n\t@$(MAKE) -s child\n"
             "child: PART := value\n"
             "child:\n\t@printf '%s' '[$(LIBS)]' > result\n")
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 self.direct(*mode, "LIBS=", "LIBS+=$(PART)", "LIBS+=",
                             "LIBS+=tail", "all")
@@ -2068,7 +2068,7 @@ class BuildCorrectness(unittest.TestCase):
             "all:\n\t@printf '%s' '$(SAVED)' > result\n")
         saved = self.directory / "saved.mk"
         log = self.directory / "log"
-        for flags in ((), ("--ninja", "--regen")):
+        for flags in ((), ("--emit-ninja=.",)):
             for previous in ("target option", "old"):
                 with self.subTest(flags=flags, previous=previous):
                     saved.write_text(f"SAVED := [{previous}]\n")
@@ -2147,7 +2147,7 @@ class BuildCorrectness(unittest.TestCase):
     def test_malformed_conditional_is_diagnosed(self):
         self.makefile("ifeq ($(VALUE,4))\nall:\n\t@echo bad\nendif\n")
         status, output = self.direct("all", success=False)
-        self.assertEqual(status, 1, output)
+        self.assertEqual(status, 2, output)
         self.assertIn("invalid syntax", output)
 
     def test_eval_in_conditional_preserves_preceding_rule(self):
@@ -2226,7 +2226,7 @@ class BuildCorrectness(unittest.TestCase):
                     ready = self.directory / "ready"
                     ready.unlink(missing_ok=True)
                     if mode == "ninja":
-                        self.direct("--ninja", "--regen", "all")
+                        self.direct("--emit-ninja=.", "all")
                         command = ["sh", "./ninja.sh", "-j4"]
                     else:
                         command = [str(KATI), "-j4", "all"]
@@ -2274,7 +2274,7 @@ class BuildCorrectness(unittest.TestCase):
                     "\t@trap 'printf trapped > trap-result' 0; "
                     f"printf partial > result; exit {code}\n")
                 (self.directory / "result").write_text("old")
-                self.direct("--ninja", "all")
+                self.direct("--emit-ninja=.", "all")
                 status, output = self.run_command(
                     "sh", "./ninja.sh", "-j2", success=False)
                 self.assertNotEqual(status, 0, output)
@@ -2320,7 +2320,7 @@ class BuildCorrectness(unittest.TestCase):
                     ".PHONY: force\nall: odd\\ $$\\ name\n"
                     "odd\\ $$\\ name: force\n\t@printf '%s' '" + "x" * size +
                     "' > '$@'; exit 130\n")
-                self.direct("--ninja", "all")
+                self.direct("--emit-ninja=.", "all")
                 status, output = self.run_command(
                     "sh", "./ninja.sh", "-j2", success=False)
                 self.assertNotEqual(status, 0, output)
@@ -2377,7 +2377,7 @@ class BuildCorrectness(unittest.TestCase):
 
     def test_failed_ninja_recipe_stays_failed(self):
         self.makefile("all:\n\t@sleep 0.05; echo partial > all; false\n")
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         status, _ = self.run_command("sh", "./ninja.sh", "-j1", success=False)
         self.assertNotEqual(status, 0)
 
@@ -2387,7 +2387,7 @@ class BuildCorrectness(unittest.TestCase):
         for mode in ("direct", "ninja"):
             with self.subTest(mode=mode):
                 if mode == "ninja":
-                    self.direct("--ninja", "--regen", "all")
+                    self.direct("--emit-ninja=.", "all")
                     status, _ = self.run_command("sh", "./ninja.sh", success=False)
                 else:
                     status, _ = self.direct("all", success=False)
@@ -2465,10 +2465,10 @@ class BuildCorrectness(unittest.TestCase):
                                 self.assertEqual(result.returncode, 0,
                                                  result.stdout + result.stderr)
                             if mode == "legacy":
-                                invoke(str(KATI), "--ninja", "output")
+                                invoke(str(KATI), "--emit-ninja=.", "output")
                                 command = ("sh", "./ninja.sh", f"-j{jobs}", "output")
                             else:
-                                command = (str(KATI), *(("build",) if mode == "build" else ()),
+                                command = (str(KATI), *(("--ninja",) if mode == "build" else ()),
                                            f"-j{jobs}", "output")
                             invoke(*command)
                             self.assertEqual((directory / "output").read_text(), "force")
@@ -2518,7 +2518,7 @@ class BuildCorrectness(unittest.TestCase):
     def test_existing_ninja_leaf_can_be_rebuilt(self):
         self.makefile("all: leaf\nleaf:\n\t@echo hi > leaf\n")
         (self.directory / "leaf").write_text("old")
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         (self.directory / "leaf").unlink()
         self.run_command("sh", "./ninja.sh", "-j1")
         self.assertEqual((self.directory / "leaf").read_text().strip(), "hi")
@@ -2531,7 +2531,7 @@ class BuildCorrectness(unittest.TestCase):
             "prepare:\n\t@printf 'ready' > marker\n"
         )
         (self.directory / "output").write_text("current")
-        self.direct("--ninja", "--adopt-current")
+        self.direct("--emit-ninja=.", "--adopt-current")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "marker").read_text(), "ready")
         self.assertEqual((self.directory / "output").read_text(), "current")
@@ -2548,7 +2548,7 @@ class BuildCorrectness(unittest.TestCase):
             "\t@printf 'version := ready\\n' > $@\n"
             "build:\n\t@mkdir -p $@\n"
         )
-        self.direct("--ninja", "--regen")
+        self.direct("--emit-ninja=.")
         self.assertTrue((self.directory / "build.ninja").exists())
         self.assertEqual(
             (self.directory / "build/version.mk").read_text().strip(),
@@ -2556,7 +2556,7 @@ class BuildCorrectness(unittest.TestCase):
         )
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text().strip(), "ready")
-        self.direct("--ninja", "--regen")
+        self.direct("--emit-ninja=.")
 
     def test_missing_include_does_not_invent_parent_directory_cycle(self):
         self.makefile(
@@ -2580,7 +2580,7 @@ class BuildCorrectness(unittest.TestCase):
             "all: result\n"
             "result:\n\t@printf 'ready\\n' > $@\n"
         )
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         self.assertIn("default all\n", (self.directory / "build.ninja").read_text())
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text().strip(), "ready")
@@ -2593,7 +2593,7 @@ class BuildCorrectness(unittest.TestCase):
             "new/ existing/: \n\t@mkdir -p $@\n"
         )
         (self.directory / "existing").mkdir()
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         for name in ("new", "existing"):
             self.assertEqual(
@@ -2609,7 +2609,7 @@ class BuildCorrectness(unittest.TestCase):
             "doc/: \n\t@mkdir -p $@\n"
         )
         (self.directory / "doc").mkdir()
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "doc/result").read_text().strip(), "ready")
 
@@ -2622,7 +2622,7 @@ class BuildCorrectness(unittest.TestCase):
         )
         (self.directory / "source.c").write_text("source")
         (self.directory / "source.h").write_text("keep this header")
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "source.o").read_text(), "source")
         self.assertEqual(
@@ -2644,7 +2644,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "generated").write_text("current")
         os.utime(self.directory / "source", (100, 100))
         os.utime(self.directory / "generated", (200, 200))
-        self.direct("--ninja", "--adopt-current")
+        self.direct("--emit-ninja=.", "--adopt-current")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "generated").read_text(), "current")
         os.utime(self.directory / "source", (300, 300))
@@ -2664,7 +2664,7 @@ class BuildCorrectness(unittest.TestCase):
         (self.directory / "one").mkdir()
         (self.directory / "two").mkdir()
         (self.directory / "source.h").write_text("keep this header")
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "result").read_text(), "keep this header")
         self.assertEqual(
@@ -2677,34 +2677,34 @@ class BuildCorrectness(unittest.TestCase):
             "all: out\n"
             "out:\n\t@printf '%s' '" + payload + "' > $@\n"
         )
-        self.direct("--ninja")
+        self.direct("--emit-ninja=.")
         self.run_command("sh", "./ninja.sh", "-j2")
         self.assertEqual((self.directory / "out").read_text(), payload)
 
     def test_regen_detects_missing_support_and_read_inputs(self):
         self.makefile("V := $(file <input)\nall:\n\t@echo $(V)\n")
         (self.directory / "input").write_text("hello")
-        self.direct("--ninja", "--regen")
+        self.direct("--emit-ninja=.")
         (self.directory / "input").unlink()
-        _, output = self.direct("--ninja", "--regen")
+        _, output = self.direct("--emit-ninja=.")
         self.assertNotIn("No need to regenerate", output)
         (self.directory / "env.sh").unlink()
-        _, output = self.direct("--ninja", "--regen")
+        _, output = self.direct("--emit-ninja=.")
         self.assertNotIn("No need to regenerate", output)
 
     def test_corrupt_stamp_regenerates(self):
         self.makefile("all:\n\t@echo ok\n")
-        self.direct("--ninja", "--regen")
+        self.direct("--emit-ninja=.")
         (self.directory / ".kati_stamp").write_bytes(
             b"\0" * 8 + b"KAT2" + b"\xff" * 4
         )
-        status, output = self.direct("--ninja", "--regen", success=False)
+        status, output = self.direct("--emit-ninja=.", success=False)
         self.assertEqual(status, 0, output)
         self.assertNotIn("No need to regenerate", output)
 
     def test_missing_option_values_fail_cleanly(self):
         self.makefile("all:\n\t@true\n")
-        for option in ("--remote_num_jobs", "--writable"):
+        for option in ("--remote-num-jobs", "--writable"):
             with self.subTest(option=option):
                 status, output = self.direct(option, success=False)
                 self.assertNotEqual(status, 0)
@@ -2714,7 +2714,7 @@ class BuildCorrectness(unittest.TestCase):
         self.makefile("all: foo bar\n")
         for _ in range(10):
             status, output = self.direct("-j4", success=False)
-            self.assertEqual(status, 1, output)
+            self.assertEqual(status, 2, output)
             self.assertIn("No rule to make target", output)
 
     def test_question_mode_missing_prerequisite_reports_failure(self):
@@ -2836,7 +2836,7 @@ class BuildCorrectness(unittest.TestCase):
                 for name in ("start-a", "start-b"):
                     (self.directory / name).unlink(missing_ok=True)
                 if mode == "ninja":
-                    self.direct("--ninja", "-j2", "all")
+                    self.direct("--emit-ninja=.", "-j2", "all")
                     command = ["sh", "./ninja.sh", "-j2"]
                 else:
                     command = [str(KATI), "-j2", "all"]
@@ -2945,7 +2945,7 @@ class BuildCorrectness(unittest.TestCase):
         env.pop("KATI_JOBSERVER_RESERVED", None)
         for mode in ("direct", "ninja"):
             if mode == "ninja":
-                self.direct("--ninja", "-j2", "all")
+                self.direct("--emit-ninja=.", "-j2", "all")
                 command = ["sh", "./ninja.sh", "-j2"]
             else:
                 command = [str(KATI), "-j2", "all"]
@@ -3029,7 +3029,7 @@ class BuildCorrectness(unittest.TestCase):
                     env.pop("KATI_JOBSERVER_RESERVED", None)
                 (self.directory / "counts").write_text("[0, 0, 0]")
                 if mode == "ninja":
-                    self.direct("--ninja", "-j4", "all")
+                    self.direct("--emit-ninja=.", "-j4", "all")
                     command = ["sh", "./ninja.sh", "-j4"]
                 else:
                     command = [str(KATI), "-j4", "all"]
@@ -3468,7 +3468,7 @@ class BuildCorrectness(unittest.TestCase):
                       "child:\n\t@printf '%s' '$(A)|$(B)|$(C)|$(TAIL)' > result\n")
         env = dict(os.environ, MAKEFLAGS="-- A=old A+=two B=old C=some\\ words TAIL=end\\",
                    AFTER_FLAGS="separate")
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 (self.directory / "result").unlink(missing_ok=True)
                 subprocess.run([KATI, *mode, "-j2", "A+=three", "B+=discard",

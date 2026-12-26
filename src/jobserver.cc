@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Take ready tokens directly and poll only while the jobserver is empty.
+// Join validated GNU pipe and FIFO budgets and return borrowed token bytes.
 // Start a direct build's shared FIFO only when its first process needs it.
 // Let surviving child jobs use the inherited slot as siblings finish.
 // Own the recursive jobserver across both direct and Ninja launches.
@@ -42,6 +44,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdlib>
 #include <functional>
@@ -49,6 +52,7 @@
 #include <mutex>
 
 #include "fileutil.h"
+#include "flags.h"
 #include "load_limit.h"
 #include "log.h"
 #include "process.h"
@@ -77,7 +81,7 @@ struct JobserverState {
   // to return a slot. The last active job keeps the inherited reservation.
   std::mutex slots_mu;
   bool reserved = false;
-  std::vector<int> borrowed;
+  std::vector<std::pair<int, char>> borrowed;
 #if defined(__linux__)
   std::atomic<int> wakeup_fd{-1};
   bool initialized = false;
@@ -146,41 +150,101 @@ int OpenKatiJobserver() {
   if (fifo == nullptr || *fifo == '\0')
     return -1;
 
-  // Check the opened object, not just its path. Nonblocking open also avoids
-  // waiting on an invalid endpoint before its type can be checked.
+  // Check the opened object, not just its path. Keep this private descriptor
+  // nonblocking so another process winning a token cannot strand our reader.
   int fd = open(fifo, O_RDWR | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0)
     return -1;
   struct stat st;
-  if (fstat(fd, &st) < 0 || !S_ISFIFO(st.st_mode) ||
-      fcntl(fd, F_SETFL, 0) < 0) {
+  if (fstat(fd, &st) < 0 || !S_ISFIFO(st.st_mode)) {
     close(fd);
     return -1;
   }
   return fd;
 }
 
-int TryAcquireReservedKatiJobToken() {
+bool HasInheritedSlot() {
   const char* reserved = getenv("KATI_JOBSERVER_RESERVED");
-  if (!reserved || strcmp(reserved, "1") != 0)
-    return -1;
-  auto& state = SessionService<JobserverState>();
-  std::lock_guard<std::mutex> lock(state.slots_mu);
-  if (state.reserved)
-    return -1;
-  state.reserved = true;
-  return kReservedKatiJobToken;
+  return reserved && !strcmp(reserved, "1");
 }
 
-void ReturnToken(int fd) {
-  const char token = 'x';
+bool TryReserveSlot(JobserverState& state) {
+  std::lock_guard<std::mutex> lock(state.slots_mu);
+  if (state.reserved)
+    return false;
+  state.reserved = true;
+  return true;
+}
+
+void ReturnToken(int fd, char token = 'x') {
   if (HANDLE_EINTR(write(fd, &token, 1)) != 1)
     LOG("failed to return jobserver token");
 }
 
 }  // namespace
 
+// GNU Make grants one implicit slot to a recursive command. Reopen a
+// validated Linux pipe through procfs so O_NONBLOCK never changes the
+// parent's file description. Retain its original descriptors for submakes.
+void ConfigureDirectJobserver() {
+  auto& flags = g_flags;
+  auto& auth = flags.jobserver_auth;
+  if (auth.empty())
+    return;
+  const char* prior = getenv("KATI_JOBSERVER_FIFO");
+  if (flags.num_jobs_specified) {
+    auth.clear();
+    return;
+  }
+  std::string path = flags.ninja_jobserver_fifo;
+  if (path.empty()) {
+    int rd = -1, wr = -1;
+    const char* end = auth.data() + auth.size();
+    const auto left = std::from_chars(auth.data(), end, rd);
+    if (left.ec == std::errc{} && left.ptr < end && *left.ptr == ',') {
+      const auto right = std::from_chars(left.ptr + 1, end, wr);
+      struct stat a, b;
+      if (right.ec == std::errc{} && right.ptr == end && rd >= 3 && wr >= 3 &&
+          fstat(rd, &a) == 0 && fstat(wr, &b) == 0 && S_ISFIFO(a.st_mode) &&
+          a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
+          (fcntl(rd, F_GETFL) & O_ACCMODE) == O_RDONLY &&
+          (fcntl(wr, F_GETFL) & O_ACCMODE) == O_WRONLY) {
+        path = "/proc/self/fd/" + std::to_string(rd);
+        flags.jobserver_read = rd;
+        flags.jobserver_write = wr;
+      }
+    }
+  }
+  if (prior && *prior && path != prior && !HasPrefix(prior, "/proc/self/fd/")) {
+    // A Ninja child may already have a private recursive reservation.
+    auth.clear();
+    flags.jobserver_read = flags.jobserver_write = -1;
+    return;
+  }
+  struct stat st;
+  if (path.empty() || stat(path.c_str(), &st) || !S_ISFIFO(st.st_mode) ||
+      setenv("KATI_JOBSERVER_FIFO", path.c_str(), 1) ||
+      !IsKatiJobserverAvailable()) {
+    WARN(
+        "omktr: jobserver unavailable, using -j1. Prefix recursive recipes "
+        "with '+'.");
+    flags.num_jobs = 1;
+    flags.jobserver_read = flags.jobserver_write = -1;
+    auth.clear();
+    unsetenv("KATI_JOBSERVER_FIFO");
+    return;
+  }
+  if (!getenv("KATI_JOBSERVER_RESERVED") &&
+      setenv("KATI_JOBSERVER_RESERVED", "1", 1))
+    PERROR("reserve inherited jobserver slot");
+}
+
 JobserverOwner::~JobserverOwner() {
+  if (pipe_[0] >= 0) {
+    close(pipe_[0]);
+    close(pipe_[1]);
+    unsetenv("KATI_JOBSERVER_FIFO");
+  }
   if (deferred_) {
     auto& admission = SessionService<ProcessAdmission>();
     std::lock_guard<std::mutex> lock(admission.mutex);
@@ -216,6 +280,40 @@ bool JobserverOwner::Start() {
   unsigned long count = jobs ? strtoul(jobs, &end, 10) : 0;
   if (!jobs || !*jobs || *end || errno || !count || *jobs == '-')
     count = 1;
+  if (g_flags.pipe_jobserver) {
+    if (pipe2(pipe_, O_CLOEXEC | O_NONBLOCK) != 0)
+      PERROR("create jobserver pipe");
+    for (int& fd : pipe_) {
+      if (fd < 3) {
+        int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (moved < 0)
+          PERROR("relocate jobserver pipe");
+        close(fd);
+        fd = moved;
+      }
+    }
+    const std::string tokens(1024, '+');
+    for (unsigned long left = count - 1; left;) {
+      const ssize_t n =
+          HANDLE_EINTR(write(pipe_[1], tokens.data(),
+                             std::min<unsigned long>(left, tokens.size())));
+      if (n <= 0)
+        PERROR("fill jobserver pipe");
+      left -= n;
+    }
+    for (int fd : pipe_)
+      if (fcntl(fd, F_SETFL, 0))
+        PERROR("restore blocking pipe");
+    g_flags.jobserver_read = pipe_[0];
+    g_flags.jobserver_write = pipe_[1];
+    g_flags.jobserver_auth =
+        std::to_string(pipe_[0]) + "," + std::to_string(pipe_[1]);
+    const auto path = "/proc/self/fd/" + std::to_string(pipe_[0]);
+    if (setenv("KATI_JOBSERVER_FIFO", path.c_str(), 1))
+      PERROR("export jobserver pipe");
+    ScopedFd check(OpenKatiJobserver());
+    return check.get() >= 0;
+  }
   const char* temp = getenv("TMPDIR");
   std::string base = temp && *temp ? temp : "/tmp";
   if (base.front() != '/') {
@@ -247,8 +345,7 @@ bool JobserverOwner::Start() {
   const std::string tokens(1024, 'x');
   // A wrapper can pass a borrowed slot without passing its FIFO. Include
   // that slot in the budget rather than creating an extra one.
-  const char* reserved = getenv("KATI_JOBSERVER_RESERVED");
-  unsigned long available = reserved && !strcmp(reserved, "1") ? 1 : 0;
+  unsigned long available = HasInheritedSlot() ? 1 : 0;
   while (available < count) {
     const ssize_t n = HANDLE_EINTR(
         write(fifo_fd_, tokens.data(),
@@ -307,10 +404,12 @@ ScopedFd LockSiblingOutput(const std::string& output, int level) {
   return ScopedFd(-1);
 }
 
-int AcquireKatiJobToken() {
-  const int reserved = TryAcquireReservedKatiJobToken();
-  if (reserved == kReservedKatiJobToken)
-    return reserved;
+int AcquireKatiJobToken(bool borrow) {
+  const bool has_slot = HasInheritedSlot();
+  if (has_slot && TryReserveSlot(SessionService<JobserverState>()))
+    return kReservedKatiJobToken;
+  if (!borrow)
+    return -1;
 
   const char* fifo = getenv("KATI_JOBSERVER_FIFO");
   if (fifo == nullptr || *fifo == '\0')
@@ -328,25 +427,36 @@ int AcquireKatiJobToken() {
       LOG("jobserver unavailable: %s", fifo);
       return -1;
     }
-    if (fcntl(connection.fd, F_SETFL, O_NONBLOCK) < 0)
-      PERROR("fcntl(O_NONBLOCK) failed");
   }
 
-  const char* inherited = getenv("KATI_JOBSERVER_RESERVED");
-  const int wakeup_fd = inherited && strcmp(inherited, "1") == 0
-                            ? ReservedKatiWakeupFd(state)
-                            : -1;
   char token;
   while (true) {
     if (GetBuildSignal() != 0)
       return -1;
-    // A previously busy inherited slot can become free while this thread
-    // waits for FIFO capacity owned by another process.
-    if (TryAcquireReservedKatiJobToken() == kReservedKatiJobToken)
+    const ssize_t n = HANDLE_EINTR(read(connection.fd, &token, 1));
+    if (n == 1) {
+      if (!has_slot)
+        return connection.fd;
+      std::lock_guard<std::mutex> lock(state.slots_mu);
+      if (state.reserved) {
+        state.borrowed.emplace_back(connection.fd, token);
+      } else {
+        // The reservation became free while acquiring a token.
+        state.reserved = true;
+        ReturnToken(connection.fd, token);
+      }
+      return kReservedKatiJobToken;
+    }
+    if (n == 0 || errno != EAGAIN)
+      break;
+    // Publish the wakeup descriptor before rechecking the inherited slot.
+    // A release either precedes this check or wakes the blocked reader.
+    const int wakeup_fd = has_slot ? ReservedKatiWakeupFd(state) : -1;
+    if (has_slot && TryReserveSlot(state))
       return kReservedKatiJobToken;
     struct pollfd ready[2] = {{connection.fd, POLLIN, 0},
                               {wakeup_fd, POLLIN, 0}};
-    int available = poll(ready, wakeup_fd >= 0 ? 2 : 1, 100);
+    const int available = poll(ready, wakeup_fd >= 0 ? 2 : 1, 100);
     if (available == 0 || (available < 0 && errno == EINTR))
       continue;
     if (available < 0)
@@ -354,26 +464,7 @@ int AcquireKatiJobToken() {
     if (wakeup_fd >= 0 && (ready[1].revents & POLLIN)) {
       uint64_t notifications;
       HANDLE_EINTR(read(wakeup_fd, &notifications, sizeof(notifications)));
-      continue;
     }
-    ssize_t n = HANDLE_EINTR(read(connection.fd, &token, 1));
-    if (n == 1) {
-      if (!inherited || strcmp(inherited, "1") != 0)
-        return connection.fd;
-      std::lock_guard<std::mutex> lock(state.slots_mu);
-      if (state.reserved) {
-        state.borrowed.push_back(connection.fd);
-      } else {
-        // The reservation became free between the poll and the read.
-        state.reserved = true;
-        ReturnToken(connection.fd);
-      }
-      return kReservedKatiJobToken;
-    }
-    if (n == 0)
-      break;
-    if (n < 0 && errno != EAGAIN)
-      break;
   }
 
   // Active jobs may still need this connection to return their tokens.
@@ -381,6 +472,7 @@ int AcquireKatiJobToken() {
 }
 
 void ReleaseKatiJobToken(int fd) {
+  char token = 'x';
   if (fd == kReservedKatiJobToken) {
     auto& state = SessionService<JobserverState>();
     std::lock_guard<std::mutex> lock(state.slots_mu);
@@ -389,11 +481,11 @@ void ReleaseKatiJobToken(int fd) {
       WakeReservedKatiWaiters();
       return;
     }
-    fd = state.borrowed.back();
+    std::tie(fd, token) = state.borrowed.back();
     state.borrowed.pop_back();
   }
   if (fd >= 0)
-    ReturnToken(fd);
+    ReturnToken(fd, token);
 }
 
 RecipeAdmission::RecipeAdmission(bool acquire, bool adopt) {
@@ -529,7 +621,7 @@ int AcquireNinjaLoadSlot() {
 
 JobLease::JobLease(bool acquire) {
   COLLECT_STATS("jobserver acquisition");
-  token_ = acquire ? AcquireKatiJobToken() : TryAcquireReservedKatiJobToken();
+  token_ = AcquireKatiJobToken(acquire);
 }
 
 JobLease::~JobLease() {

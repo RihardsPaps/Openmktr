@@ -3579,8 +3579,8 @@ void GenerationTransaction::Commit() {
   if (g_flags.pinned_recipe_dispatch)
     CheckManagedAliases(artifacts);
   constexpr size_t required = 4;
-  std::vector<size_t> sync;
-  sync.reserve(std::size(kBundleNames));
+  std::vector<std::string> sync;
+  sync.reserve(std::size(kBundleNames) + 2);
   for (size_t i = 0; i < artifacts.size(); ++i) {
     const auto path = directory_ + "/" + artifacts[i];
     if (!fs::exists(path)) {
@@ -3603,25 +3603,7 @@ void GenerationTransaction::Commit() {
     if (i >= std::size(kBundleNames))
       SyncFile(path);
     else
-      sync.push_back(i);
-  }
-  // Include the native launcher metadata and optional bundle files in the
-  // graph's bounded sync pass. A serial fsync before this batch stalls every
-  // fresh conversion. Keep the manifest and publication barriers after it.
-  int errors[std::size(kBundleNames)] = {};
-  VisitFileBatches(sync.size(), 1,
-                   std::clamp(g_flags.num_jobs, 1, int(required)),
-                   [&](size_t begin, size_t end) {
-                     for (size_t i = begin; i < end; ++i)
-                       errors[sync[i]] =
-                           SyncFileError(directory_ + "/" + artifacts[sync[i]]);
-                   });
-  for (size_t i : sync) {
-    if (errors[i]) {
-      errno = errors[i];
-      PERROR("sync generation artifact %s/%s", directory_.c_str(),
-             artifacts[i].c_str());
-    }
+      sync.push_back(path);
   }
   if (streamed) {
     for (const auto& entry : streamed->entries) {
@@ -3637,15 +3619,29 @@ void GenerationTransaction::Commit() {
       AppendGraphString(identity, &manifest);
     }
   }
-  // The stamp records the proof identity and its reader must see a missing or
-  // corrupt proof to force evaluation. Sync it without making it a generation
-  // manifest prerequisite that would hide the stamp from that reader.
+  // This generation is still private. Flush the manifest and optional proof
+  // with the other payloads so the first build avoids separate serial waits.
+  // All file barriers must succeed before directory sync and activation.
   const std::string vpath_proof =
       directory_ + "/.kati_stamp" + Suffix() + ".vpath";
   if (fs::exists(vpath_proof))
-    SyncFile(vpath_proof);
-  if (!WriteGraphCache(directory_ + "/manifest", manifest))
+    sync.push_back(vpath_proof);
+  sync.push_back(directory_ + "/manifest");
+  if (!WriteGraphCache(sync.back(), manifest))
     ERROR("write generation manifest");
+  std::vector<int> errors(sync.size());
+  VisitFileBatches(sync.size(), 1,
+                   std::clamp(g_flags.num_jobs, 1, int(required)),
+                   [&](size_t begin, size_t end) {
+                     for (size_t i = begin; i < end; ++i)
+                       errors[i] = SyncFileError(sync[i]);
+                   });
+  for (size_t i = 0; i < sync.size(); ++i) {
+    if (errors[i]) {
+      errno = errors[i];
+      PERROR("sync generation artifact %s", sync[i].c_str());
+    }
+  }
   if (require_recipe_authority) {
     // Check the exact bounded loader representation before activating this
     // generation. A refusal leaves the previously published selection intact.
@@ -3669,7 +3665,6 @@ void GenerationTransaction::Commit() {
       RecordStatCounter("emission.shards.owned_publication_checks");
     }
   }
-  SyncFile(directory_ + "/manifest");
   SyncDirectory(directory_);
   // Migration: install a complete legacy snapshot behind the pointer before
   // replacing any old entry point. A crash midway still resolves old contents.

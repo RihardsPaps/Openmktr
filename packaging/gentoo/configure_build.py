@@ -16,7 +16,7 @@ def flags(*names, required=()):
 
 def main():
     compile_flags = flags('CPPFLAGS', 'CXXFLAGS', required=(
-        '-std=c++17', '-DNOLOG', '-Wall', '-Wextra', '-stdlib=libc++',
+        '-std=c++17', '-DNOLOG', '-DOMKTR_PORTAGE', '-Wall', '-Wextra', '-stdlib=libc++',
         '-pthread', '-ffunction-sections', '-fdata-sections',
         '-DOMKTR_NINJA_EXECUTABLE="/usr/bin/ninja-reference"'))
     # Small native tests link only a subset of the runtime. Keep the portable

@@ -1,6 +1,6 @@
 # Experimental deferred recipe preparation reuse
 
-`--recipe_preparation=off|shadow|reuse` defaults to `off`, independently of the
+`--internal-recipe-preparation=off|shadow|reuse` defaults to `off`, independently of the
 graph optimization profile and the emission experiment. It has explicit
 recursive transport, disable control, and graph identity. Direct/bootstrap
 execution stays on the ordinary constructor. The experiment does not skip
@@ -70,7 +70,7 @@ unchanged; there is no compressed or DAG cache format in this change.
 
 All counters use the `recipe_preparation.` prefix in `stats_json.counters`.
 Timings use the same prefix in `stats_json.phases`, are aggregate seconds, and
-read the clock only when `--stats_json` is enabled. Use identical statistics,
+read the clock only when `--stats-json` is enabled. Use identical statistics,
 feature, and build arguments during cache stabilization and the graph-change
 invocation; otherwise evaluation cache identity can differ.
 

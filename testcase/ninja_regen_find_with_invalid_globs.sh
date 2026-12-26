@@ -16,7 +16,7 @@ touch .gemini
 touch .repo
 
 if echo "${mk}" | grep -E '(ckati|omktr)' > /dev/null; then
-  mk="${mk} --use_find_emulator"
+  mk="${mk} --use-find-emulator"
 fi
 
 cat <<EOF > Makefile

@@ -59,8 +59,8 @@ class Adapters(unittest.TestCase):
     def test_default_command_and_baseline(self):
         state = self.adapter.prepare("candidate", 8)
         candidate = self.adapter.commands(state, "candidate", 8, "clean")[0]
-        self.assertEqual(candidate[:3], ["/tools/omktr", "build", "-j8"])
-        self.assertNotIn("--use_ninja_phony_output", candidate)
+        self.assertEqual(candidate[:3], ["/tools/omktr", "--ninja", "-j8"])
+        self.assertNotIn("--use-ninja-phony-output", candidate)
         baseline = self.adapter.prepare("baseline", 8)
         command = self.adapter.commands(baseline, "baseline", 8, "clean")[0]
         self.assertEqual(command[:2], ["/tools/gmake", "-j8"])
@@ -346,7 +346,7 @@ class Adapters(unittest.TestCase):
         self.assertIn("bootstrap", bootstrap)
         self.assertIn("ALL_LANGS=en-US de", bootstrap)
         final = next(commands)
-        self.assertEqual(final[:3], ["/tools/omktr", "build", "-j24"])
+        self.assertEqual(final[:3], ["/tools/omktr", "--ninja", "-j24"])
         self.assertEqual(final[-1], "build")
         with self.assertRaises(StopIteration):
             next(commands)
@@ -375,7 +375,7 @@ class Adapters(unittest.TestCase):
                          env=adapter.environment(), variant=variant, jobs=24,
                          all_langs="en-US de", pending=[["pending-preparation"]])
             commands[variant] = adapter.commands(state, variant, 24, "recursive")
-            prefix = [tool] if variant == "baseline" else [tool, "build"]
+            prefix = [tool] if variant == "baseline" else [tool, "--ninja"]
             self.assertEqual(commands[variant], [["pending-preparation"],
                              [*prefix, "-j24", "-rs", "-f", str(build / "Makefile"),
                               "MAKE=" + tool, "ALL_LANGS=en-US de", "build"]])

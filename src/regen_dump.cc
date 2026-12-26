@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Identify the private stamp reader with the unified option spelling.
 // Decode KAT7, KAT8 and KAT9 stamps with shell environments and validation
 // plans. Own invocation state and publish coherent generations with typed
 // freshness. Changed by the Openmktr fork, maintained by Rihards Paps and
@@ -67,10 +68,10 @@ int stamp_dump_main(int argc, char* argv[]) {
   bool dump_finds = false;
 
   if (argc <= 2) {
-    fprintf(
-        stderr,
-        "Usage: omktr --dump_stamp_tool [--env] [--files] [--globs] [--cmds] "
-        "[--finds] <stamp>\n");
+    fprintf(stderr,
+            "Usage: omktr --internal-dump-stamp [--env] [--files] [--globs] "
+            "[--cmds] "
+            "[--finds] <stamp>\n");
     return 1;
   }
 

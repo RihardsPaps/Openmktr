@@ -8,54 +8,73 @@ command lines, paths, environment overrides and build logs.
 
 ## Install and identify
 
-Choose the Linux x86_64 static archive for a binary with no runtime ELF
-interpreter or shared library dependencies. The musl archive lists its loader
-and libraries in `runtime-dependencies.txt`. Check the archive digest against
-the release's `SHA256SUMS` before unpacking it. From the extracted directory run
+Choose the Linux x86_64 static archive for a self-contained binary. The musl
+archive lists its loader and libraries in `runtime-dependencies.txt`. Check the
+digest against `SHA256SUMS` before unpacking. From the extracted directory,
+run `./bin/omktr --version-json` to check the product and revision.
+For a trial without installation, run `export PATH="$PWD/bin:$PATH"` before
+changing directories.
 
-```sh
-sh install.sh "$HOME/.local"
-"$HOME/.local/bin/omktr" --version-json
-```
+For a local install, run `sh install.sh "$HOME/.local"` and add
+`$HOME/.local/bin` to `PATH`. Use the [versioned installer](switching.md#upgrade-and-roll-back-a-verified-archive)
+from the first install if you need rollback. Both installers refuse conflicting
+commands and keep notices in `share/openmktr`. The amd64 Debian package
+puts notices in `/usr/share/doc/openmktr`. All three install `omktr` as the
+only public build command. The Python helpers live under `libexec/openmktr`.
+The system `make` and `gmake` remain untouched.
 
-The installer leaves existing commands alone and refuses a conflicting prefix.
-Keep the notice files in `share/openmktr`. Add the prefix's `bin` to `PATH`.
 Direct builds need the project's shell and tools. Managed builds also need
-Ninja 1.13.2 or newer. Python is optional for the native flags on this page.
-The separate comparison and persistent workspace helpers use Python.
+Ninja 1.13.2 or newer. The comparison and workspace helpers use Python.
+Use `--help` on the command you plan to run.
 
-`--version` retains the GNU Make compatibility banner for configure scripts.
-`--version-json` identifies Openmktr and its revision independently.
-Use `omktr --help` or `omktr build --help` for the common options.
+## Check a build mode
+
+Run `omktr --check-compat all` with the goals, variables and flags you intend
+to use. The report shows one example of each problem and counts repeats.
+Add `--json` to see every affected target and its reason code.
+
+| JSON `recommendation` | Exit | Next step |
+| --- | --- | --- |
+| `either` | 0 | No known blocker. Try Direct first and measure Ninja for repeated builds. |
+| `direct` | 0 | Use Direct. Check `findings` for recipe-time `$(eval)`, intermediate cleanup, shuffle, pipe jobservers, `-q` or `-t`. |
+| `incomplete` | 2 | Supply missing inputs or rules and rerun the check. |
+
+The check walks the resolved graph without running recipes, including
+producers of missing Makefiles. Required Makefiles must already exist.
+A fatal input or parse error can stop the check before JSON is available.
+Child builds and dynamic recipe expansions remain unverified.
+
+Use `--strict-compat` **during a build** to reject recognized incompatibilities
+in the chosen mode. The flag propagates to recursive Openmktr calls. An error can
+leave earlier work in place. Openmktr never retries under another engine.
+Use `--features-json` for a list of capabilities independent of any project.
+Its `compatibility_limits` object describes known differences by mode.
 
 ## Start with the target list
 
-```sh
-omktr --targets
-omktr --targets --json
-omktr -- build
-omktr build -j4 all
-```
+| Command | Result |
+| --- | --- |
+| `omktr --targets` | Explicit and phony goals from rules and existing includes. |
+| `omktr --describe` | All listed goals, with help text where available. |
+| `omktr --describe --public` | Only documented goals. |
 
-`--targets` and `--list` evaluate explicit rules, existing includes and phony
-declarations. JSON schema 1 includes names, locations, default and phony flags,
-normal prerequisites and order-only prerequisites. Pattern expansions and
-remaking generated includes are outside the list. A top-level `build` selects
-the Ninja frontend. Use `-- build` for a literal goal. A recursive
-`$(MAKE) build` selects the goal, while `$(MAKE) build -C subdir all`
-selects managed Ninja in that directory.
+Write a `##` comment immediately before the rule or after its header.
+Target listing skips pattern expansions and never remakes generated includes.
+Add `--json` for schema 1 with locations,
+default and phony flags, normal prerequisites and order-only prerequisites.
+Evaluation messages and directory banners go to stderr.
 
-Use `--describe` for short help. Put a `##` comment immediately before a
-rule or after its header. `--describe --public` lists documented targets,
-including targets from parsed includes. For machine input prefer `--json`.
-Evaluation messages and directory banners go to stderr while listing.
+### Shell completion
 
-For fish, save `omktr --completion=fish` output to
-`~/.config/fish/completions/omktr.fish`. For zsh, save
-`omktr --completion=zsh` output to an `_omktr` file in `fpath` before
-running `compinit`. Completion invokes `omktr --complete`. It scans simple
-literal labels in the first local Makefile up to 4 MiB, ignores symlinks and
-never evaluates Make code. Included and computed labels require `--targets`.
+| Shell | Generate with | Save the output to |
+| --- | --- | --- |
+| Fish | `omktr --completion=fish` | `~/.config/fish/completions/omktr.fish` |
+| Zsh | `omktr --completion=zsh` | `_omktr` in a directory on `fpath` before `compinit` |
+
+Completion offers `build` when the Makefile declares that goal. It uses `--complete` to
+scan literal labels in the first local Makefile up to 4 MiB. It skips
+symlinks and never evaluates Make code. Use `--targets` for included and
+computed labels.
 
 ## Resolve hidden inputs and grouped outputs
 
@@ -79,63 +98,95 @@ Additional ordinary peer prerequisites order that writer without changing
 the trigger's automatic variables. Keep `.WAIT` and secondary expansion on
 the shared rule. Grouped double-colon rules are unsupported.
 
-`--strict-compat` checks recognized gaps as the graph is built. The
-`compatibility_limits` object in `--features-json` describes affected
-modes with its own version. Both modes reject conflicting lifetime
-declarations. When Ninja cannot preserve temporary intermediates or
-recipe-time `$(eval)`, use Direct. A failure in evaluation or in a recursive
-child cannot undo parse-time effects or work already done by its parent.
+Both modes reject conflicting lifetime declarations. Use Direct for automatic
+intermediate deletion or recipe-time `$(eval)`. To retain intermediate
+files, use `.NOTINTERMEDIATE:` for all files or list specific filenames or
+patterns as prerequisites.
 
 ## Explain and measure
 
 ```sh
-omktr --explain main.o
-omktr build --explain --json all
-omktr build --profile all
-omktr --profile --stats_json=timings.jsonl --stat_logs=off all
+omktr --why main.o
+omktr --ninja --why --json all
+omktr --ninja --profile all
+omktr --profile --stats-json=timings.jsonl --stat-logs=off all
 ```
 
-Use the same options and goals as the ordinary invocation. Explanation uses
-Make freshness and runs no build recipes. The managed form checks the
-regeneration stamp in `.openmktr`. When the recorded graph is current, it also
-reports Ninja's own `-n -d explain` output. A stale or absent graph must be
-built normally before Ninja's decisions can be inspected. The JSON result
-includes `jobs`, `regeneration_required` (null in Direct mode), `ninja` output
-and `targets`. Each target lists the rule location, decision, expanded commands
-and outdated prerequisites. Makefile messages go to stderr for machine output.
+Use the same goals, variable assignments and graph directory as the build.
+`--why` reports Make freshness without running recipes,
+including `+` lines and submakes. It leaves graph files unchanged. Build any
+required generated Makefiles first. Omit `-n`, `-q` and `-t` when explaining.
+
+For managed builds it checks the regeneration stamp. For standalone graphs
+add `--why` to your generation command. When the graph is current,
+the report includes Ninja's `-n -d explain` output. Ninja can rebuild due
+to command changes, dependency logs or missing depfiles even when Make
+timestamps are current.
+
+The JSON result includes `jobs`, `regeneration_required` (null in Direct),
+`ninja` output and `targets`. Each target includes the rule location, expanded
+commands, outdated prerequisites, a stable `reason_code` and a shortest
+`cause_path` up to 32 targets with a truncation flag. Makefile messages
+go to stderr. For live decisions use `--trace` or `--debug=b`. Direct shows
+the target, location, recursive level and freshness. Managed builds use
+Ninja's scheduler explanation.
 
 `--profile` prints measured phase times in milliseconds to stderr, including
 graph validation and Ninja execution in managed mode. Totals include nested
-phases. Adding them would double-count time. The existing `--stats_json`
+phases. Adding them would double-count time. The existing `--stats-json`
 option records detailed per-process timings for further analysis.
 
-`--why` is an alias for `--explain`. Use an explicit goal to keep unrelated
-recipes out of the query. JSON includes a stable `reason_code`, a shortest
-`cause_path` up to 32 targets and a truncation flag. Missing or stale Ninja
-state is reported separately from Make's decision. For a live run use
-`--trace` or `--debug=b`. Direct prints the target, location, recursive level
-and freshness decision. Managed builds use Ninja's scheduler explanation.
-For timing and overlap see [build timelines](timeline.md).
+For timing and overlap, use [`--timeline=PATH`](timeline.md).
 
-Direct follows Make timestamps by default. `omktr --track-commands app`
-also compares the expanded compiler command, shell, directory, recipe
-environment, include search environment and output stamp with the last
-successful invocation. Its first use can rebuild current outputs. It stores
-receipts in `.openmktr/direct-commands`. This option expands recipes even
-on a timestamp hit. Declare compiler binaries or response files as normal
-prerequisites to track changes to their contents. A command string alone
-cannot identify an in-place toolchain upgrade.
+## Track compiler commands
 
-The automatic job count respects CPU affinity and visible Linux cgroup CPU
-quotas. A fractional quota rounds up to a whole job, with a minimum of one.
-Explicit `-jN` or `--jobs=N` wins, then inherited Make job counts, then
-`KATI_JOBS`. An inherited FIFO jobserver still controls shared admission.
+Openmktr automatically checks recognized compiler and linker commands on
+eligible targets. It compares the expanded commands, shell, working directory,
+recipe exports, selected compiler search paths and output identity with the
+last successful invocation. Staging paths in `PREFIX`, `prefix` and `DESTDIR`
+can change without recompiling a literal compiler recipe. A change to the
+expanded arguments, such as `-I$(PREFIX)/include`, still triggers a rebuild.
+Other recipe steps that can consume those exports keep the full check.
+
+Openmktr reads recognized compiler depfiles. When a literal single-source
+C or C++ `-c` command writes the named target and supplies no dependency
+options, Openmktr can add `-MMD -MF` during execution. This collects nested
+user headers in the same compile. Direct builds keep the input names and an
+identity digest in one per-output record. They discard the temporary depfile
+even if compilation fails. A missing or invalid record triggers verification
+by rebuilding. Neither `-n` nor `-q` runs a dependency scan. Explicit
+dependency options, response files and wrappers bypass automatic collection.
+A newly added header that shadows an existing include, or a change in a
+system header excluded by `-MMD`, can still require a clean rebuild.
+
+The check skips recipes whose Make expansions could have side effects.
+Declare generated headers, response files and compiler binaries as normal
+prerequisites when changes to them must force a rebuild. A command string
+alone cannot identify an in-place toolchain upgrade. Ninja maintains its own
+command and dependency records.
+
+### Manage local records
+
+```sh
+omktr --cache-info
+omktr --no-cache app
+omktr --cache-clear
+```
+
+Use `-C DIR` to select the project. The two maintenance operations work
+without a Makefile. They cover native no-op and compiler records, leaving
+the outputs, exported graphs and managed Ninja state intact. Clearing the
+records can cause compiler outputs to be verified by rebuilding them on the
+next run. `--no-cache` bypasses the native graph and compiler records for
+that run. For Ninja it forces graph conversion and preserves Ninja's own
+incremental checks. Use `-B` to request a rebuild.
+See [eligibility and invalidation](recursive-cache.md).
 
 ## Export compiler arguments
 
 ```sh
 omktr --compdb all
-omktr build --compdb=out/compile_commands.json main.o
+omktr --ninja --compdb=out/compile_commands.json main.o
 omktr --compdb=- main.o
 ```
 
@@ -166,7 +217,8 @@ or switching flag variants. `tests/build_reliability.py` checks an intentional
 diagnostic and its resolution using a generated include, a sysroot, a flag
 change and a relocated tree when clangd is installed.
 
-An editor can also query the Direct target section with
+For editors that parse Make's target database, use `-p` (`--print-data-base`)
+in Direct. One example is
 `omktr --print-data-base --no-builtin-variables --no-builtin-rules --question`.
 This exposes a `# Files` section for target discovery. The command can exit
 1 when rebuilding is needed. It implements a subset of GNU Make's database.
@@ -182,12 +234,20 @@ main.o: main.c
 ```
 
 Build the object once to produce the depfile. Run `omktr --check-deps main.o`
-or `omktr build --check-deps --json main.o`. If `main.c` includes `config.h`
+or `omktr --ninja --check-deps --json main.o`. If `main.c` includes `config.h`
 and Make lacks a normal dependency path, the audit names that header and
 suggests `-include main.d`. Add the directive after the default goal, rerun
-the audit, then edit the header and check the rebuild. An order-only edge
-does not propagate header freshness. Enabling Ninja depfile handling can
-cover a Ninja build while Direct and GNU Make still need the Makefile edge.
+the audit, then edit the header and check the rebuild. An order-only edge does not
+propagate header freshness. Automatic tracking can catch edits to previously
+observed inputs. An explicit Makefile dependency also orders generated inputs
+on the first build and works with other Make implementations.
+
+For Ninja, explicit `.KATI_DEPFILE` metadata takes precedence. If a project
+already uses `-MD` or `-MMD` with a recognized `-o`, Ninja consumes a copy of
+the depfile and the original remains available to Makefile includes. Otherwise,
+the same [automatic header collection](#track-compiler-commands) applies to
+eligible single-command rules. Ninja consumes the result in its dependency
+log. Use explicit metadata for ambiguous commands.
 
 The checker reads existing literal compiler depfiles and explicit
 `.KATI_DEPFILE` metadata. It compares matching outputs against normal paths
@@ -208,7 +268,7 @@ both first-build ordering and freshness.
 
 ```sh
 omktr --check-deps --strict-coverage --fresh-scan all
-omktr build --check-deps --json --ninja-missingdeps all
+omktr --ninja --check-deps --json --ninja-missingdeps all
 ```
 
 `--fresh-scan` runs the installed `clang` or `clang++` preprocessor with
@@ -222,48 +282,14 @@ when there is no confirmed missing edge. Confirmed missing edges return 1.
 
 ## Compare using an external GNU Make
 
-Use Python 3.11 or newer with GNU Make installed **only in a comparison
-environment**, alongside Ninja, Clang and the project's tools. Run from
-outside a pristine source tree with a new evidence directory.
-
-```sh
-omktr --compare --make gmake --source ./project --target all \
-  --artifact 'obj/*.o' --artifact app --touch include/config.h \
-  --jobs 4 --output ./comparison
-```
-
-Use deterministic outputs. Repeat `--target`, `--artifact` and `--touch` as
-needed. Omit `--touch` to check quiet rebuilds. The helper copies the tree
-for GNU Make, Direct, managed Ninja and standalone Ninja, then compares them
-against a fresh GNU build. It checks the original source hashes and retains
-commands, logs and results in `report.json` and `commands.json`. Copies do
-not sandbox external writes by recipes. Directory and external symlinks are
-rejected in this mode. Inspect `report.json` for missed or unnecessary rebuilds,
-changed bytes and failures. Exit 1 indicates a correctness difference,
-2 a harness error and 3 excess work alone. A shared stale result may require
-a real content mutation. Try `--replace PATH OLD NEW`, `--write PATH TEXT`
-or `--delete PATH` with `--expect-rebuild PATH` for each expected output.
-Every `--artifact` pattern must match. For optional files use
-`--optional-artifact`. The [switching guide](switching.md) explains timing
-runs, evidence bundles, parallel validation and rollback. Use
-`--manifest PATH` for more complex sequences. See
-`validation/incremental/README.md` in the source distribution.
+Follow the [five-minute trial](switching.md#a-five-minute-trial) to check
+clean builds, a real edit and quiet repeats in disposable copies. Run
+`omktr --compare --help` for the full option list. GNU Make is only needed
+in the external comparison environment.
 
 ## Migration cautions
 
-**`-i` now executes recipes and ignores errors.** Switch old preview scripts
-to `-n` before upgrading. `-B` forces recipes even for existing outputs.
-`-rR` disables built-in rules and default compiler variables. `-Otarget`,
-`-Oline`, `--file`, `--makefile` and `--directory` are accepted. See [Makefile evaluation](make-semantics.md)
-for recipe prefixes, command-line evaluation and include processing.
-
-Direct `-n` can execute recursive commands and `+` recipes. Managed `build -n`
-shows a Ninja preview and skips them. Both paths may run Make functions.
-Direct `-q` returns 0 for current targets, 1 for pending work and 2 on
-errors. A phony goal with a recipe usually has work. A phony alias with
-only current prerequisites does not. Literal submakes can propagate a
-child's query status. Compound shell commands are reported as pending
-without running them. Managed `-q` and `-t` exit with 2 and print a Direct command.
-`-W FILE` forces consumers of a virtually new file. `-o FILE` suppresses
-its producer and ignores its timestamp. Regenerate standalone graphs
-without those switches to restore normal behavior.
+**`-i` executes recipes and ignores errors.** Change older preview scripts to
+`-n`. Direct previews can still run recursive and `+` lines. Managed previews
+skip those lines. Both paths may run Make functions. See [ordering and status](make-semantics.md#ordering-and-status)
+for exit codes, timestamps and inherited options.

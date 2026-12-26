@@ -47,7 +47,7 @@ grep -q '42' "$tmp/preprocessed" || exit 1
 
 rm -f "$tmp/copied" "$tmp/pattern.out" "$tmp/copied-header" \
   "$tmp/preprocessed"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 all >/dev/null)
 [ "$(cat "$tmp/copied")" = global ] || exit 1
 [ "$(cat "$tmp/pattern.out")" = pattern ] || exit 1

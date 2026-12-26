@@ -38,7 +38,7 @@ class GeneratedRecipeReads(unittest.TestCase):
 
             def build(word, expected):
                 makefile.write_text("WORD = " + word + "\n" + rule)
-                run = subprocess.run([str(BINARY), "build", "--adopt-current", "-j4", "all"],
+                run = subprocess.run([str(BINARY), "--ninja", "--adopt-current", "-j4", "all"],
                                      cwd=root, capture_output=True, text=True,
                                      timeout=20)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -65,7 +65,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 "assign:\n\t@$(eval target: FLAG := foo)true\n"
                 "change:\n\t@$(eval VALUE += b)true\n")
             result = subprocess.run(
-                [str(BINARY), "build", "--stats_json=stats", "-j4", "all"],
+                [str(BINARY), "--ninja", "--stats-json=stats", "-j4", "all"],
                 cwd=root, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual([(root / name).read_text()
@@ -86,7 +86,7 @@ class GeneratedRecipeReads(unittest.TestCase):
             config = root / "config.mk"
 
             def check(expected):
-                result = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                result = subprocess.run([str(BINARY), "--ninja", "-j4", "all"],
                                         cwd=root, capture_output=True,
                                         text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -95,7 +95,7 @@ class GeneratedRecipeReads(unittest.TestCase):
 
             config.write_text("export PUBLIC := one '$$'\n")
             check("one '$' 499")
-            shared = list((root / ".openmktr/.omktr-objects").glob("exports-*"))
+            shared = list((root / ".openmktr/ninja/.omktr-objects").glob("exports-*"))
             self.assertEqual(len(shared), 1)
             shared[0].unlink()
             (root / "left").unlink()
@@ -118,7 +118,7 @@ class GeneratedRecipeReads(unittest.TestCase):
             config.write_text("A := hi\nexport PUBLIC := one\n")
 
             def check(value, last):
-                result = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                result = subprocess.run([str(BINARY), "--ninja", "-j4", "all"],
                                         cwd=root, capture_output=True,
                                         text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -126,7 +126,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 self.assertEqual((root / "right").read_text(), value + "local")
 
             check("hione ", "399")
-            shared = list((root / ".openmktr").glob(".kati-runtime-exports-*"))
+            shared = list((root / ".openmktr/ninja").glob(".kati-runtime-exports-*"))
             self.assertTrue(shared)
             for table in shared:
                 table.unlink()
@@ -147,7 +147,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 "\t@printf '%s' \"$$PUBLIC\" >> $@\n")
             config = root / "settings.mk"
             config.write_text("A := hello\nexport PUBLIC := one\n")
-            command = [str(BINARY), "build", "-j4", "all"]
+            command = [str(BINARY), "--ninja", "-j4", "all"]
 
             def check(expected):
                 result = subprocess.run(command, cwd=root, capture_output=True,
@@ -157,7 +157,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                     self.assertEqual((root / name).read_text(), expected)
 
             check("hello 1one")
-            shared = list((root / ".openmktr").glob(".kati-runtime-locals-*"))
+            shared = list((root / ".openmktr/ninja").glob(".kati-runtime-locals-*"))
             self.assertEqual(len(shared), 1)
             shared[0].unlink()
             (root / "left").unlink()
@@ -173,9 +173,9 @@ class GeneratedRecipeReads(unittest.TestCase):
             (root / "Makefile").write_text(
                 "-include missing.d\nmissing.d: seed\n"
                 "\t$(if $(wildcard $@),touch $@)\nall: ; @:\n")
-            subprocess.run([str(BINARY), "build", "all"], cwd=root,
+            subprocess.run([str(BINARY), "--ninja", "all"], cwd=root,
                            capture_output=True, check=True, timeout=20)
-            cache = root / ".openmktr"
+            cache = root / ".openmktr/ninja"
             self.assertFalse(list(cache.glob(".kati_bootstrap-*")))
             self.assertFalse(list(cache.glob(".kati_runtime-[0-9]*")))
 
@@ -196,7 +196,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                     ".EXPORT_ALL_VARIABLES:\ninclude vars.mk\n"
                     "all: out\nout: seed\n"
                     "\t@$(shell :)printf '%s' \"$$FROM_FILE\" > $@\n")
-                command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                 for value in ("first", "second"):
                     (root / "vars.mk").write_text("FROM_FILE = " + value + "\n")
                     result = subprocess.run(command, cwd=root, capture_output=True,
@@ -211,9 +211,9 @@ class GeneratedRecipeReads(unittest.TestCase):
             (root / "Makefile").write_text(
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(shell cat seed)' > $@\n")
-            command = [str(BINARY), "build", *ALL_FEATURES, "all"]
+            command = [str(BINARY), "--ninja", *ALL_FEATURES, "all"]
             subprocess.run(command, cwd=root, check=True, capture_output=True, timeout=20)
-            manifests = list((root / ".openmktr").glob(".kati-runtime-inputs-*"))
+            manifests = list((root / ".openmktr/ninja").glob(".kati-runtime-inputs-*"))
             self.assertTrue(manifests)
             for manifest in manifests:
                 manifest.unlink()
@@ -230,7 +230,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(call $(selected))' > $@\n")
             for suffix, word in (("-one", "first"), ("-two", "second")):
-                subprocess.run([str(BINARY), "--ninja", "--ninja_suffix=" + suffix,
+                subprocess.run([str(BINARY), "--emit-ninja=.", "--ninja-suffix=" + suffix,
                                 "WORD=" + word, "all"], cwd=root, check=True,
                                capture_output=True, timeout=20)
             subprocess.run(["sh", "./ninja-one.sh", "-j2"], cwd=root, check=True,
@@ -253,7 +253,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 (root / "leaf.mk").write_text(
                     "all:\n\t@printf '%s' '$(obj):$(origin MARK):$(MARK)' > result\n")
                 result = subprocess.run(
-                    [str(BINARY), "build", *graph_flags(profile),
+                    [str(BINARY), "--ninja", *graph_flags(profile),
                      "-j4", "MARK=kept", "all"], cwd=root,
                     capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -270,14 +270,14 @@ class GeneratedRecipeReads(unittest.TestCase):
                     definitions + "later = first\nselected = reader\n"
                     "reader = $(shell cat seed)\nall: result\nresult: seed\n"
                     "\t@printf '%s' '" + expression + ":$(WORD)' > $@\n")
-                result = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                result = subprocess.run([str(BINARY), "--ninja", "-j4", "all"],
                                         cwd=root, capture_output=True, text=True,
                                         timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((root / "result").read_text(),
                                  "ready:first" + " x" * 3000)
                 (root / "seed").write_text("changed")
-                result = subprocess.run([str(BINARY), "build", "-j4", "all"],
+                result = subprocess.run([str(BINARY), "--ninja", "-j4", "all"],
                                         cwd=root, capture_output=True, text=True,
                                         timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -303,7 +303,7 @@ class GeneratedRecipeReads(unittest.TestCase):
                 "x" * 600000 + "\nall: result\nresult: seed\n"
                 "\t@test \"$${KATI_RUNTIME_CONTEXT_FD:-absent}\" != invalid && "
                 "printf '%s' '$(call $(selected))' > $@\n")
-            subprocess.run([str(BINARY), "--ninja", "-j32", "all"], cwd=root,
+            subprocess.run([str(BINARY), "--emit-ninja=.", "-j32", "all"], cwd=root,
                            capture_output=True, check=True, timeout=30)
             sidecar = next(p for p in root.glob(".kati_runtime-*")
                            if not p.name.startswith((".kati_runtime-context-",
@@ -388,7 +388,7 @@ else:
                         expression + "' \"$$TEST_EXPORTED_NEW\" > $@\n")
                     env = dict(os.environ)
                     env.pop("TEST_EXPORTED_NEW", None)
-                    command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                    command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                     for value in (None, "changed", "updated", None):
                         if value is None:
                             env.pop("TEST_EXPORTED_NEW", None)
@@ -422,7 +422,7 @@ else:
                     "final: middle " + " ".join(headers) +
                     "\n\t@printf %s '$(call $(selected))' > $@\n"
                     "middle:\n\t@printf ready > $@\n")
-                command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
+                command = [str(BINARY)] + (["--ninja"] if mode == "ninja" else [])
                 command += [*graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat:
@@ -459,10 +459,10 @@ else:
                 "all: $(parts)\n\t@printf '%s' '$(words $(values))' > count\n"
                 "selected = reader\nreader = $(shell cat seed)\n"
                 "$(parts): seed\n\t@printf 'values += %s\\n' '$(call $(selected))' > $@\n")
-            cmd = [str(BINARY), "build", "-j4", "all"]
+            cmd = [str(BINARY), "--ninja", "-j4", "all"]
             subprocess.run(cmd, cwd=root, check=True, capture_output=True, timeout=30)
             self.assertEqual((root / "count").read_text(), str(len(names)))
-            manifests = list((root / ".openmktr").glob(".kati-runtime-inputs-*"))
+            manifests = list((root / ".openmktr/ninja").glob(".kati-runtime-inputs-*"))
             self.assertGreaterEqual(len(manifests), len(names))
             for manifest in manifests:
                 self.assertEqual(manifest.stat().st_mode & 0o777, 0o400, manifest.name)
@@ -481,12 +481,12 @@ else:
                     "all: result\nresult: generated.mk\n\t@printf %s $(VALUE) > $@\n"
                     "generated.mk: seed\n\t@printf 'VALUE := %s\\n' "
                     "'$(call $(selected))' > $@; test -f permit\n")
-                command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                 failed = subprocess.run(command, cwd=root, capture_output=True,
                                         text=True, timeout=20)
                 self.assertNotEqual(failed.returncode, 0)
-                self.assertFalse(list((root / ".openmktr").glob(".kati_runtime-reads-*")))
-                self.assertFalse(list((root / ".openmktr").glob(".kati_bootstrap-*.success")))
+                self.assertFalse(list((root / ".openmktr/ninja").glob(".kati_runtime-reads-*")))
+                self.assertFalse(list((root / ".openmktr/ninja").glob(".kati_bootstrap-*.success")))
                 (root / "permit").touch()
                 for repeat in range(2):
                     built = subprocess.run(command, cwd=root, capture_output=True,
@@ -514,7 +514,7 @@ else:
                     "\ttest \"$$TOKEN\" = target\n"
                     "\tprintf 'VALUE := %s-%s\\n' '$(call $(selected))' "
                     "'$(LOCAL)' > $@\n")
-                command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat:
                         with makefile.open("a") as f:
@@ -540,7 +540,7 @@ else:
                     "reader = $(shell cat middle)\nall: result\n"
                     "result: middle\n\t@printf %s '$(call $(selected))' > $@\n"
                     "middle: seed\n\t@cp $< $@\n")
-                command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat:
                         with makefile.open("a") as f:
@@ -572,7 +572,7 @@ else:
                         " | library\n\t@cp middle $@\n"
                         "middle: seed\n\t@cp $< $@\n"
                         "library: " + prerequisites + "\n\t@touch $@\n")
-                    command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                    command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                     for repeat in range(3):
                         built = subprocess.run(command, cwd=root, capture_output=True,
                                                text=True, timeout=30)
@@ -602,7 +602,7 @@ else:
                     "'printf %s\\\\n $(call $(selected))' > $@; "
                     "chmod +x $@; printf 'run\\n' >> calls\n"
                     "result: seed\n\t@./tool > $@\n")
-                command = [str(BINARY), "build", *graph_flags(profile), "all"]
+                command = [str(BINARY), "--ninja", *graph_flags(profile), "all"]
                 for repeat in range(3):
                     if repeat == 1:
                         with (root / "Makefile").open("a") as f:
@@ -635,7 +635,7 @@ else:
                                             capture_output=True, text=True, timeout=20)
                     (root / "result").unlink(missing_ok=True)
                     generated = subprocess.run(
-                        [str(BINARY), "--ninja", *graph_flags(profile), "all"],
+                        [str(BINARY), "--emit-ninja=.", *graph_flags(profile), "all"],
                         cwd=root, capture_output=True, text=True, timeout=20)
                     self.assertEqual(generated.returncode, 0,
                                      generated.stdout + generated.stderr)
@@ -662,7 +662,7 @@ else:
                 "result: seed\n\t@printf '%s' '$(call $(selected))' > $@\n")
             env = dict(os.environ)
             env.pop("MFLAGS", None)
-            command = [str(BINARY), "build", "-rs", "-j2", "all"]
+            command = [str(BINARY), "--ninja", "-rs", "-j2", "all"]
             for repeat in range(3):
                 built = subprocess.run(command, cwd=root, env=env, capture_output=True,
                                        text=True, timeout=20)
@@ -685,7 +685,7 @@ else:
                     (root / "Makefile").write_text(
                         "include vars.mk\nall: result\nresult: seed\n"
                         "\t@printf '%s' '$(WORD)' > $@\n")
-                    command = [str(BINARY), "build",
+                    command = [str(BINARY), "--ninja",
                                *graph_flags(profile), "all"]
                     for value, unrelated in (("a", False), ("a", True), ("b", False)):
                         (root / "vars.mk").write_text(
@@ -709,14 +709,14 @@ else:
                 ".INTERMEDIATE: middle\nall: final nested\n"
                 "final: middle\n\t@cp $< $@\n"
                 "middle: seed\n\t@cp $< $@\n"
-                "nested: final\n\t@ninja -j1 -f .openmktr/build.ninja middle; "
+                "nested: final\n\t@ninja -j1 -f .openmktr/ninja/build.ninja middle; "
                 "cat middle > $@\n")
-            built = subprocess.run([str(BINARY), "build", "-j1", "all"],
+            built = subprocess.run([str(BINARY), "--ninja", "-j1", "all"],
                                    cwd=root, capture_output=True, text=True, timeout=20)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             self.assertFalse((root / "middle").exists())
             (root / "nested").unlink()
-            nested = subprocess.run(["sh", ".openmktr/ninja.sh", "-j1", "nested"],
+            nested = subprocess.run(["sh", ".openmktr/ninja/ninja.sh", "-j1", "nested"],
                                     cwd=root, capture_output=True, text=True, timeout=20)
             self.assertEqual(nested.returncode, 0, nested.stdout + nested.stderr)
             self.assertEqual((root / "nested").read_text(), "ready")
@@ -734,7 +734,7 @@ else:
                 env.pop("UNUSED", None)
                 if value is not None:
                     env["UNUSED"] = value
-                result = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+                result = subprocess.run([str(BINARY), "--ninja", "all"], cwd=root,
                                         env=env, capture_output=True,
                                         text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -755,7 +755,7 @@ else:
                         "final: second\n\t@cp $< $@\n"
                         "second: first\n\t@cp $< $@\n"
                         "first: seed\n\t@cp $< $@\n")
-                    command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
+                    command = [str(BINARY)] + (["--ninja"] if mode == "ninja" else [])
                     command += [*graph_flags(profile), "all"]
 
                     def build():
@@ -783,7 +783,7 @@ else:
                             "final: second\n\t@printf 'recipe:' > $@; cat $< >> $@"))
                         build()
                         self.assertEqual((root / "final").read_text(), "recipe:two")
-                        explicit = subprocess.run(["sh", ".openmktr/ninja.sh", "second"],
+                        explicit = subprocess.run(["sh", ".openmktr/ninja/ninja.sh", "second"],
                                                   cwd=root, capture_output=True,
                                                   text=True, timeout=20)
                         self.assertEqual(explicit.returncode, 0,
@@ -805,7 +805,7 @@ else:
                     env.pop("UNUSED", None)
                     if value is not None:
                         env["UNUSED"] = value
-                    result = subprocess.run([str(BINARY), "build", "all"],
+                    result = subprocess.run([str(BINARY), "--ninja", "all"],
                                             cwd=root, env=env, capture_output=True,
                                             text=True, timeout=20)
                     self.assertEqual(result.returncode, 0,
@@ -831,7 +831,7 @@ else:
                                         capture_output=True, text=True, timeout=20)
                 if (root / "result").exists():
                     (root / "result").unlink()
-                generated = subprocess.run([str(BINARY), "--ninja", "all"],
+                generated = subprocess.run([str(BINARY), "--emit-ninja=.", "all"],
                                            cwd=root, capture_output=True,
                                            text=True, timeout=20)
                 self.assertEqual(generated.returncode, 0,
@@ -875,7 +875,7 @@ else:
                             "all: result\nproducer:\n\t@" + producer +
                             "; touch $@\nresult: " + prerequisite +
                             "\n\t@printf '%s' '" + expression + "' > $@\n")
-                        command = [str(BINARY)] + (["build"] if mode == "ninja" else [])
+                        command = [str(BINARY)] + (["--ninja"] if mode == "ninja" else [])
                         command += [*graph_flags(profile), "all"]
                         result = subprocess.run(command, cwd=root, capture_output=True,
                                                 text=True, timeout=20)
@@ -894,24 +894,24 @@ else:
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(call $(selected))' > $@\n")
             generated = subprocess.run(
-                [str(BINARY), "--ninja", "--regen", "--ninja_dir", ".openmktr", "all"],
+                [str(BINARY), "--emit-ninja=.openmktr/ninja", "all"],
                 cwd=root, capture_output=True, text=True, timeout=20)
             self.assertEqual(generated.returncode, 0,
                              generated.stdout + generated.stderr)
             states = {
                 path.with_name(re.split(r"\.(?:version|packed)-", path.name, maxsplit=1)[0])
-                for path in (root / ".openmktr/.kati_recipes").iterdir()
+                for path in (root / ".openmktr/ninja/.kati_recipes").iterdir()
                 if re.search(r"\.(?:version|packed)-", path.name)
             }
             self.assertTrue(states)
             for path in states:
                 Path(str(path) + ".reads-pending").mkdir()
-            built = subprocess.run(["sh", ".openmktr/ninja.sh", "-j2"], cwd=root,
+            built = subprocess.run(["sh", ".openmktr/ninja/ninja.sh", "-j2"], cwd=root,
                                    capture_output=True, text=True, timeout=20)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             self.assertEqual((root / "result").read_text(), "one:ready")
             (root / "vars.mk").write_text("WORD = two\n")
-            updated = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+            updated = subprocess.run([str(BINARY), "--ninja", "all"], cwd=root,
                                      capture_output=True, text=True, timeout=20)
             self.assertEqual(updated.returncode, 0, updated.stdout + updated.stderr)
             self.assertEqual((root / "result").read_text(), "two:ready")
@@ -928,7 +928,7 @@ else:
                 "\t@printf '%s' '$(call $(selected))' > $@\n")
 
             def build(expected):
-                result = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+                result = subprocess.run([str(BINARY), "--ninja", "all"], cwd=root,
                                         capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((root / "result").read_text(), expected)
@@ -938,7 +938,7 @@ else:
             (root / "seed").write_text("b")
             (root / "vars.mk").write_text("A = one\nB = changed\n")
             build("changed")
-            observations = list((root / ".openmktr").glob(".kati_runtime-reads-*"))
+            observations = list((root / ".openmktr/ninja").glob(".kati_runtime-reads-*"))
             self.assertTrue(observations)
             for path in observations:
                 path.unlink()
@@ -956,11 +956,11 @@ else:
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(call $(selected))' > $@; "
                 "$(if $(filter fail,$(MODE)),false,true)\n")
-            command = [str(BINARY), "build", "all"]
+            command = [str(BINARY), "--ninja", "all"]
             first = subprocess.run(command, cwd=root, capture_output=True,
                                    text=True, timeout=20)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            paths = list((root / ".openmktr").glob(".kati_runtime-reads-*"))
+            paths = list((root / ".openmktr/ninja").glob(".kati_runtime-reads-*"))
             self.assertTrue(paths)
             observations = {p: p.read_bytes() for p in paths}
             (root / "vars.mk").write_text("WORD = two\nMODE = fail\n")
@@ -989,7 +989,7 @@ else:
                     "selected = reader\nreader = $(WORD):$(shell cat seed)\n"
                     "all: result\nresult: seed\n"
                     "\t@printf '%s' '$(call $(selected))' > $@\n")
-                command = [str(BINARY), "build",
+                command = [str(BINARY), "--ninja",
                            *graph_flags(profile), "all"]
 
                 def build():
@@ -1034,7 +1034,7 @@ else:
                     env.pop("MAKEOVERRIDES", None)
                     if inherited is not None:
                         env["READ_IDENTITY_VALUE"] = inherited
-                    command = [str(BINARY), "build", *ALL_FEATURES,
+                    command = [str(BINARY), "--ninja", *ALL_FEATURES,
                                *assignments, "all"]
                     for unrelated in ("first", "second"):
                         (root / "vars.mk").write_text(
@@ -1086,7 +1086,7 @@ else:
                 "reader = $(READ_IDENTITY_VALUE):$(shell cat seed)\n"
                 "all: result\nresult: seed\n"
                 "\t@printf '%s' '$(call $(selected))' > $@; printf x >> calls\n")
-            command = [str(BINARY), "build", *ALL_FEATURES, "all"]
+            command = [str(BINARY), "--ninja", *ALL_FEATURES, "all"]
 
             def build(calls):
                 built = subprocess.run(command, cwd=root, capture_output=True,
@@ -1098,7 +1098,7 @@ else:
             build(1)
             for iteration, mutation in enumerate(("oversized-length", "trailing-byte"), 2):
                 with self.subTest(mutation=mutation):
-                    observations = list((root / ".openmktr").glob(".kati_runtime-reads-*"))
+                    observations = list((root / ".openmktr/ninja").glob(".kati_runtime-reads-*"))
                     self.assertEqual(len(observations), 1)
                     observation = observations[0]
                     wrapper = fields(observation.read_bytes())
@@ -1143,7 +1143,7 @@ else:
                 "all: result\nresult: seed\n\t@printf '%s' '" +
                 "x" * 8000 + "' > $@\n")
             for invocation in range(2):
-                result = subprocess.run([str(BINARY), "build", "--adopt-current", "all"], cwd=root,
+                result = subprocess.run([str(BINARY), "--ninja", "--adopt-current", "all"], cwd=root,
                                         capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0,
                                  result.stdout + result.stderr)
@@ -1152,7 +1152,7 @@ else:
                     self.assertIn("no work to do", result.stdout)
             time.sleep(0.01)
             (root / "seed").write_text("changed")
-            result = subprocess.run([str(BINARY), "build", "--adopt-current", "all"], cwd=root,
+            result = subprocess.run([str(BINARY), "--ninja", "--adopt-current", "all"], cwd=root,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((root / "result").read_text(), "x" * 8000)
@@ -1170,7 +1170,7 @@ else:
                 (root / "Makefile").write_text(
                     "all: result\nresult: seed " + " ".join(names) + "\n"
                     "\t@printf '%s' '$(shell cat seed)' > $@\n")
-                command = [str(BINARY), "build", "--adopt-current",
+                command = [str(BINARY), "--ninja", "--adopt-current",
                            *graph_flags(profile), "all"]
                 for invocation in range(2):
                     result = subprocess.run(command, cwd=root,
@@ -1190,7 +1190,7 @@ else:
                 (root / "Makefile").write_text(
                     "include deps.mk\nall: result\nresult: seed\n"
                     "\t@printf '%s' '$(shell cat seed)' > $@\n")
-                command = [str(BINARY), "build",
+                command = [str(BINARY), "--ninja",
                            *graph_flags(profile), "all"]
                 first = subprocess.run(command, cwd=root, capture_output=True,
                                        text=True, timeout=20)
@@ -1215,7 +1215,7 @@ else:
             (root / "Makefile").write_text(
                 "UNRELATED := " + "x" * 100000 + "\nall: result\n"
                 "result: seed\n\t@printf '%s' '$(foreach n,one two,$(n))' > $@\n")
-            result = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+            result = subprocess.run([str(BINARY), "--ninja", "all"], cwd=root,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((root / "result").read_text(), "one two")
@@ -1231,7 +1231,7 @@ else:
                     (".PRECIOUS: result\n" if precious else "") +
                     ".DELETE_ON_ERROR:\nall: result\nresult: seed\n"
                     "\t@printf '%s' '$(shell cat seed)' > $@; exit 1\n")
-                result = subprocess.run([str(BINARY), "build", "all"], cwd=root,
+                result = subprocess.run([str(BINARY), "--ninja", "all"], cwd=root,
                                         capture_output=True, text=True, timeout=20)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((root / "result").exists(), precious)
@@ -1247,7 +1247,7 @@ else:
                     "\nendef\nall: result\nresult: seed\n"
                     "\t@$(info $(TEXT))printf done > $@\n")
                 command = [str(BINARY), "all"] if mode == "direct" else [
-                    str(BINARY), "build", "all"]
+                    str(BINARY), "--ninja", "all"]
                 result = subprocess.run(command, cwd=root, capture_output=True,
                                         text=True, timeout=20)
                 self.assertEqual(result.returncode, 0,
@@ -1301,12 +1301,12 @@ else:
                         options = [*graph_flags(profile),
                                    f"-j{jobs}", "all"]
                         if mode in ("launcher", "raw"):
-                            run([str(BINARY), "--ninja", *options])
+                            run([str(BINARY), "--emit-ninja=.", *options])
                             command = (["sh", "./ninja.sh"] if mode == "launcher"
                                        else ["ninja"]) + [f"-j{jobs}", "all"]
                         else:
                             command = [str(BINARY)] + (
-                                ["build"] if mode == "build" else []) + options
+                                ["--ninja"] if mode == "build" else []) + options
                         run(command)
                         self.assertEqual((root / "shared.a").read_text(), "clean")
                         self.assertEqual((root / "writes").read_text(), "x")
@@ -1343,7 +1343,7 @@ else:
                     " assert time.monotonic()<deadline, 'consumers serialized'\n"
                     " time.sleep(.01)\n"
                     "change(-1); pathlib.Path(sys.argv[2]).touch()\n")
-                for command in ([str(BINARY), "--ninja", "--regen",
+                for command in ([str(BINARY), "--emit-ninja=.",
                                  *graph_flags(profile), "all"],
                                 ["sh", "./ninja.sh", "-j2"]):
                     result = subprocess.run(command, cwd=root, capture_output=True,
@@ -1376,7 +1376,7 @@ else:
 
             flags = graph_flags(profile)
             if mode == "ninja":
-                output = run(str(BINARY), "--ninja", "--regen", *flags, "all")
+                output = run(str(BINARY), "--emit-ninja=.", *flags, "all")
                 self.assertFalse((root / "generated").exists())
                 self.assertFalse((root / "effect").exists())
                 run("sh", "./ninja.sh", "-j2")
@@ -1438,7 +1438,7 @@ else:
                     "all: a b\na b: " + inputs + "\n"
                     "\t@printf '%s' '$+|$^' > $@\n" +
                     "".join(name + ":\n" for name in names))
-                command = [str(BINARY), "build",
+                command = [str(BINARY), "--ninja",
                            *graph_flags(profile), "all"]
                 for invocation in range(2):
                     result = subprocess.run(command, cwd=root,
@@ -1460,7 +1460,7 @@ else:
                 "selected = inputs\ninputs = $^|$+|$|\nall: first second\n"
                 "first: ./a b ./a | order\nsecond: c ./a | b\n"
                 "first second:\n\t@printf '%s' '$(call $(selected))' > $@\n")
-            for mode in ([], ["build"]):
+            for mode in ([], ["--ninja"]):
                 run = subprocess.run([str(BINARY), *mode, "-j4", "all"], cwd=root,
                                      capture_output=True, text=True, timeout=20)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -1480,7 +1480,7 @@ else:
                 (root / "Makefile").write_text(
                     "include vars.mk\nall: result\nresult: seed\n"
                     "\t@printf '%s' '$(WORD):$(shell cat seed)' > $@\n")
-                command = [str(BINARY), "build",
+                command = [str(BINARY), "--ninja",
                            *graph_flags(profile), "all"]
 
                 def build(word, unrelated):
@@ -1532,7 +1532,7 @@ else:
                 "selected = reader\nreader = $(shell cat seed)\n"
                 "UNUSED = $(never_used)\nall: result\nresult: seed\n"
                 "\t@printf '%s' '$(call $(selected))' > $@\n")
-            subprocess.run([str(BINARY), "--ninja", "-j32", "all"], cwd=root,
+            subprocess.run([str(BINARY), "--emit-ninja=.", "-j32", "all"], cwd=root,
                            capture_output=True, check=True, timeout=30)
             sidecar = next(p for p in root.glob(".kati_runtime-*")
                            if not p.name.startswith((".kati_runtime-context-",

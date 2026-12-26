@@ -16,7 +16,7 @@ BINARY = Path(os.environ.get("OMKTR_BINARY", ROOT / "omktr")).resolve()
 class BfdFreshness(unittest.TestCase):
     def build(self, directory, ninja):
         # BFD ships timestamp-current documentation and release files.
-        command = [str(BINARY)] + (["build", "--adopt-current"] if ninja else []) + ["-j4", "all"]
+        command = [str(BINARY)] + (["--ninja", "--adopt-current"] if ninja else []) + ["-j4", "all"]
         env = dict(os.environ)
         for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL"):
             env.pop(name, None)

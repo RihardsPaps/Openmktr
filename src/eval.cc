@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resolve inherited target appends against the live parent binding.
 // Remember which missing Makefiles require a diagnostic after remaking.
 // Retain directory eligibility when inferring the goal from a ./ rule.
 // Preserve append precedence and accept tabs between target variable modifiers.
@@ -785,10 +786,18 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
           CHECK(recursive != nullptr);
           value = recursive->Expression();
         }
-        auto* local = new RecursiveVar(
-            value, is_override ? VarOrigin::OVERRIDE : inherited->Origin(),
-            stack_.back(), loc_, inherited->String());
+        // The suffix is a file assignment unless the caller has higher
+        // precedence. EvalRHS still rejects appends to protected bindings.
+        VarOrigin origin = inherited->Origin();
+        if (is_override)
+          origin = VarOrigin::OVERRIDE;
+        else if (origin == VarOrigin::DEFAULT ||
+                 origin == VarOrigin::ENVIRONMENT)
+          origin = VarOrigin::FILE;
+        auto* local = new RecursiveVar(value, origin, stack_.back(), loc_,
+                                       inherited->String());
         bool readonly;
+        local->SetAssignOp(AssignOp::PLUS_EQ);
         local->SetTargetAppend(Value::NewLiteral(""));
         target_scope->Assign(var_sym, local, &readonly);
         if (readonly)

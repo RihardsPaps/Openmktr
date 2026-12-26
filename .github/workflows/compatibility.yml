@@ -10,6 +10,31 @@ permissions:
   contents: read
 
 jobs:
+  native-arm64:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build with Alpine musl on native ARM64
+        run: |
+          docker build --build-arg OMKTR_SOURCE_REVISION=${{ github.sha }} \
+            --build-arg OMKTR_STATIC_TRIAL=1 \
+            -f validation/compatibility/Dockerfile.alpine -t openmktr-arm64 .
+      - name: Exercise Direct, Ninja, recursive builds and packaging
+        run: |
+          docker run --rm --network none openmktr-arm64 sh -ec '
+            test "$(uname -m)" = aarch64
+            out/find_test
+            out/ninja_test
+            out/strutil_test
+            python3 tests/make_compat_regressions.py
+            python3 tests/semantics_compat.py
+            python3 tests/build_reliability.py
+            python3 tests/release_packaging.py
+            python3 validation/qualify_aarch64.py
+          '
+
   kbuild:
     runs-on: ubuntu-latest
     timeout-minutes: 15

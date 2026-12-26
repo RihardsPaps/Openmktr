@@ -25,11 +25,11 @@ class ComputedFlags(unittest.TestCase):
 
     def build(self, session):
         result = subprocess.run(
-            [str(BINARY), "build", "all"], cwd=self.root,
+            [str(BINARY), "--ninja", "all"], cwd=self.root,
             env=dict(os.environ, WSL_INTEROP=session),
             capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return (self.root / ".openmktr/build.ninja").resolve(strict=True)
+        return (self.root / ".openmktr/ninja/build.ninja").resolve(strict=True)
 
     def test_link_command_tracks_selected_flags(self):
         (self.root / "Makefile").write_text(
@@ -87,7 +87,7 @@ pid_t fork(void) {
 
         def build(expected, forked):
             with subprocess.Popen(
-                [BINARY, "build", "--enable_graph_optimization=monitor", "cli"],
+                [BINARY, "--ninja", "--internal-enable-graph-optimization=monitor", "cli"],
                 cwd=self.root, env=dict(os.environ, LD_PRELOAD=str(observer)),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             ) as child:
@@ -112,7 +112,7 @@ pid_t fork(void) {
             "flags.input = first\nflags.changed = second\n"
             "all: cli\ncli: source\n"
             "\t@echo $(flags.$(MODE)) $(OPTIONS) > $@\n")
-        args = [str(BINARY), "build", "-C", self.root.name, "-j4",
+        args = [str(BINARY), "--ninja", "-C", self.root.name, "-j4",
                 "OPTIONS+=once", "all"]
 
         def run():
@@ -142,13 +142,13 @@ pid_t fork(void) {
 
         def check(mode, session):
             result = subprocess.run(
-                [str(BINARY), "build", "-C", self.root.name, "-j4",
+                [str(BINARY), "--ninja", "-C", self.root.name, "-j4",
                  "MODE=" + mode, "all"], cwd=self.root.parent,
                 env=dict(os.environ, WSL_INTEROP=session, KATI_JOBS="2"),
                 capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(cli.read_text(), mode + " " + session)
-            return (self.root / ".openmktr/build.ninja").resolve(strict=True)
+            return (self.root / ".openmktr/ninja/build.ninja").resolve(strict=True)
 
         original = check("a b", "one")
         self.assertEqual(check("a b", "one"), original)
@@ -175,7 +175,7 @@ pid_t fork(void) {
                         "out: " + " ".join(p.name for p in inputs) +
                         "\n\t@printf '%s' '" + value + "' > out\n")
                     result = subprocess.run(
-                        [str(BINARY), "build", "--adopt-current", "-j4", "out"], cwd=root,
+                        [str(BINARY), "--ninja", "--adopt-current", "-j4", "out"], cwd=root,
                         capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(output.read_text(), expected)

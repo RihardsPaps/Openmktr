@@ -137,7 +137,7 @@ def main():
                     expected = {}
                     order = ("baseline", "candidate") if sample % 2 == 0 else ("candidate", "baseline")
                     for variant in order:
-                        profile = ["--graph_optimizations=off"] if variant == "baseline" else []
+                        profile = ["--internal-graph-optimizations=off"] if variant == "baseline" else []
                         build = root / f"{project}-j{jobs}-s{sample}-{variant}"
                         shutil.copytree(template, build, symlinks=True)
                         for scenario in ("clean", "noop", "source"):
@@ -146,7 +146,7 @@ def main():
                             try:
                                 if scenario == "source":
                                     os.utime(changed_source, None)
-                                phase = execute([str(tool), "build", "-j" + str(jobs),
+                                phase = execute([str(tool), "--ninja", "-j" + str(jobs),
                                                  *profile,
                                                  *common(project), "all"], build,
                                                 f"{project} j{jobs} s{sample} {variant} {scenario}")

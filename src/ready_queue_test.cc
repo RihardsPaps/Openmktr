@@ -46,6 +46,33 @@ int main() {
     for (auto& count : visits)
       assert(count.load() == 1);
   }
+  // A serial join must be able to wake the full pool for the next wave.
+  // Require real overlap so a lost notification cannot pass as serial work.
+  {
+    constexpr size_t width = 16;
+    std::vector<ReadyTask> waves(width * 2 + 1);
+    for (size_t i = 0; i < width; ++i) {
+      waves[width].dependencies.push_back(i);
+      waves[width + 1 + i].dependencies.push_back(width);
+    }
+    std::mutex mutex;
+    std::condition_variable started;
+    size_t count[2] = {};
+    const auto stats =
+        RunReadyQueue(waves, width, [&](size_t id, const auto& admitted) {
+          if (id == width)
+            return;
+          admitted();
+          std::unique_lock<std::mutex> lock(mutex);
+          size_t& wave = count[id > width];
+          if (++wave == width)
+            started.notify_all();
+          else if (!started.wait_for(lock, std::chrono::seconds(5),
+                                     [&] { return wave == width; }))
+            throw std::runtime_error("ready workers did not resume");
+        });
+    assert(stats.workers == width - 1 && stats.peak_active == width);
+  }
   bool threw = false;
   try {
     RunReadyQueue(diamond, 8, [](size_t, const auto&) {

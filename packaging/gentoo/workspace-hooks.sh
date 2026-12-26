@@ -9,7 +9,7 @@ _omktr_workspace_paths() {
 	B=${B:-${S}}
 	export S B EAPI CATEGORY PN SLOT CHOST CBUILD WORKDIR PORTAGE_BUILDDIR
 	export DEPEND BDEPEND USE EPREFIX
-	/usr/bin/omktr workspace "${action}" --root "${OMKTR_WORKSPACE_ROOT}" \
+	/usr/bin/omktr --workspace "${action}" --root "${OMKTR_WORKSPACE_ROOT}" \
 		> "${paths}" || die "Openmktr persistent workspace ${action} failed"
 	local -a workspace_paths
 	mapfile -t workspace_paths < "${paths}"

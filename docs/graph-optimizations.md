@@ -1,41 +1,26 @@
-# Ninja graph optimization controls
+# Graph optimizations
 
-Direct and Ninja use Default when no profile is specified. You can also
-pass `--graph_optimizations=default` explicitly. For comparison,
-`--graph_optimizations=off` turns off graph optimizations and takes
-precedence over individual switches. Dependency validation remains active.
-
-## Updating existing commands
-
-The old Safe and Aggressive profile names are no longer accepted by the CLI.
-Remove the profile argument from scripts that used Safe. For scripts that
-used Aggressive, select only the features the build needs. For example,
-to try immediate child discovery and compiler depfile inference together, run
-
-```sh
-omktr build --enable_graph_optimization=recursive --enable_graph_optimization=depfiles
-```
-
-Repeat `--enable_graph_optimization=FEATURE` or
-`--disable_graph_optimization=FEATURE` for each choice. The last switch
-for a feature wins, including when overriding an inherited choice.
-The Gentoo manager reads older managed configurations with Default and
-no extra opt-ins. Review the [manager settings](../packaging/gentoo/README.md)
-before saving a migrated configuration.
+Openmktr chooses optimizations as it reads the project. No profile or
+feature list is required. A failed eligibility check uses ordinary execution.
+Run `omktr --profile` to inspect a real build. See [local build records](recursive-cache.md)
+for direct and recursive no-op detection and [compiler tracking](build-tools.md#track-compiler-commands)
+for command and header changes.
 
 ## Feature settings
 
-| Feature | Default | Purpose |
-| --- | --- | --- |
-| `recursive` | Adaptive | Request immediate eligibility checks when enabled, or always use ordinary recursion when disabled |
-| `monitor` | Off | Consult an already-running Linux monitor |
-| `depfiles` | Off | Infer compiler depfiles for recognized recipes |
-| `statement_replay` | Off | Allow general statement replay when evaluation is enabled |
-| `pinned_recipes` | Off | Allow pinned dispatch under the native build launcher |
-| `evaluation`, `pattern_index`, `resolution`, `includes`, `compact` | On | Enable validated reuse, indexing and compact graph generation |
+| Feature | Default behavior |
+| --- | --- |
+| Evaluation, pattern indexing and includes | Reuse eligible observations and index rule lookups |
+| Resolution and compact emission | Validate graph inputs and share equivalent Ninja launcher definitions |
+| Recursive imports | Check eligible submakes adaptively and preserve ordinary recursion elsewhere |
+| Compiler depfiles | Infer supported literal commands and honor explicit metadata |
+| Filesystem monitor | Consult an existing Linux monitor when eligible |
+| Recipe dispatch | Managed builds pin their published generation while in use |
 
-Experiments with their own `shadow` and `reuse` modes keep their dedicated
-options. Disabling a feature prevents its use even if its experiment is set.
+The experimental statement replay, worker, capsule and alternate dispatch
+paths are developer controls. Some are mutually exclusive. The portable
+tests exercise isolated features through internal switches.
+
 Pattern-variable indexing remains enabled when evaluation memoization is disabled.
 Evaluation recording checks admission at expression and statement boundaries.
 It stops when a 65,536-lookup window has fewer than approximately five percent
@@ -53,7 +38,7 @@ disables optimizations unless a valid command-line profile selects them.
 Compact emission places the common native recipe launcher in a shared rule and
 keeps each quoted script, cleanup arguments and depfile in edge bindings. Large
 response files and outputs requiring special handling retain ordinary emission.
-`--kati_stats` reports effective settings, region hits/misses, effect barriers,
+`--kati-stats` reports effective settings, region hits/misses, effect barriers,
 include certification and recursive-import decisions. Existing phase timers
 separate parsing, evaluation, include remaking, dependency resolution and emission.
 Ninja launcher jobserver setup preserves existing paths and retries name
@@ -116,7 +101,7 @@ epoch. Serialized direct-mode recipe expansion also retains observations across
 pure checks, including repeated automatic-variable prerequisite scans. A shared
 process epoch brackets real commands and filesystem writes across executor
 threads. Active effects force fresh probes; completion invalidates retained
-metadata before the next expansion. `--kati_stats` reports recipe metadata hits,
+metadata before the next expansion. `--kati-stats` reports recipe metadata hits,
 misses and conservative fallbacks. This retains Ninja's own dependency checking.
 Regions that already overlap active effects use ordinary probes throughout,
 avoiding per-probe cache bookkeeping. Such bypasses invalidate any enclosing
@@ -138,11 +123,11 @@ graph, launcher and environment file to the accepted generation. Nonregular
 cache files, including FIFOs, are rejected without blocking.
 Missing, obsolete, corrupt or mismatched records are misses. Internal evaluation
 and include records use `.kati_stamp*` names inside the graph output directory.
-Keep using `omktr build` for its existing build-directory lock.
+Keep using `omktr --ninja` for its existing build-directory lock.
 
 ## Recursive import
 
-Default initially keeps ordinary recursion. Native `omktr build` tracks
+Default initially keeps ordinary recursion. Native `omktr --ninja` tracks
 successful launches of the same eligible generation. After three successes
 it can try import on the next build. The adaptive check looks for at least
 eight independent phony leaves calling distinct directories with
@@ -180,7 +165,7 @@ ordinary recursion. Children producing discovery diagnostics use ordinary
 recursion so speculative parsing cannot duplicate their messages. No generic transitive dependency reduction
 is performed.
 
-With `--use_ninja_phony_output`, Kbuild imports can use the source and header
+With `--use-ninja-phony-output`, Kbuild imports can use the source and header
 ownership recorded by fixdep in object `.cmd` files. The root inventories those
 records once; child frontends consume an immutable index and retain dependencies
 outside their own source directory, including generated headers and missing
@@ -272,7 +257,7 @@ previous output intact and does not start the producer.
 Use an explicit stdout-producing command:
 
 ```sh
-omktr write-if-changed config.h -- python3 generate_config.py
+omktr --write-if-changed config.h -- python3 generate_config.py
 ```
 
 The helper writes a sibling temporary file, compares bytes and atomically
@@ -291,10 +276,10 @@ not modify the destination themselves.
 Run these commands from the build working directory:
 
 ```sh
-omktr monitor start
-omktr monitor status
-omktr build --enable_graph_optimization=monitor
-omktr monitor stop
+omktr --monitor start
+omktr --monitor status
+omktr --ninja
+omktr --monitor stop
 ```
 
 Starting installs directory watches and reconciles events before reporting ready.
@@ -308,7 +293,7 @@ unsupported filesystems fall back to ordinary validation. Eligible files must be
 regular, have one link, and have an unambiguous path within the watched tree.
 The initial filesystem allowlist is ext4, XFS, Btrfs and tmpfs; overlay and network
 filesystems fall back. Stop and restart a monitor whose status requires fallback.
-Socket and lock files use the reserved `.openmktr-monitor.*` names.
+The monitor uses `.openmktr/monitor.sock` and `.openmktr/monitor.lock`.
 
 ## Validation and performance
 
@@ -316,8 +301,8 @@ Run `python tests/graph_optimizations.py` alongside the
 [portable and sanitizer gates](../CONTRIBUTING.md#run-the-portable-checks).
 Coverage includes effects, dynamic evaluation, retained timestamps, corrupt
 caches, include certificates, ownership conflicts, exports, monitor lifecycle
-and output publication. CI runs correctness and snapshot suites with Default
-and with the five opt-in switches explicitly enabled.
+and output publication. CI runs correctness and snapshot suites with defaults
+and with the full graph test matrix.
 
 See [performance results](ninja-performance.md) for completed Linux measurements,
 the separate FFmpeg profile comparison and their qualification limits.
@@ -326,8 +311,6 @@ and computed-compiler measurements separately, including remaining costs.
 Builds never start a monitor implicitly.
 
 For external comparisons, follow the [campaign guide](../validation/README.md).
-Pass, for example, `--candidate-option=--enable_graph_optimization=recursive`
-to `validation/benchmark_ninja.py` when testing immediate import.
 Record the baseline profile and both binary identities as well as the toolchain;
 a comparison between revisions does not isolate the effect of a profile.
 

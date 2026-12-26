@@ -27,12 +27,12 @@ class ShellExportRegeneration(unittest.TestCase):
     def invoke(self, root, mode, extra_environment=None):
         common = [str(BINARY), "-f", "Makefile", "all"]
         if mode.startswith("build-"):
-            commands = [[str(BINARY), "build", *graph_flags(mode.removeprefix("build-")),
+            commands = [[str(BINARY), "--ninja", *graph_flags(mode.removeprefix("build-")),
                          "-f", "Makefile", "all"]]
         elif mode == "direct":
             commands = [common]
         else:
-            commands = [common[:1] + ["--ninja", "--regen"] + common[1:],
+            commands = [common[:1] + ["--emit-ninja=."] + common[1:],
                         ["sh", "ninja.sh"] if mode == "launcher" else ["ninja"]]
         environment = dict(os.environ)
         environment.pop("LABEL", None)
@@ -51,7 +51,7 @@ class ShellExportRegeneration(unittest.TestCase):
 
     def test_ordered_goals_survive_clean_and_dirty_regeneration(self):
         makefile = self.root / "Makefile"
-        command = [str(BINARY), "--ninja", "--regen", "./second", "first"]
+        command = [str(BINARY), "--emit-ninja=.", "./second", "first"]
         for marker in ("one", "two"):
             makefile.write_text(
                 ".PHONY: first second\nfirst:\n\t@:\nsecond:\n"
@@ -66,7 +66,7 @@ class ShellExportRegeneration(unittest.TestCase):
 
     def test_path_presence_is_part_of_the_stamp(self):
         (self.root / "Makefile").write_text("all:\n\t@:\n")
-        command = [str(BINARY), "--ninja", "--regen", "-f", "Makefile", "all"]
+        command = [str(BINARY), "--emit-ninja=.", "-f", "Makefile", "all"]
         previous = None
         for path in (None, "", None, "/usr/bin"):
             environment = {} if path is None else {"PATH": path}

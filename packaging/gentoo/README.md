@@ -36,7 +36,9 @@ uses files, append the lines to those files. Preserve existing configuration;
 do not replace a file with a directory or overwrite its contents.
 
 Then run `emerge --ask dev-build/openmktr::openmktr`. The ebuild installs
-`/usr/bin/omktr`, `/usr/bin/omktr-portage`, and the workspace helper together.
+only `/usr/bin/omktr` on `PATH`. Use `omktr --portage --help` to manage package
+settings. The private emake adapter, manager and Python helpers live in
+`/usr/libexec/openmktr/`.
 It declares LLVM/libc++ build requirements and Python/Ninja runtime dependencies. It honors
 `CPPFLAGS`, `CXXFLAGS`, and `LDFLAGS` while selecting C++17, libc++, and LLD.
 The Gentoo build invokes `/usr/bin/ninja-reference` explicitly at runtime and
@@ -64,7 +66,7 @@ No example is activated automatically.
 Create `/etc/portage/env/openmktr-direct` containing:
 
 ```sh
-export MAKE="/usr/bin/omktr-portage"
+export MAKE="/usr/libexec/openmktr/omktr-portage"
 export OMKTR_PORTAGE_MODE="direct"
 ```
 
@@ -83,24 +85,21 @@ explicit ebuild arguments such as `-j1` retain their normal precedence.
 
 For experimental Ninja compilation, copy that environment file to
 `/etc/portage/env/openmktr-ninja`, change the exported mode to `ninja`, and
-select it for the package instead. Only `src_compile` uses `omktr build`.
+select it for the package instead. Only `src_compile` uses `omktr --ninja`.
 Configuration, test-target probes, tests, and installation use direct Openmktr.
 When the phase is absent, direct execution is used. Recursive Make invocations
-use the sibling `omktr` and its shared job budget. Ninja graphs, stamps, and
-launchers stay in `.openmktr/` within the recipe working directory, with the
-existing `.openmktr.lock` protecting concurrent invocations and regeneration.
+use `/usr/bin/omktr` and its shared job budget. Managed Ninja files stay
+in `.openmktr/ninja/` in the recipe working directory. A shared lock at
+`.openmktr/build.lock` serializes generation and builds.
 
-The wrapper preserves argument boundaries and exports the sibling executable
-as `MAKE`. A command-line `MAKE=...` assignment still takes precedence.
-Use the installed absolute wrapper path in Portage configuration. Directory
-symlinks are resolved to their physical directory; a symlink to the wrapper
-file itself is not followed to locate its target's sibling executable. An alias
-in another directory therefore needs `omktr` beside that alias.
+Use the installed absolute adapter path in Portage configuration. The adapter
+preserves argument boundaries and exports `/usr/bin/omktr` as `MAKE`.
+A command-line `MAKE=...` assignment still takes precedence.
 Compiler settings, working directory, staged-install arguments, exit status,
 and signals pass through. It does not replace the system `make` or intercept
 hard-coded `make`, ebuilds that replace `MAKE`, or Meson/CMake Ninja builds.
 Unsupported options fail visibly; there is no automatic GNU Make retry.
-Ninja mode retains `omktr build`'s restrictions, including question and touch
+Ninja mode retains `omktr --ninja`'s restrictions, including question and touch
 modes during compilation. Use the direct environment for such packages.
 
 ## Persistent version-independent workspaces
@@ -125,13 +124,13 @@ from silently replacing active sources. Known disabled Automake dependency
 tracking is rejected; other Makefiles must provide complete prerequisites.
 Projects with additional versioned build paths need separate qualification.
 
-Use `omktr workspace storage --root /var/cache/openmktr/workspaces` to
+Use `omktr --workspace storage --root /var/cache/openmktr/workspaces` to
 check retained input counts, compressed sizes and reasons for switching a
-profile. Preview a budget with `omktr workspace prune --root
+profile. Preview a budget with `omktr --workspace prune --root
 /var/cache/openmktr/workspaces --max-bytes 10737418240`. Review the selected
 profiles before using `--apply`. See [storage management](../../docs/workspaces.md).
 
-`omktr workspace gc --root /var/cache/openmktr/workspaces --idle-seconds 3600`
+`omktr --workspace gc --root /var/cache/openmktr/workspaces --idle-seconds 3600`
 compresses idle profiles; `pack --name CATEGORY/PN:SLOT:CHOST --root ...` packs a
 selected profile immediately. The next prepared build restores it before use.
 See [workspace usage and compression](../../docs/workspaces.md) for standalone
@@ -177,28 +176,28 @@ arbitrary third-party packages, cross-compilation, or Prefix.
 
 Install with the optional `tui`, `gui`, and `policykit` USE flags for curses,
 Tkinter, and authentication on Save. Installation activates no packages.
-`omktr-manager gui` and `omktr-manager tui` browse packages as the current user.
+`omktr --portage gui` and `omktr --portage tui` browse packages as the current user.
 System changes authenticate through `pkexec`; the graphical process stays
 unprivileged. Without polkit, preview changes and run the equivalent CLI as an
 administrator. Workspace inspection as the cache owner runs locally.
 Access to another user's private cache requires authentication.
 
 ```sh
-omktr-manager packages --filter installed --search sys-libs --json
-omktr-manager show category/package --json
-omktr-manager configure category/package other/package --set mode=ninja --dry-run
-omktr-manager configure category/package --set mode=ninja --set jobs=4
-omktr-manager disable category/package
-omktr-manager adopt category/package --dry-run
-omktr-manager setup-workspaces --dry-run
-omktr-manager setup-workspaces
-omktr-manager configure category/package --set mode=ninja --set workspace=true
-omktr-manager workspaces --workspace-action list
-omktr-manager workspaces --workspace-action pack --name CATEGORY/PN:SLOT:CHOST --profile PROFILE --compression xz
-omktr-manager workspaces --workspace-action prune --max-bytes 10737418240
+omktr --portage packages --filter installed --search sys-libs --json
+omktr --portage show category/package --json
+omktr --portage configure category/package other/package --set mode=ninja --dry-run
+omktr --portage configure category/package --set mode=ninja --set jobs=4
+omktr --portage disable category/package
+omktr --portage adopt category/package --dry-run
+omktr --portage setup-workspaces --dry-run
+omktr --portage setup-workspaces
+omktr --portage configure category/package --set mode=ninja --set workspace=true
+omktr --portage workspaces --workspace-action list
+omktr --portage workspaces --workspace-action pack --name CATEGORY/PN:SLOT:CHOST --profile PROFILE --compression xz
+omktr --portage workspaces --workspace-action prune --max-bytes 10737418240
 ```
 
-Core settings are `mode`, `jobs`, `load`, `graph`, `recursive_cache`, `strict`,
+Core settings are `mode`, `jobs`, `load`, `strict`, `build_stats`, `regen_debug`,
 `workspace`, and `root`. Booleans use `true` or `false`; empty jobs/load inherit
 Portage settings. Workspace roots must be below `/var/cache/openmktr/`.
 Workspace mode enables Automake dependency tracking and requires Ninja compilation.
@@ -212,12 +211,12 @@ composition. Use previews before adoption or workspace setup. Configured activat
 does not establish compatibility with an arbitrary package or ebuild.
 
 Saves reject stale previews and leave an exact before/after transaction journal
-if interrupted. `omktr-manager recover`, run as administrator, rolls back a partial
+if interrupted. `omktr --portage recover`, run as administrator, rolls back a partial
 save only when the files still match the journal; manual edits stop recovery.
 An interrupted cache setup may leave a prepared directory, which is safe to reuse.
 
 The GUI keeps package browsing beside categorized Build, Performance, and
-Workspaces settings. Dropdowns select build and graph modes; checkboxes control
+Workspaces settings. The build selector chooses direct or Ninja compilation; checkboxes control
 boolean settings. Jobs and load can explicitly inherit Portage settings.
 Mixed batch fields stay unchanged until edited; Keep existing restores each
 package's original value. Review changes shows the affected packages and exact
@@ -253,7 +252,7 @@ Recipes can ignore those settings or access the host. Use an isolated
 environment when testing install and uninstall targets.
 
 ```sh
-omktr-manager trial category/package --source /path/to/prepared \
+omktr --portage trial category/package --source /path/to/prepared \
   --set mode=ninja --phase configure=configure \
   --phase compile=all --phase compile=all --phase test=test \
   --phase install=install --phase remove=uninstall > trial.json
@@ -313,25 +312,9 @@ Build jobs govern recipes, independently of interface discovery and rendering.
 An inherited limit is resolved by Portage during a build, not inferred from the
 manager's process environment. A zero load limit serializes recipes.
 
-The `graph` setting accepts `default` or `off`. Default selects recursive
-imports automatically. Off disables graph optimizations, including opt-ins.
-Use comma-separated names to control individual features per package.
-
-- `enabled_graph_optimizations` accepts `recursive`, `monitor`, `depfiles`,
-  `statement_replay` and `pinned_recipes`. Leave it empty for the defaults.
-- `disabled_graph_optimizations` accepts those names plus `evaluation`,
-  `includes`, `compact`, `pattern_index` and `resolution`. An exclusion takes
-  priority when both lists contain the same name.
-
-```sh
-omktr-manager configure category/package --set enabled_graph_optimizations=depfiles --set disabled_graph_optimizations=recursive
-```
-
-In the TUI, enter `none` to clear a list or press Enter to keep it.
-The optional `build_stats` and `regen_debug` settings add timing statistics
-and Ninja regeneration explanations. Both default to `false`. Existing
-manager files that used a retired profile now use Default without extra
-opt-ins. Their contents change only on a reviewed save.
+Graph optimizations and compiler checks are automatic. The optional
+`build_stats` and `regen_debug` settings request phase timings and Ninja
+regeneration explanations. Both default to `false`.
 
 For graphical checks, first build `openmktr-test`, then run
 `docker build -f Dockerfile.frontend -t openmktr-frontend .` and

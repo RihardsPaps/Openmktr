@@ -135,9 +135,9 @@ def main():
                         try:
                             if scenario == "source":
                                 os.utime(changed_source, None)
-                            profile = (["--graph_optimizations=" + args.baseline_profile]
+                            profile = (["--internal-graph-optimizations=" + args.baseline_profile]
                                        if variant == "baseline" and args.baseline_profile != "legacy" else [])
-                            phase = execute([str(tools[variant]), "build", f"-j{jobs}", *profile,
+                            phase = execute([str(tools[variant]), "--ninja", f"-j{jobs}", *profile,
                                              *common(project), "all"], build,
                                             f"followup {project} j{jobs} s{sample} {variant} {scenario}")
                         finally:

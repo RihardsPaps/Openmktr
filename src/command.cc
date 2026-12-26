@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse proven compiler recipe purity across equivalent live bindings.
+// Respect scoped unexports when reusing literal recipe environments.
+// Use the same compiler driver names as the direct recipe launcher.
 // Retain per-recipe input order and stems in double-colon runtime records.
 // Preserve forced input freshness, stem paths and automatic variable values.
 // Validate and restore native timestamp operands from pinned recipe records.
@@ -600,12 +603,18 @@ ExportMap GlobalExports(const Evaluator& ev) {
   return exports;
 }
 
+void AddScopedExports(const Vars& scope, ExportMap* exports) {
+  for (Symbol name : scope.exported())
+    (*exports)[name.str()] = '1';
+  for (Symbol name : scope.unexported())
+    (*exports)[name.str()] = '0';
+}
+
 void AddRecipeExports(const Evaluator& ev, ExportMap* exports) {
   for (Symbol name : CommandLineExportNames())
     exports->emplace(name.str(), '1');
   if (ev.current_scope())
-    for (Symbol name : ev.current_scope()->exported())
-      (*exports)[name.str()] = ev.current_scope()->IsExported(name) ? '1' : '0';
+    AddScopedExports(*ev.current_scope(), exports);
 }
 
 void AppendExports(const ExportMap& exports, std::string* bytes) {
@@ -626,7 +635,7 @@ struct RecipeExports {
     // Ordinary global exports have the same lifetime as the snapshot.
     const bool share =
         ev.exports().size() >= 64 && !active_preparation &&
-        (!ev.current_scope() || !ev.current_scope()->exported().size());
+        (!ev.current_scope() || !ev.current_scope()->HasExportChanges());
     RecipeExports& result = share ? SessionService<RecipeExports>() : *this;
     if (share && !result.lifetime.expired() &&
         result.lifetime.lock() == ev.ReplayLifetime().lock() &&
@@ -1013,8 +1022,7 @@ void RuntimeRecipeReadCapture::Finish(const std::string& owner) {
 }
 
 static bool EmptyRecipeScope(const Vars* scope) {
-  return !scope || (scope->empty() && !scope->exported().size() &&
-                    !scope->unexported().size());
+  return !scope || (scope->empty() && !scope->HasExportChanges());
 }
 
 static bool AmbientMatches(const std::vector<std::string>& ambient) {
@@ -1033,16 +1041,6 @@ static bool RememberAmbient(std::vector<std::string>* ambient) {
     if (bytes > 65536 || ambient->size() == 256)
       return false;
     ambient->emplace_back(*entry);
-  }
-  return true;
-}
-
-static bool BindingsCurrent(
-    const std::vector<std::pair<Symbol, uint64_t>>& bindings) {
-  for (auto [name, revision] : bindings) {
-    const auto* var = name.PeekMaterializedGlobalVar();
-    if (!var || var->FingerprintRevision() != revision)
-      return false;
   }
   return true;
 }
@@ -1088,14 +1086,14 @@ struct StaticInspection {
         (!literal_leaf &&
          expression != node.cmds.front()->IncrementalIdentity()))
       return false;
-    return AmbientMatches(ambient) && BindingsCurrent(bindings);
+    return AmbientMatches(ambient) && Symbol::GlobalBindingsCurrent(bindings);
   }
 
   void Remember(const DepNode& node,
                 Evaluator* ev,
-                const RecipeInspection& recipe,
-                const RecipeInspection& exports) try {
-    if (recipe.visited.size() + exports.visited.size() > 256)
+                const std::unordered_set<Symbol>& recipe,
+                const std::unordered_set<Symbol>& exports) try {
+    if (recipe.size() + exports.size() > 256)
       return;
     StaticInspection next;
     next.literal_leaf = node.actual_inputs.empty();
@@ -1106,7 +1104,7 @@ struct StaticInspection {
     }
     if (!RememberAmbient(&next.ambient))
       return;
-    for (const auto* set : {&recipe.visited, &exports.visited})
+    for (const auto* set : {&recipe, &exports})
       for (Symbol name : *set) {
         auto* var = name.PeekMaterializedGlobalVar();
         if (!var || !var->FingerprintRevision() || var->TargetAppend())
@@ -1254,7 +1252,8 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   if (!runtime_expansion && node.DoubleColon().inputs.empty()) {
     if (previous && !inspection.conservative && !inspection.enumeration &&
         !export_inspection.enumeration)
-      previous->Remember(node, ev, inspection, export_inspection);
+      previous->Remember(node, ev, inspection.visited,
+                         export_inspection.visited);
     ev->set_current_scope(nullptr);
     return false;
   }
@@ -2064,8 +2063,7 @@ bool PreparationKey(const DepNode& node,
       locals[entry.first.str()] =
           var->IsDefined() ? RecipeVariable(entry.first, var) : "undefined";
     }
-    for (Symbol name : ev->current_scope()->exported())
-      exports[name.str()] = ev->current_scope()->IsExported(name) ? '1' : '0';
+    AddScopedExports(*ev->current_scope(), &exports);
   }
   std::string bindings, export_state;
   for (const auto& [name, value] : locals) {
@@ -3380,13 +3378,7 @@ static bool IsSimpleCompileRecipe(const Command& command) {
     std::string_view name = Basename(word);
     if (name == "cd" || name == "mkdir" || name == "mv")
       continue;
-    const size_t dash = name.rfind('-');
-    if (dash != std::string_view::npos && dash + 1 < name.size() &&
-        name.find_first_not_of("0123456789.", dash + 1) ==
-            std::string_view::npos)
-      name = name.substr(0, dash);
-    compiler = name == "cc" || name == "c++" || name == "clang" ||
-               name == "clang++" || name == "gcc" || name == "g++";
+    compiler = IsCompilerDriverName(UnversionedToolName(name));
     if (!compiler)
       return false;
   }
@@ -4477,6 +4469,10 @@ void ExpandEnvironment(
     if (!ev->BeginExport(symbol)) {
       // A shell invoked by an exported definition inherits the caller's
       // original value for that name, rather than expanding it recursively.
+      if (literals) {
+        literals->clear();
+        literals = nullptr;
+      }
       const std::string* original = InvocationEnvironmentValue(name);
       if (original)
         values->push_back(name + "=" + *original);
@@ -4504,14 +4500,14 @@ void GetMakeEnvironment(Evaluator* ev,
   ExpandEnvironment(ev, RecipeExportNames(ev, export_all), values, unsets);
 }
 
-// A silent shell no-op consumes no environment. After the first expansion,
-// unchanged literal bindings need no more work. Always expand expressions
-// that can have effects, and preserve each observed or scoped lookup.
+// Reuse only the literal part of recipe setup. Target-specific bindings,
+// observed reads and expressions with effects must be expanded every time.
+// Recursive transport is always added separately to each live command.
 void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
                                          std::vector<std::string>* unsets,
                                          bool discard) {
   if (ev_->recipe_export_all() || ev_->export_all_variables() ||
-      (ev_->current_scope() && ev_->current_scope()->exported().size()) ||
+      (ev_->current_scope() && ev_->current_scope()->HasExportChanges()) ||
       active_preparation || !ev_->CanSummarizePreparedOperations()) {
     GetMakeEnvironment(ev_, false, values, unsets);
     return;
@@ -4528,17 +4524,41 @@ void CommandEvaluator::RecipeEnvironment(std::vector<std::string>* values,
     export_names_ = RecipeExportNames(ev_, false);
     export_epoch_ = ev_->recipe_snapshot_epoch();
   }
-  if (discard && EmptyRecipeScope(ev_->current_scope()) &&
-      export_names_.size() <= 256 &&
-      g_flags.GraphOptimizationEnabled("evaluation")) {
-    if (!literal_exports_.empty() && BindingsCurrent(literal_exports_))
-      return;
-    literal_exports_.clear();
-    ExpandEnvironment(ev_, export_names_, values, unsets, &literal_exports_,
-                      &export_symbols_);
-  } else {
+  if (!EmptyRecipeScope(ev_->current_scope()) || export_names_.size() > 256 ||
+      !g_flags.GraphOptimizationEnabled("evaluation")) {
     ExpandEnvironment(ev_, export_names_, values, unsets, nullptr,
                       &export_symbols_);
+    return;
+  }
+  if (!literal_exports_.empty() &&
+      Symbol::GlobalBindingsCurrent(literal_exports_)) {
+    if (!discard) {
+      *values = literal_values_;
+      *unsets = literal_unsets_;
+    }
+    return;
+  }
+  literal_exports_.clear();
+  ExpandEnvironment(ev_, export_names_, values, unsets, &literal_exports_,
+                    &export_symbols_);
+  if (literal_exports_.empty())
+    return;
+  size_t remaining = 65536;
+  for (const auto* entries : {values, unsets}) {
+    for (const auto& entry : *entries) {
+      if (entry.size() > remaining) {
+        literal_exports_.clear();
+        return;
+      }
+      remaining -= entry.size();
+    }
+  }
+  if (discard) {
+    literal_values_ = std::move(*values);
+    literal_unsets_ = std::move(*unsets);
+  } else {
+    literal_values_ = *values;
+    literal_unsets_ = *unsets;
   }
 }
 
@@ -4769,7 +4789,7 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
   };
   if (!result.empty())
     RecipeEnvironment(&environment, &unsets,
-                      result.size() == 1 && silent_noop(result.front()));
+                      std::all_of(result.begin(), result.end(), silent_noop));
   for (Command& command : result) {
     command.shell = command_shell;
     command.shellflag = command_shellflag;
@@ -6878,7 +6898,8 @@ static bool ReplayEnvironmentAllowed(Evaluator* evaluator) {
 static bool PureReplayExpressions(const std::vector<Value*>& commands,
                                   Vars* scope,
                                   Evaluator* evaluator,
-                                  bool export_all) {
+                                  bool export_all,
+                                  std::vector<std::string>* reads) {
   if (export_all || !ReplayEnvironmentAllowed(evaluator))
     return false;
   constexpr size_t kExpressionBytesLimit = 1024 * 1024;
@@ -6924,6 +6945,8 @@ static bool PureReplayExpressions(const std::vector<Value*>& commands,
     if (!resolved_graph::BindingIdentity(name, var, &identity))
       return false;
   }
+  if (reads)
+    *reads = std::move(names);
   return true;
 }
 
@@ -7067,6 +7090,39 @@ std::optional<ComponentMetadataSafety> PrepareComponentMetadataSafety(
   return ComponentMetadataSafety{evaluator, recipe_epoch, effect_epoch};
 }
 
+static bool CheckPureReplay(const capsule_arena::SafetySummary& inspection,
+                            const std::vector<Value*>& commands,
+                            Vars* scope,
+                            Symbol lexical_output,
+                            bool export_all,
+                            Evaluator* evaluator,
+                            std::vector<std::string>* staged_reads,
+                            bool* name_metadata_safe,
+                            std::vector<std::string>* proof_reads = nullptr) {
+  if (inspection.enumeration || inspection.io || inspection.dynamic ||
+      inspection.conservative || inspection.observable_message ||
+      inspection.automatic_freshness || inspection.references_make ||
+      inspection.may_recurse ||
+      !PureReplayExpressions(commands, scope, evaluator, export_all,
+                             proof_reads))
+    return false;
+  PreparationNames metadata(commands, scope, lexical_output, export_all,
+                            evaluator, true);
+  std::unordered_set<std::string> automatic;
+  bool safe = metadata.Check(
+      staged_reads || name_metadata_safe || proof_reads ? &automatic : nullptr,
+      nullptr, nullptr, true);
+  if (name_metadata_safe && !automatic.empty())
+    *name_metadata_safe = false;
+  if (staged_reads && (inspection.automatic_dynamic || !automatic.empty() ||
+                       !metadata.AppendNames(staged_reads, 8192)))
+    safe = false;
+  if (proof_reads && (!automatic.empty() || metadata.target_dependent() ||
+                      !metadata.AppendNames(proof_reads, 256)))
+    proof_reads->clear();
+  return safe;
+}
+
 ProducerSafety CurrentProducerSafety(
     const std::vector<Value*>& commands,
     Vars* scope,
@@ -7093,23 +7149,10 @@ ProducerSafety CurrentProducerSafety(
       *pure_replay = true;
     return ProducerSafety::kSafe;
   }
-  if (pure_replay && !inspection.io && !inspection.dynamic &&
-      !inspection.conservative && !inspection.observable_message &&
-      !inspection.automatic_freshness && !inspection.references_make &&
-      !inspection.may_recurse &&
-      PureReplayExpressions(commands, scope, evaluator, export_all)) {
-    PreparationNames metadata(commands, scope, lexical_output, export_all,
-                              evaluator, true);
-    std::unordered_set<std::string> automatic;
-    *pure_replay = metadata.Check(
-        staged_reads || name_metadata_safe ? &automatic : nullptr, nullptr,
-        nullptr, true);
-    if (name_metadata_safe && !automatic.empty())
-      *name_metadata_safe = false;
-    if (staged_reads && (inspection.automatic_dynamic || !automatic.empty() ||
-                         !metadata.AppendNames(staged_reads, 8192)))
-      *pure_replay = false;
-  }
+  if (pure_replay)
+    *pure_replay =
+        CheckPureReplay(inspection, commands, scope, lexical_output, export_all,
+                        evaluator, staged_reads, name_metadata_safe);
   if (has_actual_inputs &&
       (inspection.io || inspection.dynamic || inspection.observable_message ||
        inspection.automatic_freshness))
@@ -7307,6 +7350,63 @@ static bool ScopedInspectionAllowed(Evaluator* evaluator) {
   return ReplayEnvironmentAllowed(evaluator) && !evaluator->current_scope() &&
          !evaluator->recipe_export_all() &&
          !evaluator->HasAnyRecipeTargetUpdates() && !FilesystemEffectsActive();
+}
+
+// The executor only needs the strict purity decision. Retain one successful
+// inspection, never an expansion or a freshness result. Exact scope bytes
+// cover target-local overrides even when the pattern has many instances.
+bool CanInspectCompilerRecipe(const DepNode& node, Evaluator* ev) {
+  if (!ev || !node.lexical_output.IsValid() ||
+      ev->HasRecipeTargetUpdates(node.lexical_output))
+    return false;
+  struct CompilerInspection {
+    StaticInspection checked;
+    std::string scope;
+    std::vector<std::string> absent;
+  };
+  CompilerInspection* previous = nullptr;
+  std::string scope;
+  if (node.cmds.size() == 1 && !node.actual_inputs.empty() &&
+      !node.export_all_variables && !active_preparation &&
+      g_flags.GraphOptimizationEnabled("evaluation") &&
+      ScopedInspectionAllowed(ev) && ev->CanSummarizePreparedOperations() &&
+      (!node.rule_vars ||
+       (node.rule_vars->size() <= 16 && !node.rule_vars->HasExportChanges())) &&
+      resolved_graph::ScopeIdentity(node.rule_vars, &scope) &&
+      scope.size() <= 32768) {
+    previous = &SessionService<CompilerInspection>();
+    if (previous->scope == scope && previous->checked.Current(node, ev) &&
+        std::none_of(
+            previous->absent.begin(), previous->absent.end(),
+            [](const auto& name) { return FindSymbol(name).IsValid(); })) {
+      RecordStatCounter("recipe.compiler_inspection_hits");
+      return true;
+    }
+  }
+  const auto inspection = InspectFrontendExpressions(
+      node.cmds, node.rule_vars, ev, !node.export_all_variables);
+  std::vector<std::string> reads;
+  if (!CheckPureReplay(inspection, node.cmds, node.rule_vars,
+                       node.lexical_output, node.export_all_variables, ev,
+                       nullptr, nullptr, previous ? &reads : nullptr))
+    return false;
+  if (previous && !reads.empty()) {
+    CompilerInspection next;
+    std::unordered_set<Symbol> bindings;
+    for (auto& name : reads) {
+      Symbol symbol = FindSymbol(name);
+      if (symbol.IsValid())
+        bindings.insert(symbol);
+      else if (name.size() <= 256)
+        next.absent.push_back(std::move(name));
+      else
+        return true;
+    }
+    next.checked.Remember(node, ev, bindings, {});
+    next.scope = std::move(scope);
+    *previous = std::move(next);
+  }
+  return true;
 }
 
 // The request-local proof and the persistent lookup keep separate evidence,

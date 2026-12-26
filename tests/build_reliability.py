@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 BIN = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
-MODES = ((), ("build",), ("--ninja", "--regen"))
+MODES = ((), ("--ninja",), ("--emit-ninja=.",))
 
 
 class Reliability(unittest.TestCase):
@@ -51,9 +51,128 @@ class Reliability(unittest.TestCase):
             return result
         return self.run_tool(*command)
 
+    def test_shuffle_preserves_inputs_barriers_and_seed(self):
+        self.fixture("all: a b c d\n\t@echo '$^ $<' >> ran\n"
+                     "a b c d:\n\t@echo $@ >> ran\n")
+        def order(*args):
+            self.put("ran", "")
+            self.run_tool(BIN, "-j1", *args)
+            return self.read("ran")
+        self.assertEqual(order("--shuffle=reverse"), "d\nc\nb\na\na b c d a\n")
+        self.assertEqual(order("--shuffle=reverse", "d", "b", "a"), "a\nb\nd\n")
+        self.assertEqual(order("--shuffle=57"), order("--shuffle=57"))
+        self.env["MAKEFLAGS"] = "--shuffle=reverse"
+        self.assertEqual(order("--shuffle=none"), "a\nb\nc\nd\na b c d a\n")
+        for guard in ("all: a b .WAIT c d\n", ".NOTPARALLEL:\nall: a b c d\n"):
+            self.put("Makefile", guard + "a b c d:\n\t@echo $@ >> ran\n")
+            self.assertEqual(order("--shuffle=reverse"), "a\nb\nc\nd\n")
+        self.put("Makefile", "all:\n\t@$(MAKE) -f child.mk\n")
+        self.put("child.mk", "sub: a b c\na b c:\n\t@echo $@ >> ran\n")
+        self.assertEqual(order("--shuffle=reverse"), "c\nb\na\n")
+        self.assertEqual(order("--shuffle=none"), "a\nb\nc\n")
+        self.assertNotIn("reproduce", self.run_tool(BIN, "--shuffle=xyz", status=2).stderr)
+        self.assertRegex(self.run_tool(BIN, "--shuffle", "missing", status=2).stderr,
+                         r"reproduce with --shuffle=\d+")
+
+    def test_compatibility_inspection_never_runs_producers(self):
+        self.fixture("all: input\n\t+@touch ran\ninput:\n\t@touch input\n"
+                     "special twin:\n\t@$(if 1,$(eval NAME=ok))touch $@\n"
+                     "unknown: absent\n")
+        def report(goal, status=0):
+            return json.loads(self.run_tool(BIN, "--check-compat", "--json", goal,
+                                            status=status).stdout)
+        self.assertEqual(report("all")["recommendation"], "either")
+        for flag in ("--shuffle=reverse", "--jobserver-style=pipe", "-q"):
+            result = self.run_tool(BIN, "--check-compat", "--json", flag, "all")
+            self.assertEqual(json.loads(result.stdout)["recommendation"], "direct")
+        goals = ("special", "twin")
+        summary = self.run_tool(BIN, "--check-compat", *goals).stdout
+        self.assertEqual(summary.count("$(eval)"), 1)
+        self.assertIn("1 more finding", summary)
+        self.assertIn("--json", summary)
+        detail = self.run_tool(BIN, "--check-compat", "--json", *goals)
+        self.assertCountEqual(json.loads(detail.stdout)["findings"], [
+            {"reason": "recipe_eval", "target": goal} for goal in goals
+        ])
+        self.assertEqual(report("unknown", 2)["recommendation"], "incomplete")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["Makefile"])
+        self.put("Makefile", "include generated.mk\nall:\n\t@touch ran\n"
+                 "generated.mk:\n\t+@touch generated.mk\n")
+        self.run_tool(BIN, "--check-compat", status=2)
+        self.assertFalse((self.root / "generated.mk").exists())
+
+    def test_auto_jobs_and_tracking_through_submake(self):
+        self.fixture("all:\n\t@$(MAKE) -C sub item.o\n")
+        self.put("sub/Makefile", "item.o: item.c\n\tclang -DVALUE=$(V) -c $< -o $@\n")
+        self.put("sub/item.c", "int val = VALUE;\n")
+        def jobs(*flags):
+            return json.loads(self.run_tool(BIN, *flags, "--why", "--json", "all").stdout)["jobs"]
+        self.assertEqual(jobs(), jobs("-j"))
+        self.assertEqual(jobs("-j1", "--jobs"), jobs())
+        self.assertEqual(jobs("-j", "-j7"), 7)
+        self.run_tool(BIN, "V=1")
+        obj = self.root / "sub/item.o"
+        first = obj.read_bytes()
+        cache = self.root / "sub/.openmktr/commands"
+        receipt, = cache.iterdir()
+        recorded = receipt.read_bytes()
+        self.run_tool(BIN, "--no-cache", "V=2")
+        self.assertNotEqual(obj.read_bytes(), first)
+        self.assertEqual(receipt.read_bytes(), recorded)
+        self.run_tool(BIN, "V=2")
+        self.assertNotEqual(receipt.read_bytes(), recorded)
+        old = obj.stat().st_mtime_ns
+        self.run_tool(BIN, "V=2")
+        self.assertEqual(obj.stat().st_mtime_ns, old)
+
+        for style in ("fifo", "pipe"):
+            flags = ("-j2", "--jobserver-style=" + style, "V=2")
+            self.run_tool(BIN, *flags)
+            old = obj.stat().st_mtime_ns
+            self.run_tool(BIN, *flags)
+            self.assertEqual(obj.stat().st_mtime_ns, old)
+
+    def test_cancel_inherited_modes_and_scope_jobserver_descriptors(self):
+        self.fixture("all:\n\t@$(MAKE) -f child.mk\n")
+        self.put("child.mk", "all: fail ok\nfail:\n\tfalse\nok:\n\t@touch wrong\n")
+        self.env["MAKEFLAGS"] = "ks"
+        result = self.run_tool(BIN, "-j1", "-S", "--no-silent", status=2)
+        self.assertIn("false", result.stdout)
+        self.assertFalse((self.root / "wrong").exists())
+        del self.env["MAKEFLAGS"]
+        self.put("Makefile", "all:\n\t@python3 fds.py closed\n\t+@python3 fds.py open\n")
+        self.put("fds.py", "import os, sys, re, stat\n"
+                 "pair = re.search(r'--jobserver-auth=(\\d+),(\\d+)', os.environ['MAKEFLAGS'])\n"
+                 "for fd in map(int, pair.groups()):\n"
+                 "    try: live = stat.S_ISFIFO(os.fstat(fd).st_mode)\n"
+                 "    except OSError: live = False\n"
+                 "    assert live == (sys.argv[1] == 'open')\n")
+        self.run_tool(BIN, "-j2", "--jobserver-style=pipe")
+
+    def test_inherited_pipe_preserves_bytes_and_blocking_mode(self):
+        self.fixture("all: a b c\n"
+                     "a b c:\n\t@python3 -c 'import time; time.sleep(.05)' \n"
+                     "broken:\n\t@false\n")
+        rd, wr = os.pipe()
+        try:
+            os.write(wr, b"Z")
+            for args in (["all"], ["-k", "broken", "all"]):
+                result = subprocess.run([BIN, *args], cwd=self.root, timeout=10,
+                                        env=self.env | {"MAKEFLAGS": f" -j2 --jobserver-auth={rd},{wr}"},
+                                        pass_fds=(rd, wr), capture_output=True)
+                self.assertEqual(result.returncode, 2 if "broken" in args else 0, result)
+                self.assertTrue(os.get_blocking(rd))
+                os.set_blocking(rd, False)
+                self.assertEqual(os.read(rd, 5), b"Z")
+                os.set_blocking(rd, True)
+                os.write(wr, b"Z")
+        finally:
+            os.close(rd)
+            os.close(wr)
+
     def test_switch_to_ninja_rebuilds_unknown_configuration_then_settles(self):
         for mode in MODES[1:]:
-            for features in ((), ("--enable_graph_optimization=pinned_recipes",)):
+            for features in ((), ("--internal-enable-graph-optimization=pinned_recipes",)):
                 with self.subTest(mode=mode, features=features):
                     self.fixture("all: result\nresult: source\n"
                                  "\t@echo $(MODE) > $@; echo $(MODE) >> log\n")
@@ -69,10 +188,11 @@ class Reliability(unittest.TestCase):
             for flags in ((), ("--strict-compat",)):
                 with self.subTest(mode=mode, flags=flags):
                     self.fixture("include settings.mk\nall:\n\t@touch ran\n")
-                    result = self.run_tool(BIN, *mode, *flags, status=1)
+                    failure = 2 if mode in MODES[:2] else 1
+                    result = self.run_tool(BIN, *mode, *flags, status=failure)
                     self.assertIn("settings.mk", result.stderr)
                     self.put("Makefile", "-include optional.mk\nsinclude local.mk\nall:\n\t@touch ran\n")
-                    result = self.run_tool(BIN, *mode, *flags, "-f", "Makefile", "-f", "absent.mk", status=1)
+                    result = self.run_tool(BIN, *mode, *flags, "-f", "Makefile", "-f", "absent.mk", status=failure)
                     self.assertIn("absent.mk", result.stderr)
                     self.assertFalse((self.root / "ran").exists())
                     self.run_tool(BIN, *mode, *flags)
@@ -88,20 +208,20 @@ class Reliability(unittest.TestCase):
                              "include ./declared.mk need.mk\ninclude deps.mk\n")
                 headers = "".join(f"header{i}.h:\n" for i in range(512))
                 self.put("deps.mk", headers + "declared.mk:\n")
-                failure = self.run_tool(BIN, *mode, status=1)
+                failure = self.run_tool(BIN, *mode, status=2 if mode in MODES[:2] else 1)
                 self.assertIn("need.mk", failure.stderr)
                 self.assertFalse((self.root / "ran").exists())
                 self.put("deps.mk", headers + "declared.mk ./need.mk:\n")
                 self.run_tool(BIN, *mode)
 
     def test_managed_collisions_preserve_all_public_paths(self):
-        for directory in (".", ".openmktr"):
+        for directory in (".", ".openmktr/ninja"):
             for name in ("env.sh", "ninja.sh", ".kati_stamp", "build.ninja"):
                 with self.subTest(directory=directory, name=name):
                     self.fixture("all:\n\t@touch ran\n")
                     original = self.put(f"{directory}/{name}", "handwritten")
-                    flags = ("--ninja_dir", ".") if directory == "." else ()
-                    error = self.run_tool(BIN, "build", *flags, "all", status=1)
+                    flags = ("--output-dir", ".") if directory == "." else ()
+                    error = self.run_tool(BIN, "--ninja", *flags, "all", status=2)
                     self.assertIn(name, error.stderr)
                     self.assertFalse(original.is_symlink())
                     self.assertEqual(original.read_text(), "handwritten")
@@ -124,22 +244,31 @@ class Reliability(unittest.TestCase):
             self.assertEqual(result.stdout, "")
         self.assertEqual(self.read("result"), "")
 
-    def test_ninja_flags_help_and_missing_executable(self):
+    def test_help_matches_entry_point(self):
+        self.fixture("$(shell touch ran)\n")
+        for args, usage in (((), "omktr"), (("--ninja",), "omktr --ninja"),
+                            (("--emit-ninja=.",), "omktr --emit-ninja=DIR")):
+            with self.subTest(args=args):
+                help_text = self.run_tool(BIN, *args, "--help").stdout
+                self.assertEqual(help_text, self.run_tool(BIN, *args, "-h").stdout)
+                self.assertTrue(help_text.startswith(f"Usage: {usage} [OPTIONS]"))
+                self.assertEqual(help_text.count("Usage:"), 1)
+                for flag in ("--ignore-errors", "--why", "--check-deps"):
+                    self.assertEqual(help_text.count(flag), 1)
+                for flag in ("--shuffle", "--check-compat", "--workspace", "--cache-info"):
+                    self.assertEqual(flag in help_text, not args)
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_ninja_flags_and_missing_executable(self):
         self.fixture("all:\n\t@echo ran > log\nworkspace:\n\t@echo literal > log\n")
-        for args in (("--regen",), ("--regen_debug",), ("--ninja_dir", "graphs"), ("--adopt-current",)):
-            self.assertIn("--ninja", self.run_tool(BIN, *args, status=1).stderr)
+        for args in (("--regen-debug",), ("--output-dir", "graphs"), ("--adopt-current",)):
+            self.assertIn("--ninja", self.run_tool(BIN, *args, status=2).stderr)
             self.assertFalse((self.root / "log").exists())
-        help_text = self.run_tool(BIN, "--help").stdout
-        for phrase in ("workspace --help", "monitor", "write-if-changed", "--why", "--ninja_dir", "--adopt-current"):
-            self.assertIn(phrase, help_text)
-        managed = self.run_tool(BIN, "build", "--help").stdout
-        self.assertIn("omktr build -C", managed)
-        self.assertNotEqual(help_text, managed)
-        self.assertIn("--help", self.run_tool(BIN, "--proifle", status=1).stderr)
+        self.assertIn("--help", self.run_tool(BIN, "--proifle", status=2).stderr)
         self.run_tool(BIN, "workspace")
         self.assertEqual(self.read("log"), "literal\n")
         self.env["PATH"] = str(self.root)
-        result = subprocess.run([BIN, "build", "all"], cwd=self.root, env=self.env,
+        result = subprocess.run([BIN, "--ninja", "all"], cwd=self.root, env=self.env,
                                 capture_output=True, text=True, timeout=15)
         if result.returncode:  # An absolute configured Ninja can still execute.
             self.assertIn("ninja --version", result.stderr)
@@ -151,7 +280,7 @@ class Reliability(unittest.TestCase):
     def test_everyday_make_cli(self):
         # A portable user project. Exercise the public CLI without internal
         # switches, relying only on the supported build image's own tools.
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 self.fixture("")
                 project = "small project"
@@ -195,11 +324,15 @@ class Reliability(unittest.TestCase):
                 self.assertEqual((root / "tested").read_text(), "10\n")
                 self.assertEqual((root / "child/env").read_text(), "debug\n")
                 self.assertEqual((root / "main.o").stat().st_mtime_ns, before[0])
+                outputs = [root / name for name in ("main.o", "value.o", "app")]
+                built = [path.stat().st_mtime_ns for path in outputs]
                 make("DESTDIR=stage", "install")
                 self.assertEqual(self.run_tool(root / "stage/bin/app").stdout, "10\n")
+                if not mode:
+                    self.assertEqual([path.stat().st_mtime_ns for path in outputs], built)
                 make("DESTDIR=stage", "uninstall")
                 self.assertFalse((root / "stage/bin/app").exists())
-                make("-k", "broken", "independent", status=1)
+                make("-k", "broken", "independent", status=2)
                 self.assertEqual((root / "independent.log").read_text(), "kept\n")
                 make("clean")
                 self.assertFalse((root / "app").exists())
@@ -265,6 +398,28 @@ class Reliability(unittest.TestCase):
             (self.root / "fail").unlink()
             self.build(mode, "all")
             self.assertTrue((self.root / "b").exists())
+
+    def test_assume_old_in_a_prepopulated_tree(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                self.fixture("out: input other\n\t@echo run >> log; cp input out\n"
+                             "separate: other\n\t@echo fresh > separate\n")
+                for name, value, stamp in (("other", "old", 10), ("out", "old", 20),
+                                           ("separate", "unknown", 20), ("input", "new", 30)):
+                    os.utime(self.put(name, value), (stamp, stamp))
+                self.build(mode, "-o", "input", "out", "separate")
+                self.assertEqual(self.read("out"), "old")
+                self.assertFalse((self.root / "log").exists())
+                self.assertEqual(self.read("separate").strip(), "fresh" if mode else "unknown")
+                self.build(mode, "out")
+                self.assertEqual(self.read("out"), "new")
+                self.put("input", "newer")
+                self.build(mode, "--assume-old", "input", "out")
+                self.assertEqual(self.read("log"), "run\n")
+                self.put("other", "changed")
+                self.build(mode, "-o", "input", "out")
+                self.assertEqual(self.read("out"), "newer")
+                self.assertEqual(self.read("log"), "run\nrun\n")
 
     def test_virtual_times_are_local_to_one_build(self):
         for mode in MODES:
@@ -339,7 +494,7 @@ class Reliability(unittest.TestCase):
         self.put("src", "ok")
         self.run_tool(BIN, "-q", "out", status=1)
         for arg in ("-t", "-q"):
-            result = self.run_tool(BIN, "build", arg, "out", status=2)
+            result = self.run_tool(BIN, "--ninja", arg, "out", status=2)
             self.assertIn("Direct", result.stderr)
         self.assertFalse((self.root / "out").exists())
         self.build((), "out")
@@ -362,7 +517,7 @@ class Reliability(unittest.TestCase):
     def test_preview_recursive_and_forced_commands(self):
         self.fixture("all:\n\t+@touch plus\n\t@$(MAKE) -C sub child\n\t@touch normal\n")
         self.put("sub/Makefile", "child:\n\t+@touch recursive\n")
-        result = self.run_tool(BIN, "build", "-n", "all")
+        result = self.run_tool(BIN, "--ninja", "-n", "all")
         self.assertIn("preview", result.stderr)
         self.assertFalse(any((self.root / p).exists() for p in ("normal", "plus", "sub/recursive")))
         self.run_tool(BIN, "-n", "all")
@@ -458,11 +613,11 @@ class Reliability(unittest.TestCase):
     def test_ninja_missingdeps_requires_current_graph(self):
         self.fixture("x.o: x.c\n\t@clang -MMD -MF x.d -c $< -o $@\n")
         self.put("x.c", "int x;\n")
-        audit = [BIN, "build", "--check-deps", "--fresh-scan", "--json",
+        audit = [BIN, "--ninja", "--check-deps", "--fresh-scan", "--json",
                  "--ninja-missingdeps", "x.o"]
         self.assertEqual(json.loads(self.run_tool(*audit, status=2).stdout)
                          ["ninja_missingdeps"], "stale_graph")
-        self.run_tool(BIN, "build", "x.o")
+        self.run_tool(BIN, "--ninja", "x.o")
         checked = json.loads(self.run_tool(*audit).stdout)
         self.assertEqual(checked["ninja_missingdeps"], "clear")
         self.assertIn("processed", checked["ninja_diagnostics"].lower())
@@ -505,14 +660,264 @@ class Reliability(unittest.TestCase):
                 if value == 1:
                     self.assertIn("wrong configuration", p.stderr)
 
+    def test_one_command_and_literal_goals(self):
+        goals = ("build", "workspace", "run", "compare", "monitor", "status", "write-if-changed")
+        self.fixture(".PHONY: " + " ".join(goals) + "\n" +
+                     " ".join(goals) + ":\n\t@echo $@ >> log\n"
+                     "nested:\n\t@$(MAKE) build workspace\n")
+        self.run_tool(BIN, *goals)
+        self.run_tool(BIN, "nested")
+        self.assertEqual(self.read("log").splitlines(), [*goals, "build", "workspace"])
+        self.assertFalse((self.root / ".openmktr/ninja/build.ninja").exists())
+        help_text = self.run_tool(BIN, "--help").stdout
+        for obsolete in ("--make-compat", "--engine=ninja", "--track-commands",
+                         "--recursive_cache", "--enable_graph_optimization=monitor",
+                         "--detect-depfiles", "--regen", "--explain", "--list"):
+            self.assertNotIn(obsolete + " ", help_text)
+            self.run_tool(BIN, obsolete, status=2)
+        self.run_tool(BIN, "--ninja", "--emit-ninja=graph", status=2)
+        self.run_tool(BIN, "--output-dir=x", "--emit-ninja=y", status=2)
+        self.run_tool(BIN, "--emit-ninja=graph", "build")
+        self.assertFalse((self.root / "build.ninja").exists())
+        self.run_tool("sh", "graph/ninja.sh")
+        self.assertEqual(self.read("log").splitlines()[-1], "build")
+
+    def test_automatic_jobs_sequence_goals_and_share_prerequisites(self):
+        self.fixture(".PHONY: clean all test shared\n"
+                     "clean:\n\t@sleep .05; rm -f output\n"
+                     "all test: output shared\n\t@test -f output\n"
+                     "output: input\n\t@cp input output\n"
+                     "shared:\n\t@echo once >> visits\n")
+        self.put("input", "new")
+        self.put("output", "old")
+        self.run_tool(BIN, "clean", "all", "test")
+        self.assertEqual(self.read("output"), "new")
+        self.assertEqual(self.read("visits"), "once\n")
+
+    def test_validated_graph_and_scoped_cache_management(self):
+        self.fixture("answer: input\n\t@cp $< $@\n")
+        self.put("input", "one")
+        state = self.root / ".openmktr"
+        for args in (("--cache-info",), ("--cache-clear",), ("--why", "answer"),
+                     ("--targets",), ("-n", "answer")):
+            self.run_tool(BIN, *args)
+        self.assertFalse(state.exists())
+        self.run_tool(BIN, "--no-cache")
+        self.assertFalse(state.exists())
+        self.run_tool(BIN, "--profile")
+        self.assertIn("Validated graph reused", self.run_tool(BIN, "--profile").stderr)
+        self.assertNotIn("Validated graph reused", self.run_tool(BIN, "--no-cache", "--profile").stderr)
+        graph = state / "graph"
+        self.assertIn("1 record", self.run_tool(BIN, "--cache-info").stdout)
+        graph.write_bytes(graph.read_bytes()[:-4])
+        self.assertNotIn("Validated graph reused", self.run_tool(BIN, "--profile").stderr)
+        self.put("input", "two")
+        self.run_tool(BIN, "--profile")
+        self.assertEqual(self.read("answer"), "two")
+        self.put(".openmktr/commands/v1-42", "unrelated")
+        self.put(".openmktr/ninja/build.ninja", "owned separately")
+        self.run_tool(BIN, "--cache-clear", "answer", status=2)
+        self.assertTrue(graph.is_file())
+        self.run_tool(BIN, "--cache-clear")
+        self.assertFalse(graph.exists())
+        self.assertEqual(self.read(".openmktr/commands/v1-42"), "unrelated")
+        self.assertEqual(self.read(".openmktr/ninja/build.ninja"), "owned separately")
+        self.assertEqual(self.read("answer"), "two")
+        graph.write_text("foreign")
+        self.run_tool(BIN)
+        self.run_tool(BIN, "--cache-clear")
+        self.assertEqual(graph.read_text(), "foreign")
+
+    def test_cache_refuses_symlinked_directory(self):
+        self.fixture("out: in\n\t@cp in out\n")
+        self.put("in", "data")
+        self.put("elsewhere/graph", "protected")
+        (self.root / ".openmktr").symlink_to("elsewhere")
+        self.run_tool(BIN)
+        self.run_tool(BIN, "--cache-clear", status=2)
+        self.assertEqual(self.read("elsewhere/graph"), "protected")
+
+    def test_directory_rules_require_a_dependency(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                self.fixture("all: docs/site/info out/result\n"
+                             "docs/site/info:\n\t@mkdir -p docs/site\n\t@echo ready > $@\n"
+                             "out/result: | out/\n\t@echo ready > $@\n"
+                             "%/:\n\t@test '$@' = out/\n\t@mkdir $@\n\t@echo $@ >> log\n")
+                self.build(mode)
+                self.assertEqual(self.read("log"), "out/\n")
+                self.assertEqual(self.read("docs/site/info"), "ready\n")
+                self.assertEqual(self.read("out/result"), "ready\n")
+
+    def test_implicit_header_capture(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                self.fixture("all: app other.o\napp: unit.o\n\t@clang $< -o $@\n"
+                             "%.o: %.c\n\t@clang -c $<\n")
+                self.put("unit.c", '#include "nested.h"\n#include <stdio.h>\n'
+                         'int main(void) {printf("%d", VALUE);}\n')
+                self.put("nested.h", '#include "value file.h"\n')
+                self.put("other.c", "int other;\n")
+                self.put("unit.d", "project data")
+                h = self.put("value file.h", "#define VALUE 1\n")
+                self.build(mode)
+                self.assertEqual(self.run_tool("./app").stdout, "1")
+                stamps = {name: (self.root / name).stat().st_mtime_ns
+                          for name in ("other.o", "unit.o")}
+                self.build(mode)
+                for name, stamp in stamps.items():
+                    self.assertEqual((self.root / name).stat().st_mtime_ns, stamp)
+                stamp = h.stat().st_mtime_ns
+                h.write_text("#define VALUE 2\n")
+                if not mode:
+                    os.utime(h, ns=(stamp, stamp))
+                    self.run_tool(BIN, "-q", status=1)
+                    dry = self.run_tool(BIN, "-n")
+                    self.assertNotIn("-MMD", dry.stdout)
+                    self.assertEqual(self.run_tool("./app").stdout, "1")
+                self.build(mode)
+                self.assertEqual(self.run_tool("./app").stdout, "2")
+                self.assertEqual((self.root / "other.o").stat().st_mtime_ns, stamps["other.o"])
+                self.assertEqual(self.read("unit.d"), "project data")
+                self.assertFalse(list((self.root / ".openmktr").glob(".deps-*")))
+
+    def test_failed_compile_never_commits_header_record(self):
+        self.fixture("a.o: a.c\n\t@clang -c a.c\n")
+        self.put("a.c", '#include "v.h"\nint n = VALUE;\n')
+        header = self.put("v.h", "#define VALUE 42\n")
+        self.run_tool(BIN)
+        header.unlink()
+        self.run_tool(BIN, "-q", status=1)
+        self.run_tool(BIN, status=2)
+        self.assertFalse(list((self.root / ".openmktr").glob(".deps-*")))
+        self.run_tool(BIN, "-q", status=1)
+        header.write_text("#define VALUE 43\n")
+        self.run_tool(BIN)
+        self.run_tool(BIN, "-q")
+
+    def test_install_exports_and_actual_compiler_inputs(self):
+        self.fixture("all: unit.o\nunit.o: unit.c\n\t@cat message\n"
+                     "\t@clang $(CFLAGS) -c $<\ninstall: unit.o\n\t@cp $< $(PREFIX)\n")
+        self.put("unit.c", "int n;\n")
+        self.put("message", "compiling")
+        self.run_tool(BIN)
+        obj = self.root / "unit.o"
+        before = obj.stat().st_mtime_ns
+        self.run_tool(BIN, "DESTDIR=stage", "PREFIX=installed", "prefix=local", "install")
+        self.assertEqual(before, obj.stat().st_mtime_ns)
+        self.assertEqual(obj.read_bytes(), (self.root / "installed").read_bytes())
+        self.run_tool(BIN, "-q")
+        self.run_tool(BIN, "CFLAGS=-O2", "-q", status=1)
+        self.run_tool(BIN, "CPATH=include", "-q", status=1)
+
+    def test_prefix_can_still_change_a_compile_or_companion_step(self):
+        self.fixture("a.o: a.c\n\t@clang -DV=$(PREFIX) -c $<\n"
+                     "b.o: a.c\n\t@clang -c $< -o $@\n\t@echo $$PREFIX > message\n")
+        self.put("a.c", "#ifndef V\n#define V 0\n#endif\nint n = V;\n")
+        self.run_tool(BIN, "PREFIX=1", "a.o", "b.o")
+        before = (self.root / "a.o").read_bytes()
+        self.run_tool(BIN, "PREFIX=2", "a.o", "b.o")
+        self.assertNotEqual(before, (self.root / "a.o").read_bytes())
+        self.assertEqual(self.read("message"), "2\n")
+
+    def test_compiler_depfile_and_nonexecuting_queries(self):
+        self.fixture("unit.o: unit.c\n\t@clang $(CFLAGS) -MMD -MF unit.d -c $< -o $@\n"
+                     "\t@echo compile >> visits\n")
+        self.put("unit.c", '#include "value.h"\nint n = VALUE;\n')
+        header = self.put("value.h", "#define VALUE 1\n")
+        self.run_tool(BIN)
+        self.run_tool(BIN, "-j2")
+        self.run_tool(BIN, "-q")
+        stamp = header.stat().st_mtime_ns
+        header.write_text("#define VALUE 2\n")
+        os.utime(header, ns=(stamp, stamp))
+        self.run_tool(BIN, "-q", status=1)
+        for flags, reason in (([], "compiler inputs"), (["CFLAGS=-O1"], "compiler command")):
+            report = self.run_tool(BIN, "--why", "--json", *flags)
+            item = json.loads(report.stdout)["targets"][-1]
+            self.assertEqual(item["reason_code"], "compiler_changed")
+            self.assertIn(reason, item["decision"])
+        self.assertEqual(self.read("visits"), "compile\n")
+        self.run_tool(BIN)
+        self.run_tool(BIN, "-q")
+        self.assertEqual(self.read("visits"), "compile\ncompile\n")
+        self.run_tool(BIN, "--cache-clear")
+        self.run_tool(BIN, "-q", status=1)
+
+    def test_current_compiler_does_not_expand_make_side_effects(self):
+        for effect in ("$(shell echo extra >> side)", "$(file >>side,extra)"):
+            with self.subTest(effect=effect):
+                self.fixture("a.o: a.c\n\t@" + effect + "clang -c a.c -o a.o\n")
+                self.put("a.c", "int x;\n")
+                self.run_tool(BIN)
+                self.run_tool(BIN)
+                self.run_tool(BIN, "-q")
+                self.assertEqual(self.read("side"), "extra\n")
+
+    def test_target_append_follows_replaced_global(self):
+        for change, expected in ((":= new", "new suffix"),
+                                 ("+= more", "hello more suffix")):
+            with self.subTest(change=change):
+                self.fixture(
+                    ".PHONY: prepare\nall: prepare future.o\n"
+                    f"prepare:\n\t@$(eval X {change})echo prep\n"
+                    "future.o: X += suffix\nX = hello\n"
+                    "future.o: future.c\n\t@echo $(X)\n")
+                self.put("future.c", "")
+                for args in (("-n",), ()):
+                    result = self.run_tool(BIN, "-j1", *args)
+                    self.assertIn(expected, result.stdout)
+
+    def test_late_target_append_tracks_compiler_headers(self):
+        self.fixture(
+            "FLAGS = -DA=1\nall: prep a.o\n.PHONY: prep\n"
+            "prep:\n\t@$(eval FLAGS += -DB=2):\na.o: FLAGS += -DC=3\n"
+            "a.o: a.c\n\t@clang $(FLAGS) -c $< -o $@\n")
+        self.put("a.c", '#include "dep.h"\nint value = A+B+C+D;\n')
+        self.put("dep.h", "#define D 4\n")
+        self.run_tool(BIN, "-j1")
+        old = (self.root / "a.o").read_bytes()
+        self.put("dep.h", "#define D 5\n")
+        self.run_tool(BIN, "-j1")
+        self.assertNotEqual((self.root / "a.o").read_bytes(), old)
+
+    def test_compiler_purity_tracks_scope_and_late_global_changes(self):
+        self.fixture(
+            "all: a.o b.o local.o update c.o\n"
+            "FLAGS = -DNUM=1\n"
+            "local.o: FLAGS = $(file >>side,local)-DNUM=2\n"
+            ".PHONY: update\n"
+            "update:\n\t@$(eval FLAGS = $$(file >>side,global)-DNUM=3):\n"
+            "%.o: %.c\n\t@clang $(FLAGS) -c $< -o $@\n")
+        for name in "a b local c".split():
+            self.put(name + ".c", "int value = NUM;\n")
+        self.env = {name: value for name, value in self.env.items()
+                    if name in ("PATH", "ASAN_OPTIONS", "UBSAN_OPTIONS")}
+        self.env["HOME"] = str(self.root)
+        self.run_tool(BIN, "-j1")
+        self.assertEqual(self.read("side"), "local\nglobal\n")
+        self.run_tool(BIN, "-j1", "--stats-json=stats.json")
+        counters = json.loads(self.read("stats.json"))["counters"]
+        self.assertGreater(counters.get("recipe.compiler_inspection_hits", 0), 0)
+        self.assertEqual(self.read("side"), "local\nglobal\n")
+
+    def test_compiler_staging_path_in_arguments_still_matters(self):
+        self.fixture('a.o: a.c\n\t@clang -DVALUE=$(DESTDIR) -c $< -o $@\n')
+        self.put("a.c", "int number = VALUE;\n")
+        self.run_tool(BIN, "DESTDIR=1")
+        output = self.root / "a.o"
+        before = output.read_bytes()
+        self.run_tool(BIN, "DESTDIR=2")
+        self.assertNotEqual(before, output.read_bytes())
+
     def test_direct_command_tracking(self):
         self.fixture("app: app.c\n\t@clang -DVALUE=$(VALUE) $< -o $@\n\t@echo run >> log\n")
         self.put("app.c", '#include <stdio.h>\nint main(void){printf("%d",VALUE);}\n')
         for value in (1, 1, 2, 2):
-            self.build((), "app", f"VALUE={value}", "--track-commands")
+            self.build((), "app", f"VALUE={value}")
             self.assertEqual(self.run_tool("./app").stdout, str(value))
         self.assertEqual(self.read("log"), "run\nrun\n")
-        self.run_tool(BIN, "--track-commands", "-q", "app", "VALUE=3", status=1)
+        self.run_tool(BIN, "-q", "app", "VALUE=3", status=1)
         self.assertEqual(self.read("log"), "run\nrun\n")
 
     def test_unique_inputs_skip_current_jobs_without_losing_edits_or_errors(self):
@@ -524,7 +929,7 @@ class Reliability(unittest.TestCase):
         for i in range(count):
             os.utime(self.put(f"i{i}", "old"), (1, 1))
             os.utime(self.put(f"o{i}", "old"), (2, 2))
-        self.build((), "--stat_logs=off", "--stats_json=report.json", "all")
+        self.build((), "--stat-logs=off", "--stats-json=report.json", "all")
         stats = json.loads(self.read("report.json"))
         self.assertEqual(stats["counters"]["scheduler_nodes"], 1)
         self.put("i17", "updated")
@@ -551,7 +956,7 @@ class Reliability(unittest.TestCase):
             self.build(mode, "all")
             for i in range(40):
                 self.assertEqual(self.read(f"dest{i}"), f"two words:{i}")
-            graph = self.read(".openmktr/build.ninja" if mode == ("build",) else "build.ninja")
+            graph = self.read(".openmktr/ninja/build.ninja" if mode == ("--ninja",) else "build.ninja")
             self.assertLess(graph.count("if [ -r "), 6)
             before = (self.root / "dest1").stat().st_mtime_ns
             self.build(mode, "all")

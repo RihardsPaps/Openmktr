@@ -71,7 +71,7 @@ for layout in ("in-source", "out-of-source"):
     configure = "./configure" if layout == "in-source" else str(source / "configure")
     run(build, f"{layout}-configure", configure)
     require((build / "po/Makefile").is_file(), f"Missing {build / 'po/Makefile'}")
-    run(build, f"{layout}-convert", str(tool), "--ninja", "--regen",
+    run(build, f"{layout}-convert", str(tool), "--emit-ninja=.",
         "CC=clang", "HOSTCC=clang", "HOSTCXX=clang++", "-f", "Makefile", "all")
     run(build, f"{layout}-parallel", "sh", "ninja.sh", "-j12", "all")
     run(build, f"{layout}-repeat", "sh", "ninja.sh", "-j12", "all")
@@ -90,7 +90,7 @@ for layout in ("in-source", "out-of-source"):
     run(build, f"{layout}-incremental", "sh", "ninja.sh", "-j12", "all")
     require(object_file.stat().st_mtime_ns > before,
             f"Touching src/tar.c did not rebuild {object_file}")
-    run(build, f"{layout}-regenerate", str(tool), "--ninja", "--regen",
+    run(build, f"{layout}-regenerate", str(tool), "--emit-ninja=.",
         "CC=clang", "HOSTCC=clang", "HOSTCXX=clang++", "-f", "Makefile", "all")
 
     # Capture the child error hidden by the issue's abbreviated FAILED line.

@@ -1,4 +1,8 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse proven compiler recipe purity across equivalent live bindings.
+// Reuse observed metadata and collect dependencies only on real compiles.
+// Order automatic goals and verify safe compiler recipes and inputs.
+// Shuffle Direct scheduling independently from Make automatic variables.
 // Avoid reporting a no-op for questions, errors and timestamp updates.
 // Check newly visited source leaves before queuing an unchanged consumer.
 // Record ready, admission, recipe and dependency events for opt-in timelines.
@@ -69,7 +73,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
@@ -88,9 +94,9 @@
 #include "inspection.h"
 #include "jobserver.h"
 #include "log.h"
-#include "ninja.h"
 #include "process.h"
 #include "ready_queue.h"
+#include "recursive_cache.h"
 #include "stats.h"
 #include "strutil.h"
 #include "symtab.h"
@@ -324,11 +330,7 @@ class Executor {
     FileStamp output = kNotExist;
     FileStamp latest = kIgnoredEdge;
     FileStamp skipped_for = kNotExist;
-    const NamedDepNode& Input() const {
-      return edge < node.order_onlys.size()
-                 ? node.order_onlys[edge]
-                 : node.deps[edge - node.order_onlys.size()];
-    }
+    size_t scheduled = 0;
     size_t edge = 0;
     bool failed = false;
   };
@@ -490,6 +492,61 @@ class Executor {
     }
   }
 
+  // Only reorder traversal. Automatic variables, grouped outputs and
+  // freshness decisions must still see the original dependency lists.
+  template <typename T>
+  void Shuffle(std::vector<T>* values) {
+    if (g_flags.shuffle_reverse) {
+      std::reverse(values->begin(), values->end());
+    } else {
+      if (!random_)
+        random_ = std::make_unique<std::mt19937>(g_flags.shuffle_seed);
+      std::shuffle(values->begin(), values->end(), *random_);
+    }
+  }
+
+  // Filter cheap non-compiler targets before doing any evaluator work. Linking
+  // with a compiler driver is covered by looking at object inputs as well.
+  bool MayCompile(const DepNode& node) const {
+    if (runtime_bootstrap_ || g_flags.generate_ninja || g_flags.is_touch ||
+        node.cmds.empty() || node.is_phony || node.grouped || node.oneshell ||
+        node.vpath_provider.IsValid() || !node.DoubleColon().inputs.empty())
+      return false;
+    if (GetExt(node.output.str()) == ".o")
+      return true;
+    for (const auto& input : node.deps) {
+      auto ext = GetExt(input.first.str());
+      if (ext == ".c" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
+          ext == ".C" || ext == ".o" || ext == ".s" || ext == ".S")
+        return true;
+    }
+    return false;
+  }
+
+  size_t ScheduleEdge(const DepNode& n, size_t edge) {
+    const size_t count = n.deps.size() + n.order_onlys.size();
+    if (count < 2 || n.is_notparallel || !n.wait_groups.empty())
+      return edge;
+    if (!g_flags.ShuffleEnabled()) {
+      return edge < n.deps.size() ? edge + n.order_onlys.size()
+                                  : edge - n.deps.size();
+    }
+    auto& order = orders_[&n];
+    if (order.empty()) {
+      order.resize(count);
+      std::iota(order.begin(), order.end(), 0);
+      std::rotate(order.begin(), order.begin() + n.order_onlys.size(),
+                  order.end());
+      Shuffle(&order);
+    }
+    return order[edge];
+  }
+
+  static const NamedDepNode& Input(const DepNode& n, size_t index) {
+    return index < n.order_onlys.size() ? n.order_onlys[index]
+                                        : n.deps[index - n.order_onlys.size()];
+  }
+
   void RunSerial(const DepNode& root) {
     ScopedVisitStack<Visit> stack;
     stack.emplace(root);
@@ -500,7 +557,8 @@ class Executor {
         const DepNode& n = visit.node;
         const bool skipped = visit.skipped_for != kNotExist;
         if (visit.edge < n.order_onlys.size() + (skipped ? 0 : n.deps.size())) {
-          stack.emplace(*visit.Input().second);
+          visit.scheduled = skipped ? visit.edge : ScheduleEdge(n, visit.edge);
+          stack.emplace(*Input(n, visit.scheduled).second);
           result = StartNode(stack.top(), n.output.c_str(), &n, nullptr);
           continue;
         }
@@ -518,8 +576,8 @@ class Executor {
       if (stack.empty())
         return;
       Visit& parent = stack.top();
-      ObserveChild(parent, parent.Input(),
-                   parent.edge < parent.node.order_onlys.size(), *result);
+      ObserveChild(parent, Input(parent.node, parent.scheduled),
+                   parent.scheduled < parent.node.order_onlys.size(), *result);
       ++parent.edge;
       result.reset();
     }
@@ -585,9 +643,10 @@ class Executor {
     // below it. Ordinary targets can take the timestamp fast path without
     // expanding their recipes, as in the original lazy executor behavior.
     struct stat output_stat;
+    bool have_output = !n.is_phony && !n.cmds.empty() &&
+                       stat(n.output.c_str(), &output_stat) == 0;
     const bool output_is_directory =
-        !n.is_phony && stat(n.output.c_str(), &output_stat) == 0 &&
-        S_ISDIR(output_stat.st_mode);
+        have_output && S_ISDIR(output_stat.st_mode);
 
     // Separate submakes may discover the same timestamp-based producer
     // after the parent graph was scheduled. Hold ownership through the
@@ -599,50 +658,33 @@ class Executor {
     auto ownership = shared_output
                          ? LockSiblingOutput(n.output.str(), g_flags.make_level)
                          : ScopedFd(-1);
-    if (ownership.get() >= 0)
-      output_ts = FileStamp::Read(n.output.c_str());
+    if (ownership.get() >= 0) {
+      have_output = stat(n.output.c_str(), &output_stat) == 0;
+      output_ts = have_output ? FileStamp::FromStat(output_stat) : kNotExist;
+    }
     if (Cancelled())
       return Complete(visit, NodeOutcome::Failed, output_ts);
 
-    bool command_changed = false, expanded = false;
+    const char* compiler_reason = nullptr;
+    bool expanded = false;
     std::vector<Command> commands;
-    std::string command_owner, command_record;
-    if (g_flags.track_commands && !runtime_bootstrap_ &&
-        !g_flags.generate_ninja && !n.cmds.empty() && !n.is_phony &&
-        !output_is_directory && n.DoubleColon().inputs.empty() &&
-        !g_flags.is_touch && !g_flags.explain) {
-      // Tracking opts into expansion even on a timestamp hit. Reuse the
-      // expansion for execution so Make functions are never evaluated twice.
+    CompilerRecord record;
+    if (!output_is_directory && MayCompile(n)) {
       std::lock_guard<std::mutex> lock(eval_mu_);
-      commands = ce_.Eval(n, output_ts);
-      expanded = true;
-      bool compile = false;
-      std::string identity;
-      AppendGraphString(std::filesystem::current_path().string(), &identity);
-      for (const Command& command : commands) {
-        compile |= IsCompilerCommand(command.cmd);
-        AppendGraphString(command.cmd, &identity);
-        AppendGraphString(command.shell, &identity);
-        for (const auto& value : command.environment)
-          AppendGraphString(value, &identity);
-        for (const auto& name : command.unset_environment)
-          AppendGraphString(name, &identity);
-      }
-      if (compile) {
-        for (const char* key : {"PATH", "CPATH", "C_INCLUDE_PATH",
-                                "CPLUS_INCLUDE_PATH", "SDKROOT"}) {
-          const char* value = getenv(key);
-          AppendGraphString(value ? value : "", &identity);
-        }
-        command_owner =
-            ".openmktr/direct-commands/" + GraphDigest(n.output.str());
-        command_record = "OMKTR_RECIPE1\n" + GraphDigest(identity) + "\n";
-        std::string previous;
-        command_changed =
-            !ReadRecipeOutputReceipt(command_owner, 4096, &previous) ||
-            previous != command_record + GetOutputStamp(n.output.str());
+      // Use the same effect analysis as graph reuse. Never run a Make
+      // function just to find out whether a current target is a compiler.
+      if (graph_capsule::CanInspectCompilerRecipe(n, ce_.evaluator())) {
+        commands = ce_.Eval(n, output_ts);
+        expanded = true;
+        ScopedFileObservations observations(true, &ce_.observations());
+        compiler_reason = record.Check(
+            n.output.str(), commands, have_output ? &output_stat : nullptr,
+            !n.depfile_var && g_flags.GraphOptimizationEnabled("depfiles"));
+        if (record.tracked())
+          ++compiler_checks_;
       }
     }
+    const bool command_changed = compiler_reason != nullptr;
     const bool forced =
         (command_changed || g_flags.always_make) && !n.cmds.empty();
     if (g_flags.trace_commands && !n.cmds.empty()) {
@@ -651,16 +693,17 @@ class Executor {
       fprintf(stderr, "%s:%d: [level %d] %s: %s\n",
               loc.filename ? loc.filename : "<input>", loc.lineno,
               g_flags.make_level, n.output.c_str(),
-              command_changed ? "compiler command or output identity changed"
-                              : DecideFreshness(Resolution(n, output_ts),
-                                                latest, n.is_phony, forced)
-                                    .explanation());
+              command_changed && output_ts.exists()
+                  ? compiler_reason
+                  : DecideFreshness(Resolution(n, output_ts), latest,
+                                    n.is_phony, forced)
+                        .explanation());
     }
     if (!forced &&
         !DecideFreshness(Resolution(n, output_ts), latest, n.is_phony)
              .dirty() &&
         !output_is_directory && n.DoubleColon().inputs.empty()) {
-      ExplainNode(n, output_ts, "up to date");
+      ExplainNode(n, output_ts, "up to date", expanded ? &commands : nullptr);
       return Complete(visit, NodeOutcome::Succeeded, output_ts);
     }
 
@@ -840,7 +883,8 @@ class Executor {
           logical_ts = FileStamp::Updated();
       }
       const char* reason =
-          forced ? "outdated: forced by -B"
+          command_changed && output_ts.exists() ? compiler_reason
+          : forced && !command_changed          ? "outdated: forced by -B"
           : n.is_phony || output_ts == kNotExist
               ? DecideFreshness(output_ts, latest, n.is_phony).explanation()
           : !group_needs_build.empty()
@@ -877,6 +921,8 @@ class Executor {
     if (n.grouped && !output_stamp.empty())
       for (Symbol peer : n.implicit_outputs)
         peers.emplace_back(peer, GetOutputStamp(peer.str()));
+    if (!dry_run)
+      record.Prepare(&commands);
     for (const Command& command : commands) {
       if (command.double_colon_group != static_cast<size_t>(-1))
         needs_build_.store(true, std::memory_order_relaxed);
@@ -962,15 +1008,8 @@ class Executor {
       break;
     }
 
-    if (ran_recipe && !node_failed && !dry_run && !command_owner.empty()) {
-      std::error_code error;
-      std::filesystem::create_directories(".openmktr/direct-commands", error);
-      if (error)
-        ERROR("cannot create Direct command directory: %s",
-              error.message().c_str());
-      WriteNinjaRecipeState(command_owner,
-                            command_record + GetOutputStamp(n.output.str()));
-    }
+    if (ran_recipe && !node_failed && !dry_run && record.tracked())
+      record.Save(n.output.str());
     if (ran_recipe && !node_failed && !bootstrap_owner.empty()) {
       if (bootstrap_identity.empty()) {
         // A previous dynamic recipe can no longer certify this output.
@@ -1017,7 +1056,9 @@ class Executor {
             mode == Flags::OutputSync::kNone ? RedirectStderr::NONE
                                              : RedirectStderr::STDOUT,
             nullptr, acquire_job_token, output, g_flags.make_level + 1,
-            &command.environment, &command.unset_environment, {}, admitted);
+            &command.environment, &command.unset_environment, {}, admitted,
+            g_flags.jobserver_read >= 0 &&
+                (command.force_run || IsRecursiveKatiCommand(command.cmd)));
       };
       auto emit = [this](std::string_view data) {
         std::lock_guard<std::mutex> lock(output_mu_);
@@ -1118,13 +1159,43 @@ class Executor {
     return !files.empty() && Flags::MatchesFile(output, files);
   }
 
-  void RunRoots(const std::vector<NamedDepNode>& roots) {
+  void RunRoots(const std::vector<NamedDepNode>& original) {
+    std::vector<NamedDepNode> reordered;
+    if (g_flags.ShuffleEnabled() && original.size() > 1 &&
+        !original.front().second->is_notparallel) {
+      reordered = original;
+      Shuffle(&reordered);
+    }
+    const auto& roots = reordered.empty() ? original : reordered;
     if (!parallel_) {
       for (const auto& root : roots)
         RunSerial(*root.second);
       return;
     }
-    RunReadyGraph(roots);
+    if (g_flags.automatic_jobs && roots.size() > 1 && !runtime_bootstrap_ &&
+        !g_flags.ShuffleEnabled()) {
+      // Resolve timestamps for the next goal only after the previous goal's
+      // effects (e.g. clean) have completed. Keep shared prerequisites once.
+      for (const auto& root : roots) {
+        if (Cancelled())
+          break;
+        if (!done_.count(root.second->output))
+          RunReadyGraph({root});
+      }
+    } else {
+      RunReadyGraph(roots);
+    }
+  }
+
+  bool TrackedCompiler() const { return compiler_checks_ != 0; }
+
+  void Profile() const {
+    size_t built = 0;
+    for (const auto& item : done_)
+      built += item.second.outcome == NodeOutcome::Built;
+    fprintf(stderr,
+            "Targets examined: %zu, rebuilt: %zu, compiler checks: %zu\n",
+            done_.size(), built, compiler_checks_);
   }
 
   bool BuiltIntermediate() const { return built_intermediate_; }
@@ -1185,7 +1256,7 @@ class Executor {
         if (present && S_ISREG(metadata.st_mode) && !node->cmds.empty() &&
             !node->deps.empty() && node->deps.size() <= 8 &&
             !g_flags.always_make && !g_flags.explain &&
-            !g_flags.trace_commands && !g_flags.track_commands &&
+            !g_flags.trace_commands && !MayCompile(*node) &&
             g_flags.what_if_files.empty() && g_flags.old_files.empty() &&
             !g_flags.make_level && !node->is_phony && !node->intermediate &&
             !node->vpath_provider.IsValid() && node->order_onlys.empty() &&
@@ -1247,9 +1318,7 @@ class Executor {
           const size_t inputs = node.order_onlys.size() + node.deps.size();
           const DepNode* child;
           if (edge < inputs) {
-            child = edge < node.order_onlys.size()
-                        ? node.order_onlys[edge].second
-                        : node.deps[edge - node.order_onlys.size()].second;
+            child = Input(node, ScheduleEdge(node, edge)).second;
           } else {
             auto orders = inherited_orders_.find(node.output);
             if (orders == inherited_orders_.end() ||
@@ -1278,6 +1347,8 @@ class Executor {
               continue;
             }
           }
+          if (done_.count(child->output))
+            continue;
           const auto found = ids.find(child->output);
           const bool discovered = found == ids.end();
           const size_t child_id =
@@ -1368,6 +1439,8 @@ class Executor {
     }
   }
 
+  std::unique_ptr<std::mt19937> random_;
+  std::unordered_map<const DepNode*, std::vector<size_t>> orders_;
   CommandEvaluator ce_;
   std::unordered_map<Symbol, NodeState> done_;
   std::unordered_map<Symbol, std::unordered_map<Symbol, FileStamp>>
@@ -1383,6 +1456,7 @@ class Executor {
   int job_limit_;
   std::string shell_;
   std::string shellflag_;
+  size_t compiler_checks_ = 0;
   std::atomic<bool> saw_command_{false};
   std::atomic<bool> needs_build_{false};
   std::atomic<bool> failed_{false};
@@ -1392,6 +1466,12 @@ class Executor {
 };
 
 }  // namespace
+
+void AnnounceNoWork(std::string_view target) {
+  const char* verbose = getenv("KATI_VERBOSE");
+  if (!g_flags.is_silent_mode && (!verbose || std::string_view(verbose) != "1"))
+    printf("omktr: Nothing to be done for `%.*s'.\n", SPF(target));
+}
 
 ExecResult Exec(const std::vector<NamedDepNode>& roots,
                 Evaluator* ev,
@@ -1443,13 +1523,10 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
     for (const auto& dep : node->validations)
       pending.push_back(dep.second);
   }
-  const char* kati_verbose = getenv("KATI_VERBOSE");
   if (announce_noop && !executor.SawCommand() && !executor.Failed() &&
-      !g_flags.is_question && !g_flags.is_touch && !g_flags.is_silent_mode &&
-      !(kati_verbose != nullptr && std::string_view(kati_verbose) == "1")) {
-    for (auto const& root : roots) {
-      printf("kati: Nothing to be done for `%s'.\n", root.first.c_str());
-    }
+      !g_flags.is_question && !g_flags.is_touch) {
+    for (const auto& root : roots)
+      AnnounceNoWork(root.first.str());
   }
   bool roots_built = false;
   for (const auto& root : roots) {
@@ -1458,5 +1535,8 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
       break;
     }
   }
-  return ExecResult{executor.NeedsBuild(), executor.Failed(), roots_built};
+  if (g_flags.profile && announce_noop)
+    executor.Profile();
+  return ExecResult{executor.NeedsBuild(), executor.Failed(), roots_built,
+                    executor.TrackedCompiler()};
 }

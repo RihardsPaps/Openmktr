@@ -89,7 +89,7 @@ python3 validation/benchmark_ninja.py --root /disposable/report/ffmpeg \
 
 Repeat with `--project linux` and a new report directory. `--project synthetic`
 needs no archive and checks controlled included-file content changes. Defaults
-are both `omktr build` and legacy generation/launcher entry points, `-j8` and
+are both `omktr --ninja` and legacy generation/launcher entry points, `-j8` and
 `-j16`, two discarded warmup pairs, and seven measured pairs. Baseline/candidate
 order alternates; each pair starts with fresh configured build directories.
 Build both tools with the same compiler, libraries, optimisation and link flags.

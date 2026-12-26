@@ -18,6 +18,6 @@ EOF
 [ "$(cat "$tmp/all")" = two ] || exit 1
 
 rm -f "$tmp/all"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j1 all >/dev/null)
 [ "$(cat "$tmp/all")" = two ] || exit 1

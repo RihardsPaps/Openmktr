@@ -23,10 +23,10 @@ from capsule_worker import W05Worker
 MODES = {
     "direct": [],
     "direct-features": [*ALL_FEATURES],
-    "build-off": ["build", "--graph_optimizations=off"],
-    "build-default": ["build", "--graph_optimizations=default"],
-    "build-features": ["build", *ALL_FEATURES],
-    "launcher-features": ["--ninja", "--regen", *ALL_FEATURES],
+    "build-off": ["--ninja", "--internal-graph-optimizations=off"],
+    "build-default": ["--ninja", "--internal-graph-optimizations=default"],
+    "build-features": ["--ninja", *ALL_FEATURES],
+    "launcher-features": ["--emit-ninja=.", *ALL_FEATURES],
 }
 
 
@@ -73,7 +73,7 @@ class VpathResolution(unittest.TestCase):
             (root / "source/other.h").write_text("other\n")
 
         for root, invoke in self.cases(source, setup):
-            invoke("--stats_json=stats.jsonl")
+            invoke("--stats-json=stats.jsonl")
             expected = "source/shared.h source/other.h|first\nother\n"
             for target in targets:
                 self.assertEqual((root / target).read_text(), expected)
@@ -191,12 +191,12 @@ class VpathResolution(unittest.TestCase):
         work, reference = self.root / "worker", self.root / "reference"
         roots = (work, reference)
         changed, sibling = "libcodec/a.o", "libutil/b.o"
-        options = ["--ninja", "-j1", "all"]
-        ordinary = [*options, "--regen", "--graph_capsules=off"]
-        delta = [*options, "--graph_capsules=reuse", "--capsule_recipe_identity=full",
-                 "--capsule_engine=arena", "--capsule_snapshot=arena", "--capsule_validation=scan",
-                 "--capsule_refresh=delta", "--capsule_admission=forced", "--recipe_preparation=off",
-                 "--incremental_emission=off", "--resolved_subgraphs=off"]
+        options = ["--emit-ninja=.", "--no-cache", "-j1", "all"]
+        ordinary = [*options, "--internal-graph-capsules=off"]
+        delta = [*options, "--internal-graph-capsules=reuse", "--internal-capsule-recipe-identity=full",
+                 "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena", "--internal-capsule-validation=scan",
+                 "--internal-capsule-refresh=delta", "--internal-capsule-admission=forced", "--internal-recipe-preparation=off",
+                 "--internal-incremental-emission=off", "--internal-resolved-subgraphs=off"]
         env = dict(os.environ)
         env.pop("MAKEFLAGS", None)
         env.pop("MFLAGS", None)
@@ -255,7 +255,7 @@ class VpathResolution(unittest.TestCase):
                 previous = {(root, target): (root / target).stat().st_mtime_ns
                             for root in roots for target in (changed, sibling)}
                 stats = work / f"{label}.jsonl"
-                args = [*delta, f"--stats_json={stats}"]
+                args = [*delta, f"--stats-json={stats}"]
                 result = worker.request(args, env=env)
                 self.assertEqual(result["returncode"], 0, result)
                 run(work, "sh", "ninja.sh", "-j2", "all")
@@ -299,7 +299,7 @@ class VpathResolution(unittest.TestCase):
                 return counters
 
             def check_regeneration(expected):
-                explanation = run(work, BINARY, *delta, "--explain")
+                explanation = run(work, BINARY, *delta, "--why")
                 self.assertIn(expected, explanation)
 
             cold = build("acquire", "later/libcodec/a.c|initial|late")

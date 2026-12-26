@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -25,7 +26,7 @@ set -e
 
 mk="$@"
 if echo "${mk}" | grep -E '(ckati|omktr)' > /dev/null; then
-  mk="${mk} --use_find_emulator"
+  mk="${mk} --use-find-emulator"
 fi
 build() {
   ${mk} $@ 2> /dev/null

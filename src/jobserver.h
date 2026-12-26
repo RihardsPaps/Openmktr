@@ -7,8 +7,8 @@
 #include <string>
 #include "scoped_fd.h"
 
-// The launcher keeps one filled FIFO alive for the entire build. An
-// inherited FIFO remains the responsibility of the process that created it.
+// Keep a locally created FIFO or pipe alive for the entire build.
+// An inherited jobserver remains the responsibility of its creator.
 class JobserverOwner {
  public:
   JobserverOwner() = default;
@@ -18,16 +18,18 @@ class JobserverOwner {
   bool Start();
   // Direct builds can finish without launching a single process.
   void Defer();
-  bool owned() const { return !fifo_.empty(); }
+  bool owned() const { return pipe_[0] >= 0 || !fifo_.empty(); }
 
  private:
   int fifo_fd_ = -1;
+  int pipe_[2] = {-1, -1};
   std::string fifo_;
   bool deferred_ = false;
 };
 
 // Check that the inherited jobserver can be opened as a read/write FIFO.
 bool IsKatiJobserverAvailable();
+void ConfigureDirectJobserver();
 
 // Coordinate timestamp-based writes by sibling submakes. Closing the
 // descriptor releases the lock, independently of the FIFO token leases.
@@ -35,7 +37,8 @@ ScopedFd LockSiblingOutput(const std::string& output, int level);
 
 // Acquire and release one slot from the optional inherited Kati jobserver.
 // -1 means no slot; -2 is the inherited slot reserved by a parent recipe.
-int AcquireKatiJobToken();
+// Recursive boundaries can take the inherited slot without borrowing a token.
+int AcquireKatiJobToken(bool borrow = true);
 void ReleaseKatiJobToken(int fd);
 
 // Hold one per-launcher load slot until close(fd). No FIFO token is held while

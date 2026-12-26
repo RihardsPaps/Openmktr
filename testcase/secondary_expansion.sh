@@ -24,6 +24,6 @@ EOF
 [ -f "$tmp/first" ] && [ -f "$tmp/second" ] || exit 1
 
 rm -f "$tmp/first" "$tmp/second"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 all >/dev/null)
 [ -f "$tmp/first" ] && [ -f "$tmp/second" ] || exit 1

@@ -28,6 +28,6 @@ EOF
 [ -f "$tmp/sample.out" ] || exit 1
 
 rm -f "$tmp/sample.first" "$tmp/sample.second" "$tmp/sample.out"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j3 >/dev/null)
 [ -f "$tmp/sample.out" ]

@@ -27,12 +27,12 @@ with tempfile.TemporaryDirectory(prefix="agg-dollar-") as name:
             + "\n\t@cp input-0000 output\n")
         env = os.environ.copy()
         env["r"] = str(root)
-        extra = [f"--ninja_dir={ninja_dir}"] if ninja_dir else []
+        output = ninja_dir or "."
         for sequence in (1, 2):
             stats = root / f"stats-{sequence}.jsonl"
-            subprocess.run([str(copy), "--ninja", "--graph_capsules=reuse",
-                            "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                            *extra, f"--stats_json={stats}", "all"],
+            subprocess.run([str(copy), f"--emit-ninja={output}", "--no-cache", "--internal-graph-capsules=reuse",
+                            "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                            f"--stats-json={stats}", "all"],
                            cwd=root, env=env, check=True)
         counters = {}
         for line in stats.read_text().splitlines():

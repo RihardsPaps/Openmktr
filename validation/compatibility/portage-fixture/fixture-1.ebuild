@@ -40,7 +40,7 @@ src_compile() {
 	[[ $(./fixture) == 'marker=7 version=2' ]] || die "Stale compile output"
 	[[ $(cat build.ninja) == 'unrelated graph' ]] || die "Unrelated graph overwritten"
 	if [[ ${OMKTR_PORTAGE_MODE} == ninja ]]; then
-		[[ -f .openmktr/build.ninja ]] || die "Ninja compilation not selected"
+		[[ -f .openmktr/ninja/build.ninja ]] || die "Ninja compilation not selected"
 	else
 		[[ ! -e .openmktr ]] || die "Unexpected Ninja compilation"
 	fi

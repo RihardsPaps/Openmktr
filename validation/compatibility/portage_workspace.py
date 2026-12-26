@@ -40,7 +40,7 @@ def main():
     result = dict(status="running", started=time.time(), samples=[], commands=[],
                   image_id=os.environ.get("OMKTR_VALIDATION_IMAGE_ID"),
                   binary_sha256=checksum(Path("/usr/bin/omktr")),
-                  helper_sha256=checksum(Path("/usr/bin/omktr-workspace")))
+                  helper_sha256=checksum(Path("/usr/libexec/openmktr/workspace.py")))
 
     def run(command, name):
         started = time.monotonic()
@@ -82,7 +82,7 @@ src_configure() {
 src_compile() {
     emake
     local maintenance
-    maintenance=$(/usr/bin/omktr workspace gc --root "${OMKTR_WORKSPACE_ROOT}" --idle-seconds 0) || die
+    maintenance=$(/usr/bin/omktr --workspace gc --root "${OMKTR_WORKSPACE_ROOT}" --idle-seconds 0) || die
     [[ ${maintenance} == *'"packed_workspaces": 0'* ]] || die "GC packed an active Portage owner"
 }
 src_install() { emake DESTDIR="${D}" install; }
@@ -96,7 +96,7 @@ src_install() { emake DESTDIR="${D}" install; }
             "package.accept_keywords/omktr-workspace-validation": f"dev-build/{PACKAGE} **\n",
             "package.env/omktr-workspace-validation": f"dev-build/{PACKAGE} omktr-workspace-validation\n",
             "env/omktr-workspace-validation":
-                'export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n'
+                'export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n'
                 f'export OMKTR_WORKSPACE_ROOT="{CACHE}"\n'
                 'CC="clang"\nCXX="clang++"\nCFLAGS="-O1"\nMAKEOPTS="-j4"\n'
                 'FEATURES="${FEATURES} test -keepwork -keeptemp ipc-sandbox network-sandbox pid-sandbox"\n',
@@ -128,7 +128,7 @@ src_install() { emake DESTDIR="${D}" install; }
             if version == 2:
                 assert result["samples"][0]["directory"] == str(directory)
                 assert result["samples"][0]["files"] == sample["files"], "identical release rebuilt"
-                run(["/usr/bin/omktr", "workspace", "gc", "--root", str(CACHE),
+                run(["/usr/bin/omktr", "--workspace", "gc", "--root", str(CACHE),
                      "--idle-seconds", "0"], "pack-between-versions")
                 assert json.loads(states[0].read_text())["packed"]
             if version == 3:

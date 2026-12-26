@@ -114,7 +114,7 @@ def verify_real_phases(log, label):
             '>>> Test phase:', '>>> Completed testing', '>>> Completed installing')):
         raise RuntimeError(f'{label}: a required build phase was skipped')
     compile_log = log.split('>>> Compiling source', 1)[1].split('>>> Source compiled.', 1)[0]
-    if '/usr/bin/omktr-portage' not in compile_log:
+    if '/usr/libexec/openmktr/omktr-portage' not in compile_log:
         raise RuntimeError(f'{label}: compile did not exercise the adapter')
 
 
@@ -134,7 +134,7 @@ def qualify_real_packages(atoms, output, config, cleanup, result):
     result['real_packages'] = []
     for mode in ('direct', 'ninja'):
         envfile.write_text(
-            'export MAKE="/usr/bin/omktr-portage"\n'
+            'export MAKE="/usr/libexec/openmktr/omktr-portage"\n'
             f'export OMKTR_PORTAGE_MODE="{mode}"\n'
             'CC="clang"\nCXX="clang++"\nCFLAGS="-O1"\nCXXFLAGS="-O1"\n'
             'MAKEOPTS="-j4 -l1000000"\n'
@@ -289,7 +289,9 @@ def lifecycle(output, result, real_packages):
             emerge = ['emerge', '--oneshot', '--verbose', '--usepkg=n', '--autounmask=n']
             run(['emerge', '--info'], output, 'environment')
             run([*emerge, '=dev-build/openmktr-9999::openmktr'], output, 'install-openmktr')
-            assert Path('/usr/bin/omktr-portage').is_file()
+            for helper in ('omktr-portage', 'omktr-manager'):
+                assert Path('/usr/libexec/openmktr', helper).is_file()
+                assert not Path('/usr/bin', helper).exists()
             # Installing the ebuild must not create any activation settings.
             for file in config.rglob('*'):
                 if file.is_file() and file not in cleanup:
@@ -323,7 +325,7 @@ def lifecycle(output, result, real_packages):
                             'MAKEOPTS="-j4 -l1000000"\n'
                             f'FEATURES="${{FEATURES}} test {NAMESPACE_FEATURES}"\n')
                 if mode:
-                    settings += ('export MAKE="/usr/bin/omktr-portage"\n'
+                    settings += ('export MAKE="/usr/libexec/openmktr/omktr-portage"\n'
                                  f'export OMKTR_PORTAGE_MODE="{mode}"\n')
                 if fail:
                     settings += 'export OMKTR_FIXTURE_FAIL="1"\n'
@@ -349,7 +351,7 @@ def lifecycle(output, result, real_packages):
             run(['python3', str(ROOT / 'validation/compatibility/portage_workspace.py'),
                  '--output', str(output / 'workspaces')], output, 'retained-workspaces')
             run(['emerge', '--unmerge', 'dev-build/openmktr'], output, 'unmerge-openmktr')
-            assert not Path('/usr/bin/omktr-portage').exists()
+            assert not Path('/usr/libexec/openmktr/omktr-portage').exists()
             assert not Path('/usr/bin/omktr').exists()
             result['coverage'] = 'local EAPI 8 fixtures and listed real packages only'
         finally:
@@ -375,7 +377,7 @@ def main():
     if (os.environ.get('OMKTR_PORTAGE_VALIDATION') != '1' or os.geteuid() != 0
             or not Path('/etc/gentoo-release').exists()):
         parser.error('requires a disposable Gentoo container and OMKTR_PORTAGE_VALIDATION=1')
-    if any(Path('/usr/bin', name).exists() for name in ('omktr', 'omktr-portage')):
+    if any(Path(path).exists() for path in ('/usr/bin/omktr', '/usr/libexec/openmktr')):
         parser.error('refusing to replace an existing Openmktr installation')
     real_packages = args.real_package or (REAL_PACKAGES if args.real_packages else ())
     with evidence_run(args.output.resolve()) as result:

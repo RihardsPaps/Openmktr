@@ -32,7 +32,7 @@ EOF
 printf 'direct PASS\n'
 
 rm "$tmp/output/result"
-(cd "$tmp" && "$mk" --ninja -f Makefile all && sh ninja.sh -j2 >/dev/null)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile all && sh ninja.sh -j2 >/dev/null)
 [ "$(cat "$tmp/output/result")" = configured ]
 printf 'ninja PASS\n'
 
@@ -58,7 +58,7 @@ rm "$tmp/output/result"
 (cd "$tmp" && "$mk" --include-dir="$tmp" -f ParentOptions.mk all)
 [ "$(cat "$tmp/output/result")" = configured ]
 rm "$tmp/output/result"
-(cd "$tmp" && "$mk" --ninja -I "$tmp" -f ParentOptions.mk all &&
+(cd "$tmp" && "$mk" --emit-ninja=. -I "$tmp" -f ParentOptions.mk all &&
  sh ninja.sh -j2 >/dev/null)
 [ "$(cat "$tmp/output/result")" = configured ]
 printf 'recursive options PASS\n'

@@ -1,10 +1,15 @@
 # Differential incremental correctness
 
-This external campaign compares GNU Make, Direct, managed `omktr build` and standalone Ninja
+This external campaign compares GNU Make, Direct, managed `omktr --ninja` and standalone Ninja
 from equivalent disposable source copies. It supplements `tests/correctness.py`,
 `tests/make_compat_regressions.py`, and the release-build campaign. GNU Make is
 installed only in an external comparison image; the portable image and runtime
 remain GNU-free.
+
+The external gate also runs [Make interoperability checks](make_interop.py).
+These compare exit status and recipe effects for literal targets, recursion,
+preview, query, error handling and reverse order. Mixed GNU Make and
+Openmktr parents and children share two slots over both pipes and FIFOs.
 
 The [results](RESULTS.md) record the original interruption recovery failure and
 the passing serial and parallel reruns after its fix in both Openmktr modes.
@@ -41,8 +46,8 @@ For an individual project see the [migration guide](../../docs/build-tools.md).
 `--touch` to advance an existing file's timestamp in each disposable copy.
 
 Each scenario has an independent warm baseline. The managed lane uses
-`omktr build`. The standalone lane regenerates with the same arguments and
-`--regen` before executing `sh ninja.sh`. It observes target hashes, nanosecond mtimes, sizes and inodes,
+`omktr --ninja`. The standalone lane validates or regenerates the graph with
+`omktr --emit-ninja=.` before executing `sh ninja.sh`. It observes target hashes, nanosecond mtimes, sizes and inodes,
 so rewriting identical bytes is still recorded as work. Controlled input edits
 advance beyond existing timestamps and wait for wall time, including coarse
 timestamp filesystems. It compares target sets without relying on parallel log
@@ -204,6 +209,29 @@ one leaf and one header in sequence and checks the resulting changed target
 sets and hashes against clean GNU outputs. A tiny Make recipe and SQLite
 query exercise the built and staged-installed executables. These are smoke
 tests. They do not establish a complete upstream test-suite pass.
+
+### Regressions for the default command
+
+The same runner accepts three more releases through `--project`. Use the
+BusyBox pin from the campaign manifest and the bzip2 and musl pins in
+[releases.py](releases.py). Supply Perl with the POD utilities, Linux
+headers, and a `gcc` name pointing to Clang in the disposable oracle's
+`PATH` for recipes that use that spelling. Limit the container CPU set to
+the desired budget. The reference uses one job per available logical CPU.
+Openmktr receives no options or goals for the build and repeat checks.
+
+```sh
+python validation/incremental/releases.py --archives /archives \
+  --omktr /workspace/omktr --output /evidence/defaults \
+  --project busybox --project musl --project bzip2
+```
+
+The checks compare output sets and bytes at the same working path and
+reject rewrites on unchanged builds. BusyBox must generate its HTML and
+run the echo applet. The musl inventory includes startup objects and `.lo`
+files. bzip2 must install without recompiling. A private-header version
+edit in a disposable copy must match a clean build containing that edit.
+The recorded archive hashes identify the inputs and do not verify signatures.
 
 ## Candidate architectures
 

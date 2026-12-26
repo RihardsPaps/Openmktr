@@ -79,13 +79,13 @@ class MonitorProtocol(unittest.TestCase):
         self.temp.cleanup()
 
     def run_monitor(self, action, check=True):
-        result = subprocess.run([str(BINARY), "monitor", action], cwd=self.root,
+        result = subprocess.run([str(BINARY), "--monitor", action], cwd=self.root,
                                 check=check, capture_output=True, text=True,
                                 env=self.env)
         if action == "start" and result.returncode == 0:
             self.started += 1
         if action == "stop" and check:
-            endpoint = self.root / ".openmktr-monitor.sock"
+            endpoint = self.root / ".openmktr/monitor.sock"
             deadline = time.monotonic() + 5
             while endpoint.exists() and time.monotonic() < deadline:
                 time.sleep(.01)
@@ -95,7 +95,7 @@ class MonitorProtocol(unittest.TestCase):
     def request(self, payload):
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(5)
-            sock.connect(str(self.root / ".openmktr-monitor.sock"))
+            sock.connect(str(self.root / ".openmktr/monitor.sock"))
             sock.sendall(struct.pack("=I", len(payload)) + payload)
             def read(size):
                 data = b""
@@ -145,15 +145,15 @@ class MonitorProtocol(unittest.TestCase):
 
         def generate(label):
             stats = self.root / (label + ".jsonl")
-            run([str(BINARY), "--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                 "--capsule_engine=arena", "--capsule_validation=journal",
-                 f"--stats_json={stats}", "all"])
+            run([str(BINARY), "--emit-ninja=.", "-r", "-j1", "--internal-graph-capsules=reuse",
+                 "--internal-capsule-engine=arena", "--internal-capsule-validation=journal",
+                 f"--stats-json={stats}", "all"])
             run(["ninja", "-j1", "all"])
             return json.loads(stats.read_text())["counters"]
 
         candidate = self.root / "a.x"
         self.assertFalse(candidate.exists())
-        self.assertFalse((self.root / ".openmktr-monitor.sock").exists())
+        self.assertFalse((self.root / ".openmktr/monitor.sock").exists())
         for label in ("cold", "output-kinds", "pre-coverage"):
             warm = generate(label)
         self.assertEqual((self.root / "a.o").read_text(), "c")
@@ -181,7 +181,7 @@ class MonitorProtocol(unittest.TestCase):
                         "capsule.journal.ordinary_reads"):
             self.assertGreater(current.get(counter, 0), 0, current)
         (self.root / "a.o").unlink()
-        run([str(BINARY), "--graph_capsules=off", "-r", "-j1", "all"])
+        run([str(BINARY), "--internal-graph-capsules=off", "-r", "-j1", "all"])
         self.assertEqual((self.root / "a.o").read_text(), "x")
         print("pre-coverage negative: c -> x, ordinary Ninja and direct exit=0",
               flush=True)

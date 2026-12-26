@@ -25,9 +25,9 @@ class NativeTk(unittest.TestCase):
             backend = m.Backend(Path(directory), checks.FakePortage())
             backend.portage.packages = lambda: [dict(package=p, installed=True, available=True) for p in ('cat/pkg','other/pkg')]
             (backend.root/'env').mkdir()
-            (backend.root/'env/openmktr-ninja').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
+            (backend.root/'env/openmktr-ninja').write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
             # Manual activation mode conflicts are selection-specific errors.
-            (backend.root/'env/openmktr-direct').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
+            (backend.root/'env/openmktr-direct').write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
             (backend.root/'package.env').write_text('cat/pkg openmktr-ninja openmktr-direct\n')
             def interact():
                 try:
@@ -39,12 +39,16 @@ class NativeTk(unittest.TestCase):
                     view['table'].selection_set('cat/pkg'); root.update()
                     self.assertIn('conflicting activation modes', view['hint'].get())
                     view['table'].selection_set('other/pkg'); root.update()
-                    self.assertEqual(view['variables']['graph'].get(), 'default')
-                    self.assertEqual(view['variables']['enabled_graph_optimizations'].get(), '')
-                    view['variables']['enabled_graph_optimizations'].set('depfiles')
+                    self.assertNotIn('graph', view['variables'])
+                    self.assertNotIn('enabled_graph_optimizations', view['variables'])
+                    for variable in (view['variables']['build_stats'], view['inherits']['jobs']):
+                        next(w for w in view['pages']['Performance'].winfo_children()
+                             if w.winfo_class() == 'TCheckbutton'
+                             and str(w.cget('variable')) == str(variable)).invoke()
                     view['variables']['jobs'].set('4'); view['stage']('configure')
                     self.assertEqual(view['controller'].pending['packages'], ['other/pkg'])
-                    self.assertEqual(view['controller'].pending['values']['enabled_graph_optimizations'], 'depfiles')
+                    self.assertTrue(view['controller'].pending['values']['build_stats'])
+                    self.assertEqual(view['controller'].pending['values']['jobs'], '4')
                 except Exception as exc: failures.append(exc)
                 finally: root.destroy()
             with mock.patch.object(tk,'Tk',return_value=root), mock.patch.object(root,'mainloop',side_effect=interact):
@@ -347,7 +351,7 @@ class NativeTk(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             backend = m.Backend(Path(directory), checks.FakePortage())
             (backend.root/'env').mkdir()
-            (backend.root/'env/openmktr-ninja').write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
+            (backend.root/'env/openmktr-ninja').write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n')
             (backend.root/'package.env').write_text('cat/pkg openmktr-ninja\n')
             def interact():
                 try:

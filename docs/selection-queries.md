@@ -1,8 +1,8 @@
 # Certified pure selection queries
 
-`--selection_queries=off|shadow|reuse` is a default-off experiment. It requires
+`--internal-selection-queries=off|shadow|reuse` is a default-off experiment. It requires
 an enabled graph optimisation profile and can be suppressed independently with
-`--disable_graph_optimization=selection_queries`. Recursive graph-option
+`--internal-disable-graph-optimization=selection_queries`. Recursive graph-option
 transport retains both the experiment mode and exclusions; the effective mode
 participates in graph regeneration identity. Ordinary profile identities remain
 unchanged when the feature is off.

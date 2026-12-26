@@ -1,7 +1,7 @@
 <!-- Copyright 2026 Openmktr contributors. SPDX-License-Identifier: MPL-2.0 -->
 # Experimental reuse of resolved dependencies
 
-`--resolved_subgraphs=off|shadow|reuse` controls whether Ninja generation
+`--internal-resolved-subgraphs=off|shadow|reuse` controls whether Ninja generation
 records and reuses dependency resolution. It defaults to `off`. Direct
 execution uses the ordinary resolver. During generation, `shadow` compares
 saved results with ordinary resolution. In `reuse` mode Openmktr can skip
@@ -10,24 +10,24 @@ resolution for a target after validating the saved decision.
 ## Try it
 
 Use a disposable directory with a Makefile that defines `all`. Repeat the
-same commands after changing a recipe or prerequisite. The example omits
-`--regen` so each invocation enters conversion.
+same commands after changing a recipe or prerequisite. The example uses
+`--no-cache` to enter conversion on each invocation.
 
 ```sh
-omktr --ninja --graph_optimizations=default --resolved_subgraphs=reuse \
-  --stats_json=stats.jsonl -f Makefile all
+omktr --emit-ninja=. --no-cache --internal-resolved-subgraphs=reuse \
+  --stats-json=stats.jsonl -f Makefile all
 sh ./ninja.sh -j4
 ```
 
 Inspect the `resolved.bypasses` counter in the statistics records. Check that
 the edited target rebuilds and its unaffected siblings retain their output
-contents and timestamps. Use `--resolved_subgraphs=off` in a separate copy of
+contents and timestamps. Use `--internal-resolved-subgraphs=off` in a separate copy of
 the fixture as a control.
 
 To try reuse at later stages as well, add
-[`--recipe_preparation=reuse`](recipe-preparation.md) and
-[`--incremental_emission=reuse`](incremental-emission.md). Leave
-[`--graph_capsules`](terminal-graph-capsules.md) off throughout this experiment.
+[`--internal-recipe-preparation=reuse`](recipe-preparation.md) and
+[`--internal-incremental-emission=reuse`](incremental-emission.md). Leave
+[`--internal-graph-capsules`](terminal-graph-capsules.md) off throughout this experiment.
 
 ## What makes a saved decision valid
 
