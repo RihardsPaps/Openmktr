@@ -26,18 +26,20 @@ LICENSE_FILES = (
     'LICENSES/upstream-AUTHORS.txt', 'LICENSES/upstream-CONTRIBUTORS.txt',
     'docs/LICENSING.md',
 )
-SUPPORT_FILES = {'bin/omktr-compare': 'validation/incremental.py',
+SUPPORT_FILES = {'libexec/openmktr/compare.py': 'validation/incremental.py',
                  'install.sh': 'packaging/install.sh',
                  'install_version.py': 'packaging/install_version.py',
                  'LICENSES/musl-COPYRIGHT.txt': 'LICENSES/musl-COPYRIGHT.txt',
                  'docs/build-tools.md': 'docs/build-tools.md',
+                 'docs/recursive-cache.md': 'docs/recursive-cache.md',
+                 'docs/graph-optimizations.md': 'docs/graph-optimizations.md',
                  'docs/make-semantics.md': 'docs/make-semantics.md',
                  'docs/timeline.md': 'docs/timeline.md',
                  'docs/workspace-experiments.md': 'docs/workspace-experiments.md',
                  'docs/workspace-reuse-trial.json': 'docs/workspace-reuse-trial.json',
                  'docs/switching.md': 'docs/switching.md',
                  'docs/tested-features.md': 'docs/tested-features.md',
-                 'bin/omktr-workspace': 'tools/omktr_workspace.py',
+                 'libexec/openmktr/workspace.py': 'tools/omktr_workspace.py',
                  'docs/workspaces.md': 'docs/workspaces.md',
                  'docs/dependencies.md': 'docs/dependencies.md',
                  'tools/dependencies.json': 'tools/dependencies.json',
@@ -46,7 +48,7 @@ SUPPORT_FILES = {'bin/omktr-compare': 'validation/incremental.py',
 
 
 def musl_interpreter(data, *, static=False, architecture="x86_64"):
-    """Inspect an ELF64 little-endian candidate. Publication remains x86_64 only."""
+    """Inspect an ELF64 little-endian candidate. Validate the native machine and loader."""
     machine = {"x86_64": 62, "aarch64": 183}.get(architecture)
     if (not machine or len(data) < 64 or data[:6] != b'\x7fELF\x02\x01'
             or struct.unpack_from('<H', data, 18)[0] != machine):
@@ -82,8 +84,9 @@ def package(version, revision, repository, output, portable=None):
         raise ValueError('Expected a full Git commit SHA')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
         raise ValueError('Expected owner/repository')
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        raise ValueError('This release package supports Linux x86_64 only')
+    architecture = platform.machine()
+    if platform.system() != 'Linux' or architecture not in ('x86_64', 'aarch64'):
+        raise ValueError('Supported package hosts are Linux x86_64 and aarch64')
 
     prefix = f'openmktr-{version}'
     source = output / f'{prefix}-source.zip'
@@ -105,7 +108,7 @@ def package(version, revision, repository, output, portable=None):
     version_output = subprocess.check_output([str(binary), '--version'], text=True)
     if f'{version}+{revision}' not in version_output:
         raise ValueError('Binary revision does not match release source')
-    interpreter = musl_interpreter(files['bin/omktr'])
+    interpreter = musl_interpreter(files['bin/omktr'], architecture=architecture)
     dependencies = subprocess.check_output(['ldd', str(binary)], text=True)
     # musl ldd prints randomized load addresses. Keep the actual sonames and
     # loader paths, which are what users need to diagnose missing libraries.
@@ -113,7 +116,7 @@ def package(version, revision, repository, output, portable=None):
     if any(name in dependencies for name in ('libstdc++', 'libgcc_s', 'libc.so.6')):
         raise ValueError('Binary has an unwanted GNU runtime dependency')
     source_url = f'https://github.com/{repository}/releases/download/{version}/{source.name}'
-    instructions = f'''The optional `omktr workspace` frontend additionally requires Python 3.14 or
+    instructions = f'''The optional `omktr --workspace` frontend additionally requires Python 3.14 or
 newer with its standard-library lzma module (and compression.zstd or the
 distribution zstd executable for Zstandard).
 Ninja workflows require Ninja 1.13.2 or newer. See docs/workspaces.md for persistent
@@ -123,7 +126,7 @@ tools/chimera-packages.lock; see docs/dependencies.md for the upgrade policy.
 
 Inside the extracted directory, run ./bin/omktr --version.
 For use without installation, run export PATH="$PWD/bin:$PATH" before changing
-directories. Run ninja --version before trying omktr build.
+directories. Run ninja --version before trying omktr --ninja.
 
 For an optional local installation, choose one command from the first install.
   sh install.sh "$HOME/.local"
@@ -140,11 +143,10 @@ The source can also be obtained from commit {revision} at:
 https://github.com/{repository}/tree/{revision}
 
 '''
-    readme = f'''Openmktr {version} for Linux x86_64 with musl
+    readme = f'''Openmktr {version} for Linux {architecture} with musl
 Source commit: {revision}
 
-This dynamically linked binary was built and tested in the pinned Chimera
-image from Dockerfile. It requires musl and the shared libraries listed in
+This dynamically linked binary requires musl and the shared libraries listed in
 runtime-dependencies.txt. The default build embeds LLVM libc++ and libc++abi
 when their archives are available. Install the listed shared libraries from
 your musl distribution. Ninja is required for generated
@@ -155,26 +157,34 @@ graphs; recipes use the shell and tools supplied by your Makefile.
     files['README.txt'] = readme.encode()
     files['runtime-dependencies.txt'] = (
         f'ELF interpreter: {interpreter}\n{dependencies}').encode()
-    binary_archive = output / f'{prefix}-linux-x86_64-musl.tar.gz'
+    binary_archive = output / f'{prefix}-linux-{architecture}-musl.tar.gz'
     assets = [source, binary_archive]
     write_archive(binary_archive, prefix, files)
     if portable:
         portable = portable.resolve()
         data = portable.read_bytes()
-        musl_interpreter(data, static=True)
+        musl_interpreter(data, static=True, architecture=architecture)
         if subprocess.check_output([str(portable), '--version'], text=True) != version_output:
             raise ValueError('Static binary revision differs from tested binary')
         files['bin/omktr'] = data
         files['runtime-dependencies.txt'] = b'No ELF interpreter or shared libraries.\n'
         files['README.txt'] = (
-            f'Openmktr {version} for Linux x86_64, statically linked with musl\n'
+            f'Openmktr {version} for Linux {architecture}, statically linked with musl\n'
             f'Source commit: {revision}\n\n'
             'No shared runtime libraries are required. Use /bin/sh and the tools\n'
             'specified by your Makefile. The musl notice is in LICENSES/.\n' +
             instructions
         ).encode()
-        assets.append(output / f'{prefix}-linux-x86_64-static.tar.gz')
+        assets.append(output / f'{prefix}-linux-{architecture}-static.tar.gz')
         write_archive(assets[-1], prefix, files)
+        deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[architecture]
+        deb = output / f"openmktr_{version[1:]}_{deb_arch}.deb"
+        deb_readme = (f'Openmktr {version} for Linux {architecture}, statically linked with musl\n'
+                      f'Source commit: {revision}\nCorresponding source: {source_url}\n\n'
+                      'Use omktr --ninja for managed builds with Ninja 1.13.2 or newer.\n'
+                      'See docs/build-tools.md for usage and docs/LICENSING.md for terms.\n')
+        write_deb(deb, version[1:], deb_arch, files | {'README.txt': deb_readme.encode()})
+        assets.append(deb)
     checksums = ''.join(
         f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n'
         for path in assets
@@ -182,10 +192,50 @@ graphs; recipes use the shell and tools supplied by your Makefile.
     (output / 'SHA256SUMS').write_text(checksums, encoding='utf-8')
     if not notes and portable:
         notes = (f'Openmktr {version} (source revision {revision})\n\n'
-                 'Linux x86_64: choose the static archive for a standalone binary, '
+                 f'Linux {architecture}: choose the Debian package, static archive, '
                  'or the musl archive for Chimera. Verify SHA256SUMS before installation. '
                  'The source ZIP, notices and installation instructions accompany the binaries.\n')
-    write_notes(version, revision, notes, output)
+    write_notes(version, revision, notes, output, architecture)
+
+
+def write_deb(path, version, arch, files):
+    """Build a reproducible deb(5) archive from the verified static payload."""
+    epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
+    control = (f"Package: openmktr\nVersion: {version}\nArchitecture: {arch}\n"
+               "Section: devel\nPriority: optional\n"
+               "Maintainer: Openmktr contributors <rihardspaps6@gmail.com>\n"
+               "Suggests: ninja-build (>= 1.13.2), python3 (>= 3.11)\n"
+               "Description: Makefile executor and Ninja graph generator\n").encode()
+
+    def bundle(entries, executable=False):
+        output = io.BytesIO()
+        with gzip.GzipFile(fileobj=output, mode="wb", mtime=epoch) as stream, \
+                tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name, data in sorted(entries.items()):
+                member = tarfile.TarInfo("./" + name)
+                member.mtime = epoch
+                member.mode = 0o755 if executable and name.startswith("usr/bin/") else 0o644
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        return output.getvalue()
+
+    doc = "usr/share/doc/openmktr/"
+    data = {"usr/" + key if key.startswith(("bin/", "libexec/")) else doc + key: value
+            for key, value in files.items() if key not in ("install.sh", "install_version.py")}
+    data[doc + "copyright"] = files["NOTICE"] + b"\n" + files["docs/LICENSING.md"]
+    # Three short-name ar members, each aligned to an even byte offset.
+    with path.open("wb") as output:
+        output.write(b"!<arch>\n")
+        for name, payload in (("debian-binary", b"2.0\n"),
+                              ("control.tar.gz", bundle({"control": control})),
+                              ("data.tar.gz", bundle(data, True))):
+            header = f"{name:<16}{epoch:<12}{0:<6}{0:<6}{100644:<8}{len(payload):<10}\x60\n"
+            if len(header) != 60:
+                raise ValueError("Debian archive field exceeds ar header capacity")
+            output.write(header.encode())
+            output.write(payload)
+            if len(payload) % 2:
+                output.write(b"\n")
 
 
 def write_archive(binary_archive, prefix, files):
@@ -216,12 +266,12 @@ def write_archive(binary_archive, prefix, files):
                 raise ValueError('Archived binary is not executable')
 
 
-def write_notes(version, revision, notes, output):
+def write_notes(version, revision, notes, output, architecture):
     default_notes = (
         f'Openmktr {version} reads Makefiles, executes targets in parallel, '
         'and generates Ninja build graphs.\n\n'
         f'Source revision: `{revision}`.\n\n'
-        'Assets include the versioned source ZIP, a Linux x86_64 musl binary '
+        f'Assets include the versioned source ZIP, a Linux {architecture} musl binary '
         'archive with licenses and source-access information, and SHA256SUMS. '
         'The binary requires musl and compatible runtime libraries. '
         'See README.txt and runtime-dependencies.txt inside the archive.\n\n'

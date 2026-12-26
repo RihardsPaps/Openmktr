@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve the nearest export or unexport directive in a target scope.
 // Restore scoped bindings by name across variable table growth.
 // Distinguish computed recipe variables from ordinary scoped bindings.
 // Keep private bindings and their export attributes local to one target.
@@ -391,35 +392,35 @@ class Vars : public SessionAllocated<Vars> {
   bool IsExported(Symbol name) const {
     return exported_.exists(name) && !unexported_.exists(name);
   }
+  bool HasExportChanges() const {
+    return exported_.size() || unexported_.size();
+  }
   void SetExported(Symbol name, bool exported) {
-    if (exported) {
-      exported_.insert(name);
-    } else {
-      unexported_.insert(name);
-    }
+    (exported ? unexported_ : exported_).erase(name);
+    (exported ? exported_ : unexported_).insert(name);
     Changed(name);
   }
   const SymbolSet& exported() const { return exported_; }
   const SymbolSet& unexported() const { return unexported_; }
-  void MergeExportStateFrom(const Vars& other, bool inheriting = false) {
-    const auto skip = [&](Symbol name) {
-      if (!inheriting)
-        return false;
-      auto binding = other.find(name);
-      return binding != other.end() && binding->second->Private();
-    };
-    for (Symbol name : other.exported_) {
-      if (skip(name))
-        continue;
-      exported_.insert(name);
-      Changed(name);
+  bool MergeExportStateFrom(const Vars& other,
+                            bool inheriting = false,
+                            bool fill_missing = false) {
+    bool changed = false;
+    for (const auto* names : {&other.exported_, &other.unexported_}) {
+      for (Symbol name : *names) {
+        if (fill_missing &&
+            (exported_.exists(name) || unexported_.exists(name)))
+          continue;
+        if (inheriting) {
+          auto binding = other.find(name);
+          if (binding != other.end() && binding->second->Private())
+            continue;
+        }
+        SetExported(name, names == &other.exported_);
+        changed = true;
+      }
     }
-    for (Symbol name : other.unexported_) {
-      if (skip(name))
-        continue;
-      unexported_.insert(name);
-      Changed(name);
-    }
+    return changed;
   }
   void RestoreExportState(SymbolSet exported, SymbolSet unexported) noexcept {
     exported_ = std::move(exported);

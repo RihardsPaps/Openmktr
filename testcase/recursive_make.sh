@@ -29,6 +29,6 @@ EOF
 [ "$(cat "$tmp/child/child.out")" = from-parent ] || exit 1
 
 rm -f "$tmp/child/child.out"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 all >/dev/null)
 [ "$(cat "$tmp/child/child.out")" = from-parent ] || exit 1

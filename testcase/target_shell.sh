@@ -21,6 +21,6 @@ EOF
 [ "$(cat "$tmp/shell-target")" = success ] || exit 1
 
 rm -f "$tmp/shell-target"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j1 all >/dev/null)
 [ "$(cat "$tmp/shell-target")" = success ] || exit 1

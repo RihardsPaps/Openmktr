@@ -5,7 +5,7 @@
 import os
 
 FEATURES = ("recursive", "monitor", "depfiles", "statement_replay", "pinned_recipes")
-ALL_FEATURES = tuple("--enable_graph_optimization=" + f for f in FEATURES)
+ALL_FEATURES = tuple("--internal-enable-graph-optimization=" + f for f in FEATURES)
 
 
 def graph_flags(case):
@@ -13,7 +13,7 @@ def graph_flags(case):
         return ALL_FEATURES
     if case not in ("default", "off"):
         raise ValueError(case)
-    return ("--graph_optimizations=" + case,)
+    return ("--internal-graph-optimizations=" + case,)
 
 
 def test_features():
@@ -23,4 +23,4 @@ def test_features():
     names = value.split(",")
     if not set(names).issubset(FEATURES):
         raise ValueError("Unknown feature in OMKTR_TEST_GRAPH_FEATURES")
-    return tuple("--enable_graph_optimization=" + name for name in names)
+    return tuple("--internal-enable-graph-optimization=" + name for name in names)

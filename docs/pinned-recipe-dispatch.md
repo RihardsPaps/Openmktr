@@ -8,8 +8,8 @@ hash and cause Ninja to run the guard again. Pinning lets eligible recipes
 keep a stable helper command while the launcher supplies the checks for the
 selected generation.
 
-On systems supporting sealed Linux memory files, `omktr build` can select
-this path with `--enable_graph_optimization=pinned_recipes` and compact graph optimization enabled.
+On systems supporting sealed Linux memory files, `omktr --ninja` can select
+this path with `--internal-enable-graph-optimization=pinned_recipes` and compact graph optimization enabled.
 An explicit [arena capsule experiment](terminal-graph-capsules.md) can also
 pin eligible commands with proven runtime identity. Imported graphs retain
 the ordinary emitter.
@@ -45,7 +45,7 @@ the current descriptor while unchanged outputs avoid helper startup.
 
 The launcher selects the private `build.pinned.ninja` and its context
 manifest from the same committed generation. The public `build.ninja`, regular
-wrappers, saved graphs and legacy `--ninja` graphs retain standalone execution
+wrappers, saved graphs and legacy `--emit-ninja=.` graphs retain standalone execution
 through immutable inline scripts. If snapshot creation fails, execution of
 the private graph stops before any recipes run.
 

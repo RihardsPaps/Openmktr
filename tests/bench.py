@@ -34,7 +34,7 @@ def end_to_end(binary: Path, repeats: int) -> dict:
                 for i in range(32):
                     (cwd / f"src{i}").write_text(f"input {i}\n")
                 configure = ["python3", "configure.py"]
-                generate = [str(binary), "--ninja", "--regen", "-j4", "all"]
+                generate = [str(binary), "--emit-ninja=.", "-j4", "all"]
                 execute = ["sh", "./ninja.sh", "-j4"]
                 if scenario != "clean":
                     for command in (configure, generate, execute):
@@ -104,8 +104,8 @@ def measure(binary: Path, repeats: int) -> dict:
         lines += [f"target{i}:\n\t@:\n" for i in range(10000)]
         lines += ["all: " + " ".join(f"target{i}" for i in range(10000)) + "\n"]
         (cwd / "Makefile").write_text("".join(lines), encoding="utf-8")
-        convert = [str(binary), "--ninja", "-f", "Makefile", "all"]
-        regen = [str(binary), "--ninja", "--regen", "-f", "Makefile", "all"]
+        convert = [str(binary), "--emit-ninja=.", "--no-cache", "-f", "Makefile", "all"]
+        regen = [str(binary), "--emit-ninja=.", "-f", "Makefile", "all"]
         run(regen, cwd)
         results = {}
         for name, command in (("convert", convert), ("noop_regen", regen)):
@@ -151,23 +151,29 @@ def measure(binary: Path, repeats: int) -> dict:
             "peak_rss_kib": max(value[1] for value in nested_samples),
         }
 
-        # Exclude graph generation and isolate recipe-launch overhead. Phony
-        # jobs run on every invocation, including the discarded warmups.
-        jobs = " ".join(f"launch{i}" for i in range(2000))
-        (cwd / "Makefile").write_text(
-            f".PHONY: all {jobs}\nall: {jobs}\n{jobs}:\n\t@:\n",
-            encoding="utf-8",
-        )
-        run([str(binary), "--ninja", "all"], cwd)
-        for mode, command in (("ninja", ["sh", "./ninja.sh"]),
-                              ("direct", [str(binary)])):
-            for job_count in (1, 4):
-                samples = [run([*command, f"-j{job_count}"], cwd)
-                           for _ in range(repeats + 2)][2:]
-                results[f"{mode}_recipe_launch_j{job_count}"] = {
-                    "median_seconds": statistics.median(value[0] for value in samples),
-                    "peak_rss_kib": max(value[1] for value in samples),
-                }
+        # A colon exercises scheduling and expansion without a child in
+        # Direct mode. Measure actual process launches with verified outputs.
+        for kind, count, recipe in (("noop", 2000, ":"), ("launch", 256, "touch $@")):
+            names = [f"launch{i}" for i in range(count)]
+            jobs = " ".join(names)
+            (cwd / "Makefile").write_text(
+                f".PHONY: all {jobs}\nall: {jobs}\n{jobs}:\n\t@{recipe}\n",
+                encoding="utf-8",
+            )
+            run([str(binary), "--emit-ninja=.", "all"], cwd)
+            for mode, command in (("ninja", ["sh", "./ninja.sh"]),
+                                  ("direct", [str(binary)])):
+                for job_count in (1, 4):
+                    samples = []
+                    for _ in range(repeats + 2):
+                        samples.append(run([*command, f"-j{job_count}"], cwd))
+                        if kind == "launch":
+                            for name in names:
+                                (cwd / name).unlink()
+                    results[f"{mode}_recipe_{kind}_j{job_count}"] = {
+                        "median_seconds": statistics.median(v[0] for v in samples[2:]),
+                        "peak_rss_kib": max(v[1] for v in samples[2:]),
+                    }
 
         chain = ["all: link99\n"]
         chain += ["link0:\n\t@touch $@\n"]

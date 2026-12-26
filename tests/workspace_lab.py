@@ -60,7 +60,7 @@ class Experiments(unittest.TestCase):
     def test_declared_same_timestamp_fixture_exposes_stale_outputs(self):
         state = self.root / "snapshot"
         self.command("verify", "--state", state, "--record")
-        for mode in ([], ["build"]):
+        for mode in ([], ["--ninja"]):
             tree = shutil.copytree(self.source, self.root / ("managed" if mode else "direct"))
             command = [TOOL, *mode, "all"]
             subprocess.run(command, cwd=tree, check=True, capture_output=True)
@@ -80,7 +80,7 @@ class Experiments(unittest.TestCase):
             f'read(3<{self.source}/one>, ""..., 32) = 2\n'
             f'copy_file_range(3<{self.source}/two>, NULL, 1<{self.source}/output>, NULL, 16, 0) = 2\n'
             f'sendfile(1<{self.source}/output>, 3<{self.source}/three>, NULL, 16) = 2\n'
-            f'read(3<{self.source}/.openmktr/build.ninja>, ""..., 32) = 32\n'
+            f'read(3<{self.source}/.openmktr/ninja/build.ninja>, ""..., 32) = 32\n'
             f'read(3<{self.source}/empty>, ""..., 32) = 0\n'
             'read(3</usr/lib/system.so>, ""..., 64) = 4\n')
         self.assertEqual(workspace_lab.observed(trace, self.source), ({"one", "two", "three"}, 0))

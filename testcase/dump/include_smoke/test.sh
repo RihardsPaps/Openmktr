@@ -1,5 +1,6 @@
 #!/bin/sh -eux
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -13,7 +14,7 @@ JSON="$TMPDIR/include.json"
 
 cd "$(dirname "$0")"
 
-if ! "$KATI" -f include_smoke.mk nop --dump_include_graph "$JSON"; then
+if ! "$KATI" -f include_smoke.mk nop --dump-include-graph "$JSON"; then
   exit 1
 fi
 

@@ -32,6 +32,6 @@ EOF
 [ "$(cat "$tmp/build/result")" = input ]
 
 rm -f "$tmp/build/result" "$tmp/generated"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j3 all >/dev/null)
 [ "$(cat "$tmp/build/result")" = input ]

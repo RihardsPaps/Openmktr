@@ -34,8 +34,8 @@ class IncrementalEmission(unittest.TestCase):
         self.witness += 1
         with (self.root / "Makefile").open("a") as stream:
             stream.write(f"\nEMISSION_WITNESS := {self.witness}\n")
-        return self.run_tool("build", *ALL_FEATURES,
-                             f"--incremental_emission={mode}", "--kati_stats",
+        return self.run_tool("--ninja", *ALL_FEATURES,
+                             f"--internal-incremental-emission={mode}", "--kati-stats",
                              "-j4", *extra)
 
     def count(self, output, name):
@@ -93,7 +93,7 @@ class IncrementalEmission(unittest.TestCase):
         self.assertGreaterEqual(self.count(output, "hits"), 19, output)
         # A missing immutable state descriptor is repaired through the normal
         # emitter and normal publication batch, never trusted as a cache hit.
-        descriptors = list((self.root / ".openmktr/.kati_recipes").glob("*.packed-*"))
+        descriptors = list((self.root / ".openmktr/ninja/.kati_recipes").glob("*.packed-*"))
         self.assertTrue(descriptors)
         descriptors[0].unlink()
         output = self.build()
@@ -107,7 +107,7 @@ class IncrementalEmission(unittest.TestCase):
         output = self.build("shadow")
         self.assertGreaterEqual(self.count(output, "shadow_match"), 20, output)
         self.assertEqual(self.count(output, "shadow_mismatch"), 0, output)
-        cache = self.root / ".openmktr/.kati_emission"
+        cache = self.root / ".openmktr/ninja/.kati_emission"
         cache.write_bytes(cache.read_bytes()[:-7])
         output = self.build("shadow")
         self.assertGreaterEqual(self.count(output, "rendered"), 20, output)
@@ -132,31 +132,31 @@ class IncrementalEmission(unittest.TestCase):
 
     def test_explicit_modes_transport_identity_and_disable(self):
         (self.root / "child").mkdir()
-        (self.root / "Makefile").write_text("all:\n\t@$(MAKE) --kati_stats -C child all\n")
+        (self.root / "Makefile").write_text("all:\n\t@$(MAKE) --kati-stats -C child all\n")
         (self.root / "child/Makefile").write_text(
             "all:\n\t@printf '%s' \"$$KATI_GRAPH_SETTINGS\" > transport\n")
         for mode in (None, "off", "shadow", "reuse"):
-            args = [] if mode is None else [f"--incremental_emission={mode}"]
-            output = self.run_tool(*ALL_FEATURES, "--kati_stats", *args)
+            args = [] if mode is None else [f"--internal-incremental-emission={mode}"]
+            output = self.run_tool(*ALL_FEATURES, "--kati-stats", *args)
             expected = mode if mode in ("shadow", "reuse") else "off"
             settings = [line for line in output.splitlines() if "graph optimization settings:" in line]
             self.assertEqual(len(settings), 2, output)
             self.assertTrue(all(line.endswith("emission=" + expected + " recipe_preparation=off") for line in settings), output)
             transport = (self.root / "child/transport").read_text()
-            self.assertEqual(transport, "v1:default:+recursive:+monitor:+depfiles:+statement_replay:+pinned_recipes" +
+            self.assertEqual(transport, "v1:default:+recursive:+statement_replay:+pinned_recipes" +
                              (":emission=" + expected if expected != "off" else ""))
-        output = self.run_tool(*ALL_FEATURES, "--incremental_emission=reuse",
-                               "--disable_graph_optimization=incremental_emission", "--kati_stats")
+        output = self.run_tool(*ALL_FEATURES, "--internal-incremental-emission=reuse",
+                               "--internal-disable-graph-optimization=incremental_emission", "--kati-stats")
         self.assertIn("emission=off", output)
-        env = dict(os.environ, KATI_GRAPH_SETTINGS="v1:default:+recursive:+monitor:+depfiles:+statement_replay:+pinned_recipes:emission=reuse:invalid")
-        output = self.run_tool(*ALL_FEATURES, "--kati_stats", env=env)
+        env = dict(os.environ, KATI_GRAPH_SETTINGS="v1:default:+recursive:+statement_replay:+pinned_recipes:emission=reuse:invalid")
+        output = self.run_tool(*ALL_FEATURES, "--kati-stats", env=env)
         self.assertIn("emission=off", output)
-        self.run_tool("--incremental_emission=invalid", check=False)
+        self.run_tool("--internal-incremental-emission=invalid", check=False)
 
     def test_cache_save_failure_is_optional(self):
         self.fixture(3)
-        (self.root / ".openmktr").mkdir()
-        (self.root / ".openmktr/.kati_emission").mkdir()
+        (self.root / ".openmktr/ninja").mkdir(parents=True)
+        (self.root / ".openmktr/ninja/.kati_emission").mkdir()
         output = self.build()
         self.assertEqual(self.count(output, "save_failure"), 1, output)
         self.assertEqual((self.root / "item0.out").read_text(), "first:item0.in")
@@ -170,14 +170,14 @@ class IncrementalEmission(unittest.TestCase):
             self.witness += 1
             with (self.root / "Makefile").open("a") as stream:
                 stream.write(f"\nWITNESS := {self.witness}\n")
-            self.run_tool("--ninja", "--regen", *ALL_FEATURES,
-                          "--incremental_emission=reuse", *extra)
+            self.run_tool("--emit-ninja=.", *ALL_FEATURES,
+                          "--internal-incremental-emission=reuse", *extra)
             return (self.root / "build.ninja").read_text()
         generate()
         self.assertIn("build all: phony", generate())
-        cached = generate("--default_pool=")
+        cached = generate("--default-pool=")
         (self.root / ".kati_emission").unlink()
-        fresh = generate("--default_pool=")
+        fresh = generate("--default-pool=")
         self.assertEqual(cached, fresh)
         self.assertNotIn("build all: phony", fresh)
 
@@ -208,7 +208,7 @@ class IncrementalEmission(unittest.TestCase):
         make("b a b", "")
         self.build()
         self.assertEqual((self.root / "result").read_text(), "b a b")
-        graph = (self.root / ".openmktr/build.ninja").read_text()
+        graph = (self.root / ".openmktr/ninja/build.ninja").read_text()
         self.assertNotIn("build other:", graph)
 
 

@@ -310,14 +310,17 @@ def real_packages(campaign):
     args, result, output = campaign.args, campaign.result, campaign.output
     repo = Path('/var/db/repos/gentoo')
     # Install the explicitly selected candidate binary and the unchanged adapter.
-    for name, source in (('omktr', Path(campaign.binary)),
-                         ('omktr-portage', ROOT / 'packaging/gentoo/omktr-portage')):
-        target = Path('/usr/bin') / name
-        if target.exists():
-            raise RuntimeError(f'refusing to replace {target}')
-        shutil.copyfile(source, target)
-        target.chmod(0o755)
+    files = [(Path('/usr/bin/omktr'), Path(campaign.binary)),
+             (Path('/usr/libexec/openmktr/omktr-portage'), ROOT / 'packaging/gentoo/omktr-portage')]
+    installed = []
     try:
+        for target, source in files:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('xb') as dest:
+                installed.append(target)
+                with source.open('rb') as src:
+                    shutil.copyfileobj(src, dest)
+            target.chmod(0o755)
         with package_settings(campaign) as envfile:
             for pair in args.pair:
                 package, old, new = PAIRS[pair]
@@ -383,8 +386,8 @@ def real_packages(campaign):
                               pair + ' archive integrity')
                 diagnose(campaign, pair)
     finally:
-        for name in ('omktr', 'omktr-portage'):
-            (Path('/usr/bin') / name).unlink(missing_ok=True)
+        for path in installed:
+            path.unlink(missing_ok=True)
 
 
 def build_package(campaign, envfile, pair, version, mode, profile, state, repeat):
@@ -417,7 +420,7 @@ def _build_package(campaign, envfile, pair, version, mode, profile, state, repea
         maps.append((str(source) + '-abi_x86_64', '/openmktr-build'))
     campaign.select(state, profile, maps)
     label = f'{pair}-{version}-{mode}-{profile}-{state}-{repeat}'
-    settings = (f'export MAKE="/usr/bin/omktr-portage"\n'
+    settings = (f'export MAKE="/usr/libexec/openmktr/omktr-portage"\n'
                 f'export OMKTR_PORTAGE_MODE="{mode}"\n'
                 f'CC="{campaign.work}/cc"\nCXX="{campaign.work}/cxx"\n'
                 'CFLAGS="-O2 -g"\nCXXFLAGS="-O2 -g"\nLDFLAGS="-fuse-ld=lld"\n'
@@ -460,7 +463,7 @@ def _build_package(campaign, envfile, pair, version, mode, profile, state, repea
                 re.findall(r'^# TOTAL:\s*(\d+)', p.read_text(errors='replace'), re.M))
     if tests == 0:
         raise RuntimeError(label + ': no nonempty upstream test report')
-    graphs = list(work.rglob('.openmktr/build.ninja'))
+    graphs = list(work.rglob('.openmktr/ninja/build.ninja'))
     if mode == 'ninja' and not graphs:
         raise RuntimeError(label + ': Ninja compilation was not exercised')
     image = base / 'image'

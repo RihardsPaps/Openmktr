@@ -11,7 +11,7 @@ import unittest
 
 
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
-MODES = ((), ("build",), ("--ninja", "--regen"))
+MODES = ((), ("--ninja",), ("--emit-ninja=.",))
 
 
 class MakeSemantics(unittest.TestCase):
@@ -90,6 +90,15 @@ class MakeSemantics(unittest.TestCase):
             self.invoke(AS=None, CPPFLAGS=None, LDFLAGS=None, TARGET_ARCH=None, TARGET_MACH=None)
             self.assertEqual((root / "result").read_text(),
                              "as:default:default:default\nas -g:my-cxx -O1 -c:my-cxx -O1\n")
+
+    def test_target_append_origin_follows_assignment(self):
+        for root in self.cases(
+                "all: LD += flag\nall: INHERITED += suffix\n"
+                "all:\n\t@printf '%s' '$(LD):$(origin LD)|"
+                "$(INHERITED):$(origin INHERITED)' > result\n"):
+            self.invoke(LD=None, INHERITED="env")
+            self.assertEqual((root / "result").read_text(),
+                             "ld flag:file|env suffix:file")
 
     def test_private_override_linker_append(self):
         for modifiers in ("private override", "override\tprivate"):
@@ -173,7 +182,7 @@ class MakeSemantics(unittest.TestCase):
         for root in self.cases(
                 "all: first second\nfirst second:\n"
                 "\t@printf '%s' '$@:$(value @)' > $@\n"):
-            self.invoke("--enable_graph_optimization=statement_replay", "-j4", "all")
+            self.invoke("--internal-enable-graph-optimization=statement_replay", "-j4", "all")
             for name in ("first", "second"):
                 self.assertEqual((root / name).read_text(), f"{name}:{name}")
 
@@ -460,7 +469,10 @@ class MakeSemantics(unittest.TestCase):
             for value in ("first test", "second test"):
                 self.invoke("--eval=V := " + value, "--jobserver-style=fifo", "-j4", "-Otarget", "all")
                 self.assertEqual((root / "result").read_text(), (value + ":-Otarget\n") * 2)
-            self.assertIn("fifo", self.invoke("--jobserver-style=pipe", fail=True).stderr)
+            if not self.mode:
+                self.invoke("--jobserver-style=pipe", "-j2", "all")
+            else:
+                self.assertIn("fifo", self.invoke("--jobserver-style=pipe", fail=True).stderr)
 
     def test_escaped_include_and_warning(self):
         for root in self.cases(

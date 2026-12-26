@@ -35,11 +35,11 @@ def run(command, **kwargs):
 def running_monitor(root, name):
     log = Path(os.environ.get("OMKTR_QUERY_DAEMON_LOG_DIR", root)) / name
     environment = dict(os.environ, OMKTR_MONITOR_TEST_LOG_PATH=str(log))
-    run([str(BINARY), "monitor", "start"], cwd=root, env=environment)
+    run([str(BINARY), "--monitor", "start"], cwd=root, env=environment)
     try:
         yield environment
     finally:
-        run([str(BINARY), "monitor", "stop"], cwd=root, env=environment)
+        run([str(BINARY), "--monitor", "stop"], cwd=root, env=environment)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if log.exists() and "clean shutdown" in log.read_text():
@@ -84,10 +84,10 @@ class RuntimeQueries(unittest.TestCase):
             for goal in goals:
                 (root / f"{goal}-out").write_text("old")
 
-            options = ["--ninja", "-j1", "--graph_capsules=reuse",
-                       "--capsule_engine=arena", "--capsule_snapshot=arena",
-                       "--capsule_refresh=delta", "--capsule_admission=forced",
-                       "--emission_shards=force", f"--stats_json={stats}", *goals]
+            options = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
+                       "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                       "--internal-capsule-refresh=delta", "--internal-capsule-admission=forced",
+                       "--internal-emission-shards=force", f"--stats-json={stats}", *goals]
 
             def convert(phase):
                 for goal in goals:
@@ -159,9 +159,9 @@ class RuntimeQueries(unittest.TestCase):
             env = dict(os.environ)
             env.pop("r", None)
             stats = root / "stats.jsonl"
-            options = ["--ninja", "--graph_capsules=reuse", "--capsule_engine=arena",
-                       "--capsule_snapshot=arena", "--capsule_refresh=delta",
-                       f"--stats_json={stats}", "all"]
+            options = ["--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                       "--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta",
+                       f"--stats-json={stats}", "all"]
 
             def convert(counter):
                 stats.unlink(missing_ok=True)
@@ -187,7 +187,7 @@ class RuntimeQueries(unittest.TestCase):
             convert("capsule.paged.aggregate_consumed_roots")
             build(b"new\n", 2)
             os.utime(product, (1, 1))
-            run([str(BINARY), "--graph_optimizations=off", "-j1", "all"],
+            run([str(BINARY), "--internal-graph-optimizations=off", "-j1", "all"],
                 cwd=root, env=env)
             self.assertEqual(product.read_bytes(), b"new\n")
             self.assertEqual(actions.read_text(), "xxx")
@@ -259,9 +259,9 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 stats = root / f"stats-{sequence}.jsonl"
-                run([str(BINARY), "--ninja", "--graph_capsules=reuse",
-                     "--capsule_engine=arena", f"--capsule_validation={validation}",
-                     f"--stats_json={stats}", "all"], cwd=root)
+                run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-engine=arena", f"--internal-capsule-validation={validation}",
+                     f"--stats-json={stats}", "all"], cwd=root)
                 run(["ninja", "-j1"], cwd=root)
                 return read_counters(stats)
 
@@ -308,9 +308,9 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 stats = root / f"stats-{sequence}.jsonl"
-                run([str(BINARY), "--ninja", "-r", "-j1", "--graph_capsules=reuse",
-                     "--capsule_engine=arena", "--capsule_validation=scan",
-                     f"--stats_json={stats}", "result.cap"], cwd=root)
+                run([str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-engine=arena", "--internal-capsule-validation=scan",
+                     f"--stats-json={stats}", "result.cap"], cwd=root)
                 run(["ninja", "-j1"], cwd=root)
                 return read_counters(stats)
 
@@ -355,13 +355,13 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 for root in roots:
-                    flags = ["--graph_capsules=off"]
+                    flags = ["--internal-graph-capsules=off"]
                     if root == enabled:
-                        flags = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                 "--capsule_validation=scan",
-                                 f"--stats_json=stats-{sequence}.jsonl"]
+                        flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                 "--internal-capsule-validation=scan",
+                                 f"--stats-json=stats-{sequence}.jsonl"]
                     if root != direct:
-                        flags += ["--ninja"]
+                        flags += ["--emit-ninja=.", "--no-cache"]
                     run([str(BINARY), "-r", "-j1", *flags, "result.cap"], cwd=root)
                     if root != direct:
                         run(["ninja", "-j1"], cwd=root)
@@ -453,14 +453,14 @@ class RuntimeQueries(unittest.TestCase):
                     (root / "second" / "input.src").write_text("provider")
                     (root / "companion.in").write_text("input")
                     (root / "Makefile").write_text(makefile)
-                options = ["-r", "-j1", "--graph_capsules=reuse",
-                           "--capsule_engine=arena", "--capsule_snapshot=arena",
-                           "--capsule_refresh=delta", "--ninja",
-                           "--stats_json=stats.jsonl", "companion", "result.cap"]
+                options = ["-r", "-j1", "--internal-graph-capsules=reuse",
+                           "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
+                           "--internal-capsule-refresh=delta", "--emit-ninja=.", "--no-cache",
+                           "--stats-json=stats.jsonl", "companion", "result.cap"]
                 for _ in range(3):
                     run([str(BINARY), *options], cwd=enabled)
                     run(["ninja", "-j1", "companion", "result.cap"], cwd=enabled)
-                run([str(BINARY), "-r", "-j1", "--graph_capsules=off",
+                run([str(BINARY), "-r", "-j1", "--internal-graph-capsules=off",
                      "companion", "result.cap"], cwd=direct)
                 for name in ("companion-output", "result.cap"):
                     self.assertEqual((enabled / name).read_bytes(),
@@ -517,14 +517,14 @@ class RuntimeQueries(unittest.TestCase):
 
                 def request(label, expected, actions):
                     for root in roots:
-                        flags = ["--graph_capsules=off"]
+                        flags = ["--internal-graph-capsules=off"]
                         if root == enabled:
-                            flags = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                     "--capsule_validation=scan",
-                                     "--capsule_snapshot=arena", "--capsule_refresh=delta",
-                                     f"--stats_json={label}.jsonl"]
+                            flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                     "--internal-capsule-validation=scan",
+                                     "--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta",
+                                     f"--stats-json={label}.jsonl"]
                         if root != direct:
-                            flags.append("--ninja")
+                            flags.append("--emit-ninja=.", "--no-cache")
                         run([str(BINARY), "-r", "-j1", *flags, *goals], cwd=root)
                         if root != direct:
                             run(["ninja", "-j1", *goals], cwd=root)
@@ -604,23 +604,23 @@ class RuntimeQueries(unittest.TestCase):
                 for root in roots:
                     owned = owned_launch and root == enabled
                     environment = None
-                    options = ["--graph_capsules=off"]
+                    options = ["--internal-graph-capsules=off"]
                     if root == enabled:
                         validation = "journal" if journal else "scan"
-                        options = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                   f"--capsule_validation={validation}",
-                                   f"--stats_json={label}.jsonl"]
+                        options = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                   f"--internal-capsule-validation={validation}",
+                                   f"--stats-json={label}.jsonl"]
                         if mixed:
-                            options += ["--capsule_snapshot=arena",
-                                        "--capsule_refresh=delta"]
+                            options += ["--internal-capsule-snapshot=arena",
+                                        "--internal-capsule-refresh=delta"]
                     if check_fact_counts and root == ordinary:
-                        options.append(f"--stats_json={label}.jsonl")
+                        options.append(f"--stats-json={label}.jsonl")
                     if owned:
-                        options.append("--emission_shards=force")
+                        options.append("--internal-emission-shards=force")
                         environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
                         environment.pop("r", None)
                     if root != direct:
-                        options.append("--ninja")
+                        options.append("--emit-ninja=.", "--no-cache")
                     run([str(BINARY), "-r", "-j1", *options, *goals],
                         cwd=root, env=environment)
                     if owned:
@@ -952,13 +952,13 @@ class RuntimeQueries(unittest.TestCase):
             def request(label):
                 commands = []
                 for root in roots:
-                    flags = ["--graph_capsules=off"]
+                    flags = ["--internal-graph-capsules=off"]
                     if root == enabled:
-                        flags = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                 "--capsule_validation=scan",
-                                 f"--stats_json={label}.jsonl"]
+                        flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                 "--internal-capsule-validation=scan",
+                                 f"--stats-json={label}.jsonl"]
                     if root != direct:
-                        flags.append("--ninja")
+                        flags.append("--emit-ninja=.", "--no-cache")
                     run([str(BINARY), "-r", "-j1", *flags, "result.cap"], cwd=root)
                     if root != direct:
                         command = run(["ninja", "-t", "commands", "-s",
@@ -1074,13 +1074,13 @@ class RuntimeQueries(unittest.TestCase):
                     stats = enabled / (label + ".jsonl")
                     for root in roots:
                         if root == enabled:
-                            options = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                       "--capsule_validation=scan", "--capsule_snapshot=arena",
-                                       "--capsule_refresh=delta", f"--stats_json={stats}"]
+                            options = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                       "--internal-capsule-validation=scan", "--internal-capsule-snapshot=arena",
+                                       "--internal-capsule-refresh=delta", f"--stats-json={stats}"]
                         else:
-                            options = ["--graph_capsules=off"]
+                            options = ["--internal-graph-capsules=off"]
                         if root != direct:
-                            options.append("--ninja")
+                            options.append("--emit-ninja=.", "--no-cache")
                         run([str(BINARY), "-r", "-j1", *options, *goals], cwd=root)
                         if root != direct:
                             run(["ninja", "-j1", *goals], cwd=root)
@@ -1265,19 +1265,19 @@ class RuntimeQueries(unittest.TestCase):
                 for root in roots:
                     owned = owned_launch and root == enabled
                     environment = None
-                    options = ["--graph_capsules=off"]
+                    options = ["--internal-graph-capsules=off"]
                     if root == enabled:
-                        options = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                   "--capsule_validation=scan",
-                                   f"--stats_json={label}.jsonl"]
+                        options = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                   "--internal-capsule-validation=scan",
+                                   f"--stats-json={label}.jsonl"]
                         if typed_demand:
-                            options += ["--capsule_snapshot=arena", "--capsule_refresh=delta"]
+                            options += ["--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta"]
                     if owned:
-                        options.append("--emission_shards=force")
+                        options.append("--internal-emission-shards=force")
                         environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
                         environment.pop("r", None)
                     if root != direct:
-                        options.append("--ninja")
+                        options.append("--emit-ninja=.", "--no-cache")
                     run([str(BINARY), "-r", "-j1", *options, *goals],
                         cwd=root, env=environment)
                     if owned:
@@ -1486,12 +1486,12 @@ class RuntimeQueries(unittest.TestCase):
                 (root / "input.dat").write_text("regular")
 
             def convert(root, label, expected):
-                flags = ["--graph_capsules=off"]
+                flags = ["--internal-graph-capsules=off"]
                 if root == enabled:
-                    flags = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                             f"--stats_json={label}.jsonl"]
+                    flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                             f"--stats-json={label}.jsonl"]
                 if root != direct:
-                    flags.append("--ninja")
+                    flags.append("--emit-ninja=.", "--no-cache")
                 run([str(BINARY), "-r", "-j1", *flags, "result.cap"], cwd=root)
                 if root != direct:
                     run(["ninja", "-j1"], cwd=root)
@@ -1540,13 +1540,13 @@ class RuntimeQueries(unittest.TestCase):
                             (root / "Makefile").write_text(
                                 makefile.replace("export MODE = shadow", "export MODE = changed"))
                         stats = root / f"stats-{step}.jsonl"
-                        controls = [f"--graph_capsules={policy}"]
+                        controls = [f"--internal-graph-capsules={policy}"]
                         if policy == "reuse":
-                            controls += ["--capsule_engine=arena",
-                                         "--capsule_validation=scan"]
-                        run([str(BINARY), "--ninja", "-r", "-j1",
+                            controls += ["--internal-capsule-engine=arena",
+                                         "--internal-capsule-validation=scan"]
+                        run([str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "-j1",
                              *controls,
-                             f"--stats_json={stats}", "result.cap"], cwd=root)
+                             f"--stats-json={stats}", "result.cap"], cwd=root)
                         run(["ninja", "-j1"], cwd=root)
                         expected = (f"bytes-{step}" if makefile == provider
                                     else ("shadow", "changed")[step])
@@ -1576,14 +1576,14 @@ class RuntimeQueries(unittest.TestCase):
                     for output in ("result.cap", "item.mid"):
                         (root / output).unlink(missing_ok=True)
                     stats = root / f"stats-{step}.jsonl"
-                    flags = ["--graph_capsules=off"]
+                    flags = ["--internal-graph-capsules=off"]
                     if name == "reuse":
-                        flags = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                 "--capsule_validation=scan"]
+                        flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                 "--internal-capsule-validation=scan"]
                     if name != "direct":
-                        flags.append("--ninja")
+                        flags.append("--emit-ninja=.", "--no-cache")
                     run([str(BINARY), "-r", "-j1", *flags,
-                         f"--stats_json={stats}", "result.cap"], cwd=root)
+                         f"--stats-json={stats}", "result.cap"], cwd=root)
                     if name != "direct":
                         run(["ninja", "-j1"], cwd=root)
                     self.assertEqual((root / "result.cap").read_text(), expected)
@@ -1618,13 +1618,13 @@ class RuntimeQueries(unittest.TestCase):
                             f"\"$${{{parent}-absent}}\" '$(MODE)' '$<' > $@",
                         ])
                     (root / "Makefile").write_text("\n".join(rules) + "\n")
-                    flags = ["--graph_capsules=off"]
+                    flags = ["--internal-graph-capsules=off"]
                     if mode == "reuse":
-                        flags = ["--graph_capsules=reuse", "--capsule_engine=arena",
-                                 "--capsule_validation=scan"]
-                    flags.append("--use_ninja_validations")
+                        flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                                 "--internal-capsule-validation=scan"]
+                    flags.append("--use-ninja-validations")
                     if mode != "direct":
-                        flags.append("--ninja")
+                        flags.append("--emit-ninja=.", "--no-cache")
                     for step in range(3):
                         if step == 2:
                             for name in ("normal", "order", "check"):
@@ -1638,7 +1638,7 @@ class RuntimeQueries(unittest.TestCase):
                         location = "earlier" if step == 2 else "later"
                         stats = root / f"stats-{step}.jsonl"
                         run([str(BINARY), "-r", "-j1", *flags,
-                             f"--stats_json={stats}", "all"], cwd=root, env=env)
+                             f"--stats-json={stats}", "all"], cwd=root, env=env)
                         if mode != "direct":
                             run(["ninja", "-j1", "all"], cwd=root, env=env)
                             self.assertEqual((root / "check.cap").read_text(),
@@ -1672,16 +1672,16 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 stats = root / f"disconnect-{sequence}.jsonl"
-                run([str(BINARY), "--ninja", "--graph_capsules=reuse",
-                     "--capsule_engine=arena", "--capsule_validation=journal",
-                     f"--stats_json={stats}", "all"], cwd=root)
+                run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-engine=arena", "--internal-capsule-validation=journal",
+                     f"--stats-json={stats}", "all"], cwd=root)
                 run(["ninja", "-j1"], cwd=root)
                 return read_counters(stats)
 
             generate()
             generate()
             generate()
-            run([str(BINARY), "monitor", "stop"], cwd=root)
+            run([str(BINARY), "--monitor", "stop"], cwd=root)
             (root / "a.x").write_text("x")
             counters = generate()
             self.assertEqual((root / "a.o").read_text(), "x")
@@ -1706,9 +1706,9 @@ class RuntimeQueries(unittest.TestCase):
                     nonlocal sequence
                     sequence += 1
                     stats = build / f"external-{sequence}.jsonl"
-                    run([str(BINARY), "--ninja", "--graph_capsules=reuse",
-                         "--capsule_engine=arena", "--capsule_validation=journal",
-                         f"--stats_json={stats}", "all"], cwd=build)
+                    run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                         "--internal-capsule-engine=arena", "--internal-capsule-validation=journal",
+                         f"--stats-json={stats}", "all"], cwd=build)
                     run(["ninja", "-j1"], cwd=build)
                     return read_counters(stats)
 
@@ -1735,9 +1735,9 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 stats = root / f"mmap-{sequence}.jsonl"
-                run([str(BINARY), "--ninja", "-r", "--graph_capsules=reuse",
-                     "--capsule_engine=arena", "--capsule_validation=journal",
-                     f"--stats_json={stats}", "result.cap"], cwd=root)
+                run([str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-engine=arena", "--internal-capsule-validation=journal",
+                     f"--stats-json={stats}", "result.cap"], cwd=root)
                 run(["ninja", "-j1"], cwd=root)
                 return read_counters(stats)
 
@@ -1759,11 +1759,11 @@ class RuntimeQueries(unittest.TestCase):
             (root / "common").write_text("authoritative")
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n%.output: common\n\t@cp $< $@\n")
-            args = [str(BINARY), "--ninja", "-r", "-j1", "--graph_capsules=off"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=off"]
             goals = ["a.output", "b.output"]
             run([*args, *goals], cwd=root)
             self.assertFalse(stats.exists())
-            run([*args, f"--stats_json={stats}", *goals], cwd=root)
+            run([*args, f"--stats-json={stats}", *goals], cwd=root)
             row = json.loads(stats.read_text())
             census = row["converter_route"]["fact_census"]
             self.assertEqual(census["identity"], "scoped-logical-operation")
@@ -1796,9 +1796,9 @@ class RuntimeQueries(unittest.TestCase):
                 env = dict(os.environ)
                 if drop:
                     env["OMKTR_TEST_FACT_METRICS_DROP"] = drop
-                run([str(BINARY), "--ninja", "--graph_capsules=reuse",
-                     "--capsule_engine=arena", "--capsule_validation=journal",
-                     f"--stats_json={stats}", "-j1", "all"], cwd=root, env=env)
+                run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-graph-capsules=reuse",
+                     "--internal-capsule-engine=arena", "--internal-capsule-validation=journal",
+                     f"--stats-json={stats}", "-j1", "all"], cwd=root, env=env)
                 run(["ninja", "-j1"], cwd=root)
                 row = json.loads(stats.read_text())
                 if drop:
@@ -1841,7 +1841,7 @@ class RuntimeQueries(unittest.TestCase):
             generate()
             warm = generate()
             self.assertGreater(warm.get("capsule.journal.intervals", 0), 0)
-            run([str(BINARY), "monitor", "stop"], cwd=root)
+            run([str(BINARY), "--monitor", "stop"], cwd=root)
             offline = generate()
             self.assertEqual(offline["capsule.journal.covered_intervals"], 0)
             self.assertGreater(offline["capsule.journal.ordinary_reads"], 0)
@@ -1858,7 +1858,7 @@ class RuntimeQueries(unittest.TestCase):
             self.assertEqual((root / "effects").read_text(), "once\nonce\n")
 
     def test_live_selection_replaces_equal_trace(self):
-        for mode in ([], ["--ninja"]):
+        for mode in ([], ["--emit-ninja=.", "--no-cache"]):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(
                     prefix="omktr-query-selection-") as tmp:
                 root = Path(tmp)
@@ -1874,9 +1874,9 @@ class RuntimeQueries(unittest.TestCase):
                     sequence += 1
                     stats = root / f"stats-{sequence}.jsonl"
                     run([str(BINARY), *mode, *ALL_FEATURES,
-                         "--graph_capsules=reuse", "--capsule_engine=arena",
-                         "--selection_queries=reuse", "-j1",
-                         f"--stats_json={stats}", "all"], cwd=root)
+                         "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                         "--internal-selection-queries=reuse", "-j1",
+                         f"--stats-json={stats}", "all"], cwd=root)
                     if mode:
                         run(["ninja", "-j1"], cwd=root)
                     return read_counters(stats)
@@ -1912,7 +1912,7 @@ class RuntimeQueries(unittest.TestCase):
         observer = (".SUFFIXES:\n.PHONY: all symbols\nall: item.o symbols\n"
                     "%.o: %.c\n\t@cp $< $@\n"
                     "symbols:\n\t@printf '%s' '$(.KATI_SYMBOLS)' > symbols\n")
-        for mode in ([], ["--ninja"]):
+        for mode in ([], ["--emit-ninja=.", "--no-cache"]):
             for source, witness in ((effect, "effects"), (observer, "symbols")):
                 with self.subTest(mode=mode, witness=witness), tempfile.TemporaryDirectory(
                         prefix="omktr-query-observer-") as tmp:
@@ -1924,8 +1924,8 @@ class RuntimeQueries(unittest.TestCase):
                         (root / "item.c").write_text("input")
                         command = [
                             str(BINARY), *mode, *ALL_FEATURES,
-                            "--graph_capsules=reuse", "--capsule_engine=arena",
-                            f"--selection_queries={selection}", "-j1", "all",
+                            "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                            f"--internal-selection-queries={selection}", "-j1", "all",
                         ]
                         for edit in (False, True):
                             if edit:
@@ -1956,10 +1956,10 @@ class RuntimeQueries(unittest.TestCase):
                 nonlocal sequence
                 sequence += 1
                 stats = root / f"stats-{sequence}.jsonl"
-                run([str(BINARY), "--ninja", *ALL_FEATURES,
-                     "--graph_capsules=reuse", "--capsule_engine=arena",
-                     "--selection_queries=reuse", "-j1",
-                     f"--stats_json={stats}", "all"], cwd=root)
+                run([str(BINARY), "--emit-ninja=.", "--no-cache", *ALL_FEATURES,
+                     "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                     "--internal-selection-queries=reuse", "-j1",
+                     f"--stats-json={stats}", "all"], cwd=root)
                 run(["ninja", "-j1"], cwd=root)
                 return read_counters(stats)
 
@@ -2000,8 +2000,8 @@ class RuntimeQueries(unittest.TestCase):
             self.assertEqual(counters.get("capsule.query.selection_refresh_refusals", 0), 0)
 
     def test_reused_vpath_selection_keeps_regeneration_proof(self):
-        for engine in (["--graph_capsules=off"],
-                       ["--graph_capsules=reuse", "--capsule_engine=arena"]):
+        for engine in (["--internal-graph-capsules=off"],
+                       ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena"]):
             with self.subTest(engine=engine), tempfile.TemporaryDirectory(
                     prefix="omktr-selection-vpath-proof-") as tmp:
                 root = Path(tmp)
@@ -2017,9 +2017,9 @@ class RuntimeQueries(unittest.TestCase):
                     nonlocal sequence
                     sequence += 1
                     stats = root / f"stats-{sequence}.jsonl"
-                    run([str(BINARY), "--ninja", *ALL_FEATURES,
-                         *engine, "--selection_queries=reuse", "-j1", *extra,
-                         f"--stats_json={stats}", "all"], cwd=root)
+                    run([str(BINARY), "--emit-ninja=.", *ALL_FEATURES,
+                         *engine, "--internal-selection-queries=reuse", "-j1", *extra,
+                         f"--stats-json={stats}", "all"], cwd=root)
                     run(["ninja", "-j1"], cwd=root)
                     return read_counters(stats)
 
@@ -2029,13 +2029,13 @@ class RuntimeQueries(unittest.TestCase):
                 self.assertGreater(counters.get("selection.provider_regen_rechecks", 0), 0)
                 self.assertEqual((root / "item.o").read_text(), "fallback")
                 (root / "first/item.fast").write_text("preferred")
-                counters = invoke(("--regen",))
+                counters = invoke(())
                 self.assertGreater(counters.get("regen.vpath_proof_refusals", 0), 0)
                 self.assertEqual((root / "item.o").read_text(), "preferred")
 
     def test_provider_retarget_and_candidate_creation_in_both_modes(self):
-        for mode in ([], ["build", "--graph_capsules=off"],
-                     ["build", "--graph_capsules=reuse", "--capsule_engine=arena"]):
+        for mode in ([], ["--ninja", "--internal-graph-capsules=off"],
+                     ["--ninja", "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena"]):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(
                     prefix="omktr-runtime-query-provider-") as tmp:
                 root = Path(tmp)
@@ -2059,8 +2059,8 @@ class RuntimeQueries(unittest.TestCase):
                 self.assertEqual((root / "output").read_text(), "second")
 
     def test_build_provider_sidecar_order_and_content_projection(self):
-        for mode in (["build", "--graph_capsules=off"],
-                     ["build", "--graph_capsules=reuse", "--capsule_engine=arena"]):
+        for mode in (["--ninja", "--internal-graph-capsules=off"],
+                     ["--ninja", "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena"]):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(
                     prefix="omktr-runtime-query-sidecar-") as tmp:
                 root = Path(tmp)
@@ -2080,7 +2080,7 @@ class RuntimeQueries(unittest.TestCase):
                     nonlocal sequence
                     sequence += 1
                     stats = root / f"stats-{sequence}.jsonl"
-                    run([str(BINARY), *mode, "-j1", f"--stats_json={stats}", "all"], cwd=root)
+                    run([str(BINARY), *mode, "-j1", f"--stats-json={stats}", "all"], cwd=root)
                     return read_counters(stats)
 
                 configure("first second")
@@ -2090,7 +2090,7 @@ class RuntimeQueries(unittest.TestCase):
                 invoke()
 
                 def current_sidecar():
-                    stamp_path = (root / ".openmktr/.kati_stamp").resolve(strict=True)
+                    stamp_path = (root / ".openmktr/ninja/.kati_stamp").resolve(strict=True)
                     return Path(str(stamp_path) + ".vpath")
 
                 sidecar = current_sidecar()

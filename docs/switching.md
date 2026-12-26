@@ -5,6 +5,29 @@ disposable tree first. The [tested scenarios](tested-features.md) record
 the specific modes, jobs, versions and reference checks. Pick Direct for
 a first trial. Include conversion cost when assessing a repeated Ninja build.
 
+## Run a Make command unchanged
+
+Replace the executable name in your usual build. Keep the working directory,
+Makefile, target names and variables. For example, `make -C project build` becomes
+`omktr -C project build`. The word `build` is always a Makefile goal.
+
+```sh
+omktr -C project --check-compat build
+omktr -C project -j1 build
+omktr -C project build
+```
+
+The first command checks the selected graph. The second runs serially. The
+third uses automatic parallelism unless a job count is inherited. Repeat the
+build, edit a header and exercise a failure path before changing CI.
+`$(MAKE)` calls use the same executable. For scripts with a configurable build
+tool, set `MAKE=omktr` in that script's environment. Hard-coded executable
+paths still select the named program. Installation leaves `make` untouched.
+
+See [job limits](make-semantics.md#job-limits) for nested builds and
+[compiler tracking](build-tools.md#track-compiler-commands) for the first
+use of existing outputs.
+
 ## A five-minute trial
 
 Use a trusted project in a comparison environment with Python 3.11+, Clang,
@@ -41,7 +64,12 @@ independently before changing a team default. No mode is changed for you.
 
 ## Use your own project
 
-- Choose a pristine tree. List every required artifact with repeated
+Run from outside a pristine source tree and select a new evidence directory.
+The helper copies the tree and checks its original hashes. Directory symlinks
+and links outside the tree are rejected. Comparison runs real recipes.
+Absolute paths can still write outside the copies.
+
+- Repeat `--target GOAL` for multiple goals. List every required artifact with repeated
   `--artifact PATH_OR_GLOB`. Quote globs. One match cannot substitute for
   another pattern. Use `--optional-artifact` only for patterns allowed to
   have no matches. The complete observed set must still match the reference.
@@ -50,7 +78,9 @@ independently before changing a team default. No mode is changed for you.
   `--touch PATH` to advance a timestamp. Each path can be changed once.
   Repeat `--expect-rebuild PATH` to specify the exact expected set.
   Timestamp-only probes can miss an undeclared dependency shared by every
-  engine. Select an edit that changes output bytes.
+  engine. Select an edit that changes output bytes. Omit mutations to
+  check quiet rebuilds. For longer sequences use `--manifest PATH` as
+  described in `validation/incremental/README.md` in the source distribution.
 - Exit 1 indicates a correctness failure. Exit 2 indicates incomplete
   evidence or invalid arguments. Exit 3 indicates unnecessary work alone.
   Read the first failing phase, output digest and log path, then inspect
@@ -63,13 +93,9 @@ independently before changing a team default. No mode is changed for you.
   Review names and hashes before sharing. Logs, full reports, source and
   environment can contain private information. Nothing is uploaded.
 
-`omktr --explain TARGET` runs no build recipes. Evaluating Make functions
-such as `$(shell ...)` or `$(file ...)` can still execute commands or write
-files. Comparison runs real recipes. Absolute paths can still write
-outside the copies. Use isolation for projects with side effects.
-
-To continue, run `omktr -j4 all` or `omktr build -j4 all` in a separate
-working copy. To roll back this trial, return to the original tree and
+Inspect unexpected work with [`omktr --why TARGET`](build-tools.md#explain-and-measure).
+It skips recipes but may still evaluate Make functions such as `$(shell ...)`
+and `$(file ...)`. To roll back this trial, return to the original tree and
 repeat its existing build command. No system replacement, shell alias or
 Makefile edit is required. Keep the disposable evidence for diagnosis.
 
@@ -96,9 +122,10 @@ sh install.sh --remove "$prefix" v1.0.1
 
 The installer verifies file inventory, payload digests and executable
 permissions before switching one symlink for the binary, both helpers
-and documentation. An interrupted upgrade can leave an inactive staged
-version. Retry `--switch` after verifying that directory. Commands already
-owned by another install are refused. A modified release directory or
+and documentation.
+An interrupted upgrade can leave an inactive staged version. Retry
+`--switch` after verifying that directory. Commands already owned by
+another install are refused. A modified release directory or
 unknown file prevents removal. If other releases exist, switch first.
 Removing the last active release unlinks its commands. Stop builds using a
 release before removing it. These local checks assume a user-controlled

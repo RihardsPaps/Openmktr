@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "monitor.h"
+#include "recursive_cache.h"
 
 #include <algorithm>
 #include <functional>
@@ -47,7 +48,7 @@ bool Number(std::string_view text, uint64_t* out) {
 #include <set>
 
 namespace {
-constexpr char kSocket[] = ".openmktr-monitor.sock";
+constexpr char kSocket[] = ".openmktr/monitor.sock";
 constexpr size_t kLimit = 16 * 1024 * 1024;
 
 bool Transfer(int fd, void* buffer, size_t length, bool send_data) {
@@ -270,7 +271,8 @@ class Server {
                 std::to_string(started.tv_sec) + ":" +
                 std::to_string(started.tv_nsec);
     instance_base_ = instance_;
-    lock_ = open(".openmktr-monitor.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    lock_ = open(".openmktr/monitor.lock",
+                 O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     struct flock lock{};
     lock.l_type = F_WRLCK;
     lock.l_whence = SEEK_SET;
@@ -1525,6 +1527,8 @@ bool MonitorSocketPresent() {
 }
 
 int MonitorCommand(const std::string& action) {
+  if (action == "start" && !EnsureStateDirectory())
+    return 2;
   std::string response;
   if (Request(action == "start" ? "status" : action, &response)) {
     printf("monitor: %s\n", response.c_str());

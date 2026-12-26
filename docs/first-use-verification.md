@@ -8,12 +8,14 @@ first-build costs and the recursive build regression found during benchmarking.
 
 **I kept the Direct output, changed the configuration, and built again.** Both Ninja entry points produced the requested value on the first attempt. A repeat did no work. The same sequence worked with a compiled Clang program, where I checked the executable's output after each change.
 
-## What changes for users
+## Current commands
 
-- For an ordinary project, use `omktr -j4 all` or `omktr build -j4 all`. A first Ninja build can now run more recipes. It needs evidence of a successful matching recipe before it trusts an existing file output.
-- If a prepared tree deliberately ships generated files that must stay untouched when current, use `omktr build --adopt-current all` or `omktr --ninja --regen --adopt-current all` consistently. This explicitly trusts timestamps for files without prior recipe records. The BFD-style documentation and prebuilt intermediate fixtures exercise that choice.
-- Prefer separate output trees for alternating engines or configurations. An external rewrite of an output after Ninja has recorded a successful command can still appear current. Use `omktr build -B` to refresh such a tree. Direct follows Make timestamps by default.
-- Use a dedicated directory for conversion. Managed generation checks public output paths. Standalone `--ninja` remains an explicit request to publish the graph and launcher in the selected directory.
+The findings below preserve the commands and results of the original trial.
+For a new trial use [the current command guide](build-tools.md). Run `omktr all`
+for direct execution, `omktr --ninja all` for managed Ninja, or
+`omktr --emit-ninja=graphs all` to export a standalone graph. Separate output
+trees avoid sharing command records between build systems. Use
+`--adopt-current` only when prebuilt Ninja outputs are known to be correct.
 
 ## Six high-priority findings
 
@@ -56,7 +58,12 @@ I used GNU Make 4.4.1 only as an external reference in the separate comparison i
 | Delivery and recovery | Staged install produced 13. Uninstall removed the staged file. A failed `-k` goal left independent work runnable. Recovery, clean and rebuild produced the expected results. |
 | Migration trial | With 20 calls per engine and a copied input edited on call 5, all four engines rebuilt the one expected file, matched the clean reference and settled to zero extra work. |
 
-**Two differences matter for automation.** GNU Make returned 2 on the intentional `-k` recipe failure. Openmktr Direct and managed Ninja returned 1. Check for nonzero on ordinary build failure and use the three-way contract only for `-q`. In this project, adding `DESTDIR=stage` for install caused managed Ninja to compile both objects and relink again. GNU Make and Direct reused the existing executable. All three staged identical program behavior.
+**Exit codes.** In the original trial, the intentional `-k` failure returned
+1 in Direct and managed Ninja and 2 in GNU Make. Both Openmktr modes now
+return 2 for ordinary build failures. The [regression suite](../tests/build_reliability.py)
+checks the [current exit codes](make-semantics.md#ordering-and-status).
+
+**Installation.** In this project, adding `DESTDIR=stage` for install caused managed Ninja to compile both objects and relink again. GNU Make and Direct reused the existing executable. All three staged identical program behavior.
 
 ### Incremental comparison
 

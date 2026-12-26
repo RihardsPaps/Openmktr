@@ -96,9 +96,9 @@ def prepare(cwd, children, variables, recipes, delay, cached, cache_kind="native
     lines = [".PHONY: all " + " ".join(names) + "\n",
              "all: " + " ".join(names) + "\n"]
     for name in names:
-        option = ("build " if cache_kind == "ninja" else "--recursive_cache ") if cached else ""
+        option = ("--ninja " if cache_kind == "ninja" else "") if cached else "--no-cache "
         lines.append(f"{name}:\n\t@$(MAKE) {option}"
-                     f"--kati_stats -C {name} all MODE=$(MODE)\n")
+                     f"--kati-stats -C {name} all MODE=$(MODE)\n")
         child = cwd / name
         child.mkdir()
         (child / "worker.py").write_text(WORKER)
@@ -153,7 +153,7 @@ def measure(binary, args, cached, jobs):
                ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKELEVEL")}
         env["BENCH_VALUE"] = "one"
         # The parent graph is deliberately excluded from timings/statistics.
-        generation = [str(binary), "--ninja", f"-j{jobs}", "all", "MODE=one"]
+        generation = [str(binary), "--emit-ninja=.", f"-j{jobs}", "all", "MODE=one"]
         run(generation, cwd, jobs, env)
         command = ["sh", "./ninja.sh", f"-j{jobs}"]
         cold = run(command, cwd, jobs, env)

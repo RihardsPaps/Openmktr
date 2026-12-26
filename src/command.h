@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reuse proven compiler recipe purity across equivalent live bindings.
+// Retain bounded export values alongside their checked literal bindings.
+// Share recipe metadata observations with compiler checks.
 // Select prerequisite order and stem for the current double-colon recipe.
 // Retain interned keys alongside the stable recipe export map.
 // Separate included-makefile read tracking from Ninja command publication.
@@ -164,6 +167,7 @@ bool StoreRetainedComponentSafety(
     const std::vector<RetainedSafetyInput>& inputs,
     Evaluator* evaluator,
     const std::shared_ptr<const RetainedSafetyDraft>& draft = {});
+bool CanInspectCompilerRecipe(const DepNode& node, Evaluator* evaluator);
 ProducerSafety CurrentProducerSafety(
     const std::vector<Value*>& commands,
     Vars* scope,
@@ -467,6 +471,7 @@ class CommandEvaluator {
   const std::vector<Symbol>& order_only_inputs() const;
   FileStamp target_age() const { return target_age_; }
   Evaluator* evaluator() const { return ev_; }
+  FileObservationCache& observations() { return observations_; }
   bool OwnsAutomaticBinding(Symbol name) const;
   bool found_new_inputs() const { return found_new_inputs_; }
   void set_found_new_inputs(bool val) { found_new_inputs_ = val; }
@@ -481,6 +486,7 @@ class CommandEvaluator {
                          std::vector<std::string>* unsets,
                          bool discard);
   std::vector<std::pair<Symbol, uint64_t>> literal_exports_;
+  std::vector<std::string> literal_values_, literal_unsets_;
   std::map<std::string, char> export_names_;
   std::vector<Symbol> export_symbols_;
   std::vector<std::string> ambient_;

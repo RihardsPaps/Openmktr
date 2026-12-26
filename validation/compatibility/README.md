@@ -28,8 +28,15 @@ output is left to the reference Chimera gate. The jobserver check supplies a
 GNU-protocol FIFO using Python, verifies a plain Ninja client, then runs generated
 launchers with recursive Openmktr children, with and without explicit `-j1`.
 It checks bounded concurrency, completion, failure propagation, and token return
-under timeouts. GNU and Openmktr FIFOs are distinct; this does not claim that
-Openmktr adopts an enclosing GNU Make job budget.
+under timeouts. The separate [mixed Direct check](../incremental/make_interop.py)
+runs GNU Make and Openmktr as both parent and child with FIFO and Linux pipe
+jobservers, checking six actions under a shared two-job limit.
+
+Manual runs also build the pinned Alpine image on native ARM64 with
+`OMKTR_STATIC_TRIAL=1`. The [native trial](../qualify_aarch64.py) checks
+both musl and static executables, their installed helpers and compiler
+output across Direct and Ninja. ARM64 is experimental. The release workflow
+continues to publish Linux x86_64 artifacts.
 
 Ninja's [jobserver documentation](https://ninja-build.org/manual.html#_gnu_jobserver_support)
 describes the no-`-j`, `MAKEFLAGS`, and FIFO conditions. A version below 1.13.2
@@ -189,7 +196,7 @@ and simulate a failed authentication at the frontend boundary.
 `validation/compatibility/manager_polkit.py` separately exercises real pkexec
 and polkit denial, authorization, and privileged stale-request rejection. Run
 only in a disposable Gentoo container with `OMKTR_PORTAGE_VALIDATION=1`, an
-installed `/usr/bin/omktr-manager`, a private system D-Bus/polkit daemon, and an
+installed `/usr/libexec/openmktr/omktr-manager`, a private system D-Bus/polkit daemon, and an
 `omktr-manager-test` account. It temporarily authorizes only that account to
 execute the installed helper, verifies root-owned output, and removes the rule
 and restores configuration afterwards. It tests the privilege transition and

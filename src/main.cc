@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve resolver misses from includes and goals in Direct cache checks.
+// Dispatch one literal-goal command and isolate managed Ninja state.
+// Normalize build statuses and support literal Make goals and preflight.
 // Limit remake diagnostics to unresolved required inputs on large depfile
 // trees. Require recipe evidence, validate parser inputs and distinguish query
 // errors. Normalize requested goals using the same paths as rule declarations.
@@ -318,7 +321,7 @@ static bool ReuseBuildGraph(const std::vector<char*>& generation) {
       g_flags.diagnostic_arg_indices.size() != g_flags.timeline_args.size() ||
       g_flags.GraphOptimizationEnabled("graph_capsules") ||
       (g_flags.GraphOptimizationEnabled("monitor") && MonitorSocketPresent()) ||
-      getenv("OMKTR_RECURSIVE_CACHE"))
+      g_flags.no_cache)
     return false;
   // Bound duplicated work when the isolated generator is needed after all.
   struct stat stamp;
@@ -357,15 +360,11 @@ static void PrintDirectory(const char* action) {
 }
 
 static int HandleBuild(int argc, char** argv) {
+  g_flags.build_request = true;
   std::string executable = GetExecutablePath();
-  std::vector<char*> generation = {
-      executable.data(), const_cast<char*>("--ninja"),
-      const_cast<char*>("--regen"),
-      const_cast<char*>("--internal-pinned-recipes")};
-  generation.insert(generation.end(), argv + 2, argv + argc);
-  generation.push_back(nullptr);
-  g_flags.Parse(generation.size() - 1, generation.data());
-  generation.pop_back();
+  std::vector<char*> generation(argv, argv + argc);
+  generation.front() = executable.data();
+  generation[g_flags.managed_arg] = const_cast<char*>("--internal-managed");
   // Only the supervisor publishes the timeline. Keep its path out of the
   // generator invocation, its stamp and any automatic regeneration commands.
   if (!g_flags.explain && !g_flags.list_targets) {
@@ -374,11 +373,11 @@ static int HandleBuild(int argc, char** argv) {
       generation.erase(generation.begin() + *it);
   }
   if (!g_flags.ninja_dir) {
-    g_flags.ninja_dir = ".openmktr";
+    g_flags.ninja_dir = ".openmktr/ninja";
     generation.insert(
         std::find_if(generation.begin(), generation.end(),
                      [](const char* arg) { return !strcmp(arg, "--"); }),
-        const_cast<char*>("--ninja_dir=.openmktr"));
+        const_cast<char*>("--output-dir=.openmktr/ninja"));
   }
   // Inspect the exact same generator invocation, without taking a build
   // lock, regenerating the graph, or executing build recipes.
@@ -388,10 +387,11 @@ static int HandleBuild(int argc, char** argv) {
     PERROR("inspect build");
   }
   if (g_flags.is_question || g_flags.is_touch) {
-    fprintf(stderr,
-            "omktr build does not support -q or -t. Use Direct mode with omktr "
-            "-%c TARGET.\n",
-            g_flags.is_question ? 'q' : 't');
+    fprintf(
+        stderr,
+        "omktr --ninja does not support -q or -t. Use Direct mode with omktr "
+        "-%c TARGET.\n",
+        g_flags.is_question ? 'q' : 't');
     return 2;
   }
   if (g_flags.is_syntax_check_only || g_flags.generate_empty_ninja ||
@@ -407,10 +407,10 @@ static int HandleBuild(int argc, char** argv) {
   }
 
   if (g_flags.is_dry_run)
-    fprintf(
-        stderr,
-        "omktr build: Ninja preview skips recursive and '+' recipes. Direct -n "
-        "can execute them. Makefile evaluation may run functions.\n");
+    fprintf(stderr,
+            "omktr --ninja: Ninja preview skips recursive and '+' recipes. "
+            "Direct -n "
+            "can execute them. Makefile evaluation may run functions.\n");
   PrintDirectory("Entering");
   std::optional<BuildTimeline> timeline;
   if (g_flags.timeline_file)
@@ -419,7 +419,10 @@ static int HandleBuild(int argc, char** argv) {
   // One lock per recipe working directory also serializes Ninja's log files
   // and builds with different suffixes or output directories. Never unlink it:
   // waiters must continue locking the same inode after a previous build exits.
-  ScopedFd lock_fd(open(".openmktr.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0666));
+  if (!EnsureStateDirectory())
+    ERROR("cannot create a safe .openmktr directory");
+  ScopedFd lock_fd(open(".openmktr/build.lock",
+                        O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600));
   if (lock_fd.get() < 0)
     PERROR("open build lock");
   struct flock lock = {};
@@ -1109,10 +1112,47 @@ static void UpdateMakeFlags(Evaluator* ev,
       skip_job_count = true;
       continue;
     }
+    if (!g_flags.generate_ninja && HasPrefix(token, "--jobserver-auth="))
+      continue;
+    if (HasPrefix(token, "--shuffle=") || token == "--shuffle")
+      continue;
     if (HasPrefix(token, "-j") || HasPrefix(token, "--jobs=") ||
         HasPrefix(token, "-O") || token == "--output-sync" ||
         HasPrefix(token, "--output-sync="))
       continue;
+    // Explicit -S and --no-silent also cancel combined flags from a
+    // parent (GNU Make may omit the leading dash on the first word).
+    if (token == "--stop" || token == "--no-keep-going" ||
+        token == "--no-silent" ||
+        (!g_flags.keep_going && token == "--keep-going") ||
+        (!g_flags.is_silent_mode &&
+         (token == "--silent" || token == "--quiet")))
+      continue;
+    std::string filtered;
+    const auto operand = token.find_first_of("jlOI");
+    const auto switches = token.substr(0, operand);
+    if (!HasPrefix(token, "--") &&
+        (token.front() == '-' || token.data() == makeflags_value.data()) &&
+        switches.find_first_not_of("-BdeiknpqrRsStw") ==
+            std::string_view::npos &&
+        switches.find_first_of("ksS") != std::string_view::npos) {
+      for (char c : switches)
+        if (c != 'S' && (c != 'k' || g_flags.keep_going) &&
+            (c != 's' || g_flags.is_silent_mode))
+          filtered += c;
+      // -j, -l and -O are regenerated below from the effective settings.
+      if (operand != token.npos) {
+        if (token[operand] == 'I')
+          filtered += token.substr(operand);
+        else if (operand + 1 == token.size()) {
+          skip_job_count = token[operand] == 'j';
+          skip_load_count = token[operand] == 'l';
+        }
+      }
+      if (filtered.empty() || filtered == "-")
+        continue;
+      token = filtered;
+    }
     options.Write(token);
     if (token.front() == '-')
       for (Mode& mode : modes)
@@ -1122,6 +1162,10 @@ static void UpdateMakeFlags(Evaluator* ev,
   for (const Mode& mode : modes)
     if (mode.append)
       options.Write(mode.option);
+  if (!g_flags.generate_ninja && !g_flags.jobserver_auth.empty())
+    options.Write("--jobserver-auth=" + g_flags.jobserver_auth);
+  if (!g_flags.shuffle.empty())
+    options.Write("--shuffle=" + g_flags.shuffle);
   options.Write("-j" + std::to_string(g_flags.num_jobs));
   switch (g_flags.output_sync) {
     case Flags::OutputSync::kTarget:
@@ -1336,8 +1380,9 @@ static int Run(char** argv,
       return 3;
   }
   RecursiveCache recursive_cache(orig_args);
-  if (!g_flags.explain && !g_flags.always_make && !g_flags.print_database &&
-      !g_flags.list_targets && recursive_cache.Reuse())
+  if (!g_flags.check_compat && !g_flags.explain && !g_flags.always_make &&
+      !g_flags.print_database && !g_flags.list_targets && !restarts &&
+      recursive_cache.Reuse())
     return 0;
 
   const bool has_stdin_makefile =
@@ -1346,9 +1391,12 @@ static int Run(char** argv,
   // Stdin has no persistent timestamp. Even a real file named '-' cannot
   // establish that the stream supplied to this invocation is unchanged.
   if (!g_flags.list_targets && !has_stdin_makefile && g_flags.generate_ninja &&
-      (g_flags.regen || g_flags.dump_kati_stamp || g_flags.explain)) {
+      ((g_flags.regen && !g_flags.no_cache) || g_flags.dump_kati_stamp ||
+       g_flags.explain)) {
     ScopedTimeReporter tr("regen check time");
-    const bool needs_regen = NeedsRegen(start_time, orig_args);
+    // A remake can leave identical bytes but change MAKE_RESTARTS or the
+    // proof for an include. Always finish that evaluation before reuse.
+    const bool needs_regen = restarts || NeedsRegen(start_time, orig_args);
     if (g_flags.explain) {
       SetRegeneration(needs_regen);
       if (!g_flags.json && !g_flags.check_deps && !g_flags.compdb)
@@ -1377,6 +1425,19 @@ static int Run(char** argv,
   // A stamp that depends on the full environment requests its identity
   // during validation. Otherwise defer sorting and copying it until we
   // know evaluation is needed, before bootstrap modifies any exports.
+  std::optional<JobserverOwner> jobserver;
+  if ((g_flags.jobserver_style_specified || g_flags.num_jobs_specified) &&
+      !g_flags.generate_ninja && !g_flags.check_compat &&
+      !g_flags.list_targets && !g_flags.explain && g_flags.num_jobs > 1 &&
+      !getenv("KATI_JOBSERVER_FIFO")) {
+    // GNU submakes read the shared endpoint from MAKEFLAGS during evaluation.
+    if (setenv("KATI_JOBSERVER_RESERVED", "1", 1) ||
+        !jobserver.emplace().Start())
+      ERROR("Cannot initialize Make jobserver");
+    if (!g_flags.pipe_jobserver)
+      g_flags.jobserver_auth =
+          std::string("fifo:") + getenv("KATI_JOBSERVER_FIFO");
+  }
   InvocationEnvironmentIdentity();
 
   // A clean stamp and the build supervisor need only the original argv.
@@ -1542,9 +1603,12 @@ static int Run(char** argv,
 
     // Provide one budget across include remakes and normal goals. Without
     // writable temporary storage, keep the serial recursive fallback.
-    std::optional<JobserverOwner> jobserver;
-    if (!g_flags.generate_ninja && g_flags.num_jobs > 1 && !g_flags.explain &&
-        !g_flags.is_syntax_check_only)
+    // Inspect only the Makefiles currently available. Do not run include
+    // producers, even recursive commands or recipes prefixed by '+'.
+    if (g_flags.check_compat)
+      goto includes_done;
+    if (!jobserver && !g_flags.generate_ninja && g_flags.num_jobs > 1 &&
+        !g_flags.explain && !g_flags.is_syntax_check_only)
       jobserver.emplace().Defer();
 
     /*
@@ -1645,8 +1709,7 @@ static int Run(char** argv,
             g_flags.GraphOptimizationEnabled("includes"));
         MakeDep(&ev, ev.rules(), ev.rule_vars(), include_targets,
                 &include_nodes, &include_storage, false);
-        // The resolver can reuse observations in either mode. Only the
-        // Ninja stamp needs the serialized identities for a certificate.
+        recursive_cache.ObserveResolution(observations);
         if (g_flags.generate_ninja && !g_flags.explain &&
             observations.valid()) {
           include_observations_valid = true;
@@ -1724,7 +1787,7 @@ static int Run(char** argv,
         std::vector<double> include_timestamps;
         for (const auto& include : include_remake_nodes)
           include_timestamps.push_back(GetTimestamp(include.first.str()));
-        ExecResult include_result{false, false, false};
+        ExecResult include_result{};
         {
           ScopedFrame frame(ev.Enter(FrameType::PHASE,
                                      "*execute included makefiles*", Loc()));
@@ -1751,7 +1814,7 @@ static int Run(char** argv,
             InvalidateEvaluationFilesystemQueries();
           if (g_flags.explain && include_result.needs_build)
             ERROR(
-                "--explain: generated Makefiles need rebuilding; run a "
+                "--why: generated Makefiles need rebuilding; run a "
                 "normal build before explaining the resulting rules");
           g_flags.is_touch = touch_mode;
           if (include_result.failed && !g_flags.keep_going) {
@@ -1962,6 +2025,16 @@ static int Run(char** argv,
         // The owner descriptor closes on exec, discarding any tokens. Do
         // not advertise that empty FIFO to the restarted invocation.
         jobserver.reset();
+        // Do not mistake the flags we exported for inherited limits after
+        // exec. In particular, automatic clean/build goal ordering must
+        // survive a generated Makefile restart.
+        for (const char* name : {"MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}) {
+          const auto* value = InvocationEnvironmentValue(name);
+          if (value ? setenv(name, value->c_str(), 1) : unsetenv(name))
+            PERROR("restore invocation flags before restart");
+        }
+        if (g_flags.automatic_jobs && unsetenv("KATI_JOBS"))
+          PERROR("restore automatic jobs before restart");
         if (setenv("OMKTR_FORCE_RESTART", std::to_string(restarts + 1).c_str(),
                    1))
           PERROR("set makefile restart marker");
@@ -2006,6 +2079,7 @@ static int Run(char** argv,
       else
         MakeDep(&ev, ev.rules(), ev.rule_vars(), targets, &nodes,
                 &node_storage);
+      recursive_cache.ObserveResolution(observations);
     }
 
     auto finish = [&](int status) {
@@ -2014,6 +2088,12 @@ static int Run(char** argv,
       ev.Finish();
       return status;
     };
+    if (g_flags.check_compat) {
+      std::vector<const DepNode*> roots;
+      for (const auto& root : nodes)
+        roots.push_back(root.second);
+      return finish(CheckCompatibility(std::move(roots)));
+    }
     if (g_flags.is_syntax_check_only)
       return finish(0);
 
@@ -2056,7 +2136,8 @@ static int Run(char** argv,
         return finish(execution.failed ? 2 : execution.needs_build ? 1 : 0);
       if (execution.failed)
         return finish(1);
-      recursive_cache.Save(nodes, &ev);
+      if (!execution.tracked_compiler)
+        recursive_cache.Save(nodes, &ev);
     }
     return finish(0);
   }
@@ -2390,17 +2471,6 @@ static int HandleFileRead(int argc, char** argv) {
   return 0;
 }
 
-static bool IsWorkspaceAction(const char* argument) {
-  for (const char* action :
-       {"run", "path", "status", "pack", "unpack", "gc", "list", "storage",
-        "prune", "diagnose", "graph", "tree-storage", "portage-prepare",
-        "portage-enter", "--help", "-h"}) {
-    if (!strcmp(action, argument))
-      return true;
-  }
-  return false;
-}
-
 static std::unique_ptr<GenerationReader> PinGeneration(
     const char* directory,
     GenerationReader::EmissionValidation emission =
@@ -2437,7 +2507,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
     if (!ReadPinnedRecipe(argv[5], argv[6], &arguments) ||
         arguments[1] != argv[1] || arguments[2] != argv[2] ||
         arguments[3] != argv[3] || arguments[5] != argv[5])
-      ERROR("missing or invalid pinned recipe; run through omktr build");
+      ERROR("missing or invalid pinned recipe; run through omktr --ninja");
     std::vector<char*> pointers;
     for (std::string& argument : arguments)
       pointers.push_back(argument.data());
@@ -2481,10 +2551,12 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
   }
 
   if (argc >= 2) {
-    if (argc == 3 && !strcmp(argv[1], "monitor") &&
-        (!strcmp(argv[2], "start") || !strcmp(argv[2], "status") ||
-         !strcmp(argv[2], "stop")))
+    if (!strcmp(argv[1], "--monitor")) {
+      if (argc != 3 || (strcmp(argv[2], "start") && strcmp(argv[2], "status") &&
+                        strcmp(argv[2], "stop")))
+        ERROR("Usage: omktr --monitor start|status|stop");
       return MonitorCommand(argv[2]);
+    }
     if (argc == 2 && !strcmp(argv[1], "--complete")) {
       FindFirstMakefile();
       return CompleteTargets(
@@ -2492,25 +2564,25 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
     }
     if (argc == 2 && HasPrefix(argv[1], "--completion="))
       return PrintCompletion(argv[1] + strlen("--completion="));
-    if (!strcmp(argv[1], "write-if-changed") && argc >= 4)
+    if (!strcmp(argv[1], "--write-if-changed"))
       return WriteIfChanged(argc - 2, argv + 2);
-    // Keep `omktr workspace` available as an ordinary Make target. The
-    // frontend is selected only by an explicit workspace action or help.
-    if (argc >= 3 && !strcmp(argv[1], "workspace") && argv[2][0] != '-' &&
-        !strchr(argv[2], '=') && !IsWorkspaceAction(argv[2]))
-      fprintf(stderr,
-              "Treating workspace and %s as Make goals. For workspace "
-              "commands try omktr workspace --help.\n",
-              argv[2]);
+#ifdef OMKTR_PORTAGE
+    if (!strcmp(argv[1], "--portage")) {
+      const std::string executable = GetExecutablePath();
+      std::string manager = executable.substr(0, executable.rfind('/')) +
+                            "/../libexec/openmktr/omktr-manager";
+      argv[1] = manager.data();
+      execv(argv[1], argv + 1);
+      PERROR("execute Portage manager");
+    }
+#endif
     const bool compare = !strcmp(argv[1], "--compare");
-    if (compare || (argc >= 3 && !strcmp(argv[1], "workspace") &&
-                    IsWorkspaceAction(argv[2]))) {
+    if (compare || !strcmp(argv[1], "--workspace")) {
       const std::string executable = GetExecutablePath();
       const std::string directory = executable.substr(0, executable.rfind('/'));
-      std::string helper =
-          directory + (compare ? "/omktr-compare" : "/omktr-workspace");
-      const bool installed_helper = access(helper.c_str(), X_OK) == 0;
-      if (!installed_helper)
+      std::string helper = directory + "/../libexec/openmktr/" +
+                           (compare ? "compare.py" : "workspace.py");
+      if (access(helper.c_str(), R_OK) != 0)
         helper = directory + (compare ? "/validation/incremental.py"
                                       : "/tools/omktr_workspace.py");
       if (access(helper.c_str(), R_OK) != 0)
@@ -2519,8 +2591,10 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       if (!compare)
         setenv("OMKTR_WORKSPACE_TOOL", executable.c_str(), 1);
       std::vector<char*> arguments;
-      if (!installed_helper)
-        arguments.push_back(const_cast<char*>("python3"));
+#ifndef OMKTR_PYTHON_EXECUTABLE
+#define OMKTR_PYTHON_EXECUTABLE "python3"
+#endif
+      arguments.push_back(const_cast<char*>(OMKTR_PYTHON_EXECUTABLE));
       arguments.push_back(helper.data());
       if (compare) {
         arguments.push_back(const_cast<char*>("--omktr"));
@@ -2578,7 +2652,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
                                       : !AdoptsCurrentOutput(recipe_state);
         if (guard_argc) {
           // Use the same checked manifest and timestamp semantics as the
-          // standalone guard. Only --adopt-current can trust an unknown output.
+          // standalone guard. The recipe identity encodes adoption permission.
           const bool manifest =
               !strcmp(argv[7], "--internal-low-resolution-manifest-current");
           const bool low =
@@ -2670,22 +2744,30 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
     } else if (!strcmp(argv[1], "--internal-expand-import-environment") &&
                argc == 4) {
       return WriteRuntimeImportEnvironment(argv[2], argv[3]);
-    } else if (!strcmp(argv[1], "build") &&
-               // $(MAKE) build names a Make goal. Keep the documented
-               // nested frontend form $(MAKE) build -C subdir [goals].
-               (!getenv("MAKELEVEL") || atoi(getenv("MAKELEVEL")) <= 0 ||
-                (argc > 2 && (HasPrefix(argv[2], "-C") ||
-                              HasPrefix(argv[2], "--directory"))))) {
-      return HandleBuild(argc, argv);
-    } else if (!strcmp(argv[1], "--dump_stamp_tool")) {
-      // Unfortunately, this can easily be confused with --dump_kati_stamp,
+    } else if (!strcmp(argv[1], "--internal-dump-stamp")) {
+      // Unfortunately, this can easily be confused with --dump-kati-stamp,
       // which prints debug info about the stamp while executing a normal kati
       // run. This tool flag only dumps information, and doesn't run the rest of
       // kati.
       return stamp_dump_main(argc, argv);
     }
   }
-  auto goals = g_flags.Parse(argc, argv);
+  g_flags.build_request = true;
+  std::vector<std::string_view> goals;
+  try {
+    goals = g_flags.Parse(argc, argv);
+  } catch (const BuildError& error) {
+    fprintf(stderr, "%s\n", error.what());
+    return 2;
+  }
+  if (g_flags.cache_info || g_flags.cache_clear) {
+    g_flags.ChangeDirectories();
+    return ManageCache(g_flags.cache_clear);
+  }
+  if (g_flags.managed_arg)
+    return HandleBuild(argc, argv);
+  if (!g_flags.generate_ninja && !g_flags.check_compat)
+    ConfigureDirectJobserver();
   const bool capsules = g_flags.GraphOptimizationEnabled("graph_capsules");
   if (capsules && (g_flags.GraphOptimizationEnabled("resolved_subgraphs") ||
                    g_flags.GraphOptimizationEnabled("recipe_preparation") ||
@@ -2696,7 +2778,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
   auto diagnostic = g_flags.diagnostic_arg_indices.begin();
   auto admission_arg = g_flags.capsule_admission_arg_indices.begin();
   const bool need_arguments =
-      g_flags.generate_ninja || capsules || getenv("OMKTR_RECURSIVE_CACHE");
+      g_flags.generate_ninja || capsules || !g_flags.no_cache;
   for (int i = 0; need_arguments && i < argc; i++) {
     // An explanation checks the same invocation's regeneration stamp.
     if (diagnostic != g_flags.diagnostic_arg_indices.end() &&
@@ -2745,10 +2827,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       std::none_of(
           g_flags.cl_vars.begin(), g_flags.cl_vars.end(),
           [](auto var) { return CommandLineVariableName(var) == "MAKEFILES"; }))
-    ERROR("*** No targets specified and no makefile found.%s",
-          argc == 2 && !strcmp(argv[1], "workspace")
-              ? " Try omktr workspace --help for workspace commands."
-              : "");
+    ERROR("*** No targets specified and no makefile found.");
 
   // This depends on command line flags.
   if (g_flags.use_find_emulator)
@@ -3318,7 +3397,7 @@ static int CapsuleWorker(const char* advice, bool allow_ordinary) {
         return 2;
       arguments.push_back(std::move(arg));
     }
-    if (arguments.size() < 2 || arguments[1] != "--ninja")
+    if (arguments.size() < 2 || arguments[1] != "--emit-ninja=.")
       return 2;
     // Fixed workspace; Makefile stdin and -C would conflict with framing and
     // ownership. Other invocation controls and assignments are fresh per fork.
@@ -3327,8 +3406,8 @@ static int CapsuleWorker(const char* advice, bool allow_ordinary) {
         return 2;
     if ((update || reconcile) &&
         std::any_of(arguments.begin(), arguments.end(), [](const auto& arg) {
-          return HasPrefix(arg, "--ninja_dir") ||
-                 HasPrefix(arg, "--ninja_suffix");
+          return HasPrefix(arg, "--output-dir") ||
+                 HasPrefix(arg, "--ninja-suffix");
         })) {
       if (!reject("custom Ninja output is unsupported"))
         return 2;
@@ -3910,5 +3989,17 @@ int main(int argc, char* argv[]) {
   if (argc == 3 && !strcmp(argv[1], "--internal-capsule-worker-auto"))
     return CapsuleWorker(argv[2], true);
   BuildSession session;
-  return RunMain(argc, argv);
+  const int status = RunMain(argc, argv);
+  // Keep inspection, helper and standalone generation status protocols.
+  // Ordinary Make failures are 2, reserving 1 for pending query work.
+  if (g_flags.build_request && status == 1 && !g_flags.is_question &&
+      !g_flags.explain && !g_flags.list_targets && !g_flags.compdb &&
+      !g_flags.check_deps &&
+      (!g_flags.generate_ninja || g_flags.pinned_recipe_dispatch)) {
+    if (g_flags.ShuffleEnabled())
+      fprintf(stderr, "omktr: reproduce with --shuffle=%s\n",
+              g_flags.shuffle.c_str());
+    return 2;
+  }
+  return status;
 }

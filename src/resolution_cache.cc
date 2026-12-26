@@ -91,12 +91,19 @@ bool ResolutionCache::Resolve(const std::string& key,
   auto found = entries_.find(key);
   if (found != entries_.end()) {
     const auto epoch = FilesystemObservationEpoch();
+    if (epoch_ != epoch) {
+      contexts_ = {};
+      files_ = {};
+      epoch_ = epoch;
+    }
     bool valid = true;
     {
+      ScopedFileObservations snapshot(true, &files_);
       ObservationLog validation(false);
       for (const auto& observation : found->second.observations) {
         work_ += observation.EncodedSize();
-        if (work_ > kWorkBudget || !observation.Validate(nullptr, true)) {
+        if (work_ > kWorkBudget ||
+            !observation.Validate(nullptr, true, &contexts_)) {
           valid = false;
           break;
         }

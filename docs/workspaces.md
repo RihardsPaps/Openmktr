@@ -1,6 +1,6 @@
 # Persistent incremental workspaces
 
-`omktr workspace` keeps a stable source/build location across release-directory
+`omktr --workspace` keeps a stable source/build location across release-directory
 changes. Unchanged source bytes retain their workspace timestamps, so Ninja can
 reuse objects and its dependency/build logs. Changed sources, headers and recipes
 still rebuild. Python 3.14 or newer, including its standard-library `lzma` module,
@@ -11,27 +11,27 @@ is required for these optional commands.
 For a prepared source tree with a Makefile:
 
 ```sh
-omktr workspace run --name my-project --source /sources/project-1.0
-omktr workspace run --name my-project
-omktr workspace run --name my-project --source /sources/project-1.1
+omktr --workspace run --name my-project --source /sources/project-1.0
+omktr --workspace run --name my-project
+omktr --workspace run --name my-project --source /sources/project-1.1
 ```
 
 The first command synchronizes the source into the managed workspace and runs
-`omktr build`. The second runs incrementally in the existing workspace. The third
+`omktr --ninja`. The second runs incrementally in the existing workspace. The third
 synchronizes the new prepared release into the same location, retaining unchanged
 inputs and outputs. The original source directories are not modified. Use the
 same name across versions; the name is a project identity supplied by the caller.
 
 To run a particular goal or change the job count, put a **complete command**
 after `--`, including the executable. The first word is the program to run.
-For example, use `-- omktr build -j16 all` for Ninja or `-- omktr -j16 all`
-for Direct. Omitting the separator and command runs `omktr build`. The
-`--mode` option belongs to `workspace diagnose`.
+For example, use `-- omktr --ninja -j16 all` for Ninja or `-- omktr -j16 all`
+for Direct. Omitting the separator and command runs `omktr --ninja`. The
+`--mode` option belongs to `omktr --workspace diagnose`.
 
 ```sh
-omktr workspace run --name my-project -- omktr build -j16 all
-omktr workspace path --name my-project
-omktr workspace status --name my-project
+omktr --workspace run --name my-project -- omktr --ninja -j16 all
+omktr --workspace path --name my-project
+omktr --workspace status --name my-project
 ```
 
 `path` restores a packed workspace before printing its working directory.
@@ -41,12 +41,12 @@ omktr workspace status --name my-project
 For an out-of-tree configure build:
 
 ```sh
-omktr workspace run --name my-project --source /sources/project-1.0 \
+omktr --workspace run --name my-project --source /sources/project-1.0 \
   --out-of-tree \
   --configure '"$OMKTR_WORKSPACE_SOURCE/configure" --enable-dependency-tracking'
 ```
 
-The configure command runs in the stable build directory, then `omktr build`
+The configure command runs in the stable build directory, then `omktr --ninja`
 runs there. Configuration runs again when prepared source contents or the
 configure command change. An unchanged configuration is reused. The selected
 layout and configure command are retained for subsequent runs.
@@ -59,9 +59,9 @@ as an argument vector. Exit statuses and cancellation are forwarded.
 ## Check tools and measure a build
 
 ```sh
-omktr workspace diagnose --mode managed
-omktr workspace run --name my-project --source /sources/project-1.1 --measure
-omktr workspace status --name my-project
+omktr --workspace diagnose --mode managed
+omktr --workspace run --name my-project --source /sources/project-1.1 --measure
+omktr --workspace status --name my-project
 ```
 
 `diagnose` reads the running binary's `--version-json`, compares it with
@@ -76,10 +76,10 @@ still report its own identity with `omktr --version-json`.
 `selection` with the names of changed configuration fields, and `last_build`
 with success, profile transition, sync, configure and build timings in
 nanoseconds where available. The latter excludes post-build reporting.
-`--measure` works with the default managed build or `-- omktr build` followed
+`--measure` works with the default managed build or `-- omktr --ninja` followed
 by goals and an optional `-jN`. It snapshots file metadata, then checks
 changed outputs in the appended Ninja log against `--compdb=-` and
-`--explain --json`. Use it on trusted trees. Make expressions, including
+`--why --json`. Use it on trusted trees. Make expressions, including
 `$(shell ...)`, can run again during inspection.
 
 `work` counts changed top-level outputs from recognized compiler, simple link
@@ -92,7 +92,7 @@ Compare with a matching build using the same flags and source.
 ### Optional memory budget
 
 ```sh
-omktr workspace run --name my-project --measure \
+omktr --workspace run --name my-project --measure \
   --memory-per-job 536870912 --memory-budget 2147483648
 ```
 
@@ -171,13 +171,13 @@ Active workspaces stay expanded for fast incremental runs. Pack an inactive
 workspace, including its source, generated files, objects and Ninja state:
 
 ```sh
-omktr workspace pack --name my-project
-omktr workspace status --name my-project
-omktr workspace run --name my-project
+omktr --workspace pack --name my-project
+omktr --workspace status --name my-project
+omktr --workspace run --name my-project
 ```
 
 Packing defaults to XZ and reports original and compressed byte counts and the
-selected format. Use `omktr workspace pack --name my-project --compression=zstd`
+selected format. Use `omktr --workspace pack --name my-project --compression=zstd`
 for Zstandard level 3, or `--compression=xz` for XZ preset 6. The same option
 applies to `gc`. Zstandard uses Python's optional `compression.zstd` module when
 available. Distributions that omit it, including stable Alpine, can provide the
@@ -202,7 +202,7 @@ step on every hot no-op build.
 To pack all eligible profiles that have been unused for an hour:
 
 ```sh
-omktr workspace gc --idle-seconds 3600
+omktr --workspace gc --idle-seconds 3600
 ```
 
 `gc` skips locked builds and active Portage owners. It compresses retained state
@@ -253,7 +253,7 @@ configuration during installation.
 After Portage finishes, idle cache maintenance can run as the cache owner:
 
 ```sh
-omktr workspace gc --root /var/cache/openmktr/workspaces --idle-seconds 3600
+omktr --workspace gc --root /var/cache/openmktr/workspaces --idle-seconds 3600
 ```
 
 Maintenance invoked by root for a cache owned by the build user drops privileges
@@ -262,7 +262,7 @@ restores the package's normal workspace lifecycle; retained state stays availabl
 until explicitly removed by its owner.
 
 The Portage manager can enumerate all retained configurations. The underlying
-`omktr workspace list --root DIR` returns JSON without creating missing workspaces.
+`omktr --workspace list --root DIR` returns JSON without creating missing workspaces.
 `status`, `pack`, and `unpack` accept `--profile ID` to inspect or maintain a retained
 configuration without changing the current build profile. Copy `profile_id`
 from `list` or `status`. The full `profile` path from `status` also works in
@@ -273,16 +273,16 @@ cache-owner checks apply. See the Gentoo guide for interactive management.
 
 ## Measure retained work and control storage
 
-`omktr workspace status --name PROJECT` reports `last_sync`. It counts copied
+`omktr --workspace status --name PROJECT` reports `last_sync`. It counts copied
 files and bytes, retained input files and bytes, removed entries and the reason
 for starting cold. Retention measures avoided input copies. Compiler work and
 elapsed time depend on the project. `selection.changed` names the configuration
 fields that differed on the last profile switch without exposing their values.
 
 ```sh
-omktr workspace storage
-omktr workspace gc --idle-seconds 86400 --compression zstd
-omktr workspace prune --max-bytes 10737418240 --idle-seconds 604800
+omktr --workspace storage
+omktr --workspace gc --idle-seconds 86400 --compression zstd
+omktr --workspace prune --max-bytes 10737418240 --idle-seconds 604800
 ```
 
 Use the same `--root` as the builds. The manager also offers a Storage view.
@@ -310,10 +310,10 @@ budget or busy packages prevent a complete inventory.
 ## Inspect recipe storage in an ordinary managed tree
 
 ```sh
-omktr workspace tree-storage --source /path/to/checkout
+omktr --workspace tree-storage --source /path/to/checkout
 ```
 
-This reads `.openmktr` in the selected checkout, independently of the
+This reads `.openmktr/ninja` in the selected checkout, independently of the
 persistent workspace cache. The report separates regular-file payload bytes,
 allocation, live recipe descriptors and live packs. Review
 `collection.candidate_descriptors` and `collection.candidate_packs`. To

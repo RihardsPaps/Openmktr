@@ -33,7 +33,10 @@ class ParallelRecipes(unittest.TestCase):
                 "echo \"$$KATI_JOBSERVER_FIFO\" > during-recipe\n")
             os.utime(temp, (1, 1))
             for goal in ("all", "run"):
-                result = subprocess.run([BINARY, "-j4", goal], cwd=root, env=env,
+                # Explicit parallel job counts publish GNU jobserver credentials
+                # during evaluation. Automatic jobs can defer creation on a no-op.
+                args = [BINARY, goal] if goal == "all" else [BINARY, "-j4", goal]
+                result = subprocess.run(args, cwd=root, env=env,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 if goal == "all":
@@ -57,7 +60,7 @@ class ParallelRecipes(unittest.TestCase):
                 f"export CHILD := {BINARY}\nMODE = $(file <mode)\nRUN = {recipe}\n"
                 ".PHONY: all a b\nall: a b\na b: seed\n\t@$($(MODE))\n")
             result = subprocess.run(
-                [BINARY, "build", "-j2", *graph_flags(profile), "all"],
+                [BINARY, "--ninja", "-j2", *graph_flags(profile), "all"],
                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -103,7 +106,7 @@ class PackedInputs(unittest.TestCase):
         (self.root / "Makefile").write_text(
             ".PHONY: all\nall: a b\na b: " + " ".join(inputs) +
             "\n\t@echo $@ >> visits && touch $@\n")
-        self.run_command(BINARY, "--ninja", "--adopt-current", "-j2", "all")
+        self.run_command(BINARY, "--emit-ninja=.", "--no-cache", "--adopt-current", "-j2", "all")
         self.descriptors = list((self.root / ".kati-inputs").glob("inputs.packed-*"))
         self.assertEqual(len(self.descriptors), 2)
         self.assertEqual(len({os.readlink(d).split(":")[1] for d in self.descriptors}), 1)
@@ -137,7 +140,7 @@ class PackedInputs(unittest.TestCase):
             stream.write(b"0")
         self.run_command("ninja", "-j2")
         self.assertEqual(len((self.root / "visits").read_text().splitlines()), 1)
-        self.run_command(BINARY, "--ninja", "--adopt-current", "-j2", "all")
+        self.run_command(BINARY, "--emit-ninja=.", "--no-cache", "--adopt-current", "-j2", "all")
         self.assertIn(descriptor.name + ".1", (self.root / "build.ninja").read_text())
         self.run_command("ninja", "-j2")
         self.assertEqual(len((self.root / "visits").read_text().splitlines()), 1)

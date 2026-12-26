@@ -27,9 +27,9 @@ class VpathStampMigration(unittest.TestCase):
                 (root / "Makefile").write_text(
                     ".SUFFIXES:\nVPATH = first second\n.PHONY: all\n"
                     "all: output\noutput: input\n\t@cat $< > $@\n")
-                command = [str(BINARY), "build", f"--graph_capsules={mode}",
-                           "--capsule_engine=arena",
-                           "--regen_ignoring_kati_binary", "-j1", "all"]
+                command = [str(BINARY), "--ninja", f"--internal-graph-capsules={mode}",
+                           "--internal-capsule-engine=arena",
+                           "--regen-ignoring-kati-binary", "-j1", "all"]
 
                 def invoke():
                     result = subprocess.run(command, cwd=root, text=True,
@@ -41,14 +41,14 @@ class VpathStampMigration(unittest.TestCase):
 
                 invoke()
                 self.assertEqual((root / "output").read_text(), "second")
-                stamp = (root / ".openmktr/.kati_stamp").resolve(strict=True)
+                stamp = (root / ".openmktr/ninja/.kati_stamp").resolve(strict=True)
                 data = bytearray(stamp.read_bytes())
                 offset = struct.calcsize("d")
                 self.assertEqual(data[offset:offset + 4], b"KAT9")
                 data[offset:offset + 4] = obsolete
                 stamp.write_bytes(data)
                 invoke()
-                current = (root / ".openmktr/.kati_stamp").resolve(strict=True)
+                current = (root / ".openmktr/ninja/.kati_stamp").resolve(strict=True)
                 self.assertEqual(current.read_bytes()[offset:offset + 4], b"KAT9")
                 self.assertEqual((root / "output").read_text(), "second")
                 previous_mtime = (root / "output").stat().st_mtime_ns
@@ -56,7 +56,7 @@ class VpathStampMigration(unittest.TestCase):
                 os.utime(root / "first/input",
                          ns=(previous_mtime + 2_000_000_000,) * 2)
                 invoke()
-                current = (root / ".openmktr/.kati_stamp").resolve(strict=True)
+                current = (root / ".openmktr/ninja/.kati_stamp").resolve(strict=True)
                 self.assertEqual(current.read_bytes()[offset:offset + 4], b"KAT9")
                 self.assertEqual((root / "output").read_text(), "first")
 
@@ -72,7 +72,7 @@ class VpathStampMigration(unittest.TestCase):
                 "PROBE := $(shell printf x >> effects; "
                 "if test -f arm; then printf first > first/input; fi; printf same)\n"
                 ".PHONY: all\nall: output\noutput: input\n\t@cat $< > $@\n")
-            command = [str(BINARY), "build", "--graph_capsules=off", "-j1", "all"]
+            command = [str(BINARY), "--ninja", "--internal-graph-capsules=off", "-j1", "all"]
 
             def invoke():
                 result = subprocess.run(command, cwd=root, text=True,
@@ -99,7 +99,7 @@ class VpathStampMigration(unittest.TestCase):
             (root / "Makefile").write_text(
                 ".SUFFIXES:\nVPATH = first second\n.PHONY: all\n"
                 "all: output\noutput: input\n\t@cat $< > $@\n")
-            command = [str(BINARY), "build", "--ninja_dir=link", "-j1", "all"]
+            command = [str(BINARY), "--ninja", "--output-dir=link", "-j1", "all"]
 
             def invoke():
                 result = subprocess.run(command, cwd=root, text=True,

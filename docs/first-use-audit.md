@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # Openmktr first-use review
 
-This is the original review. See [the follow-up verification](first-use-verification.md) for current behavior and regression results.
+This original review preserves the commands used at the time.
+See the [follow-up verification](first-use-verification.md) for regression
+results and the [current command guide](build-tools.md) for new builds.
 
 26 December 2026 · Linux x86_64 · Revision `38420d8`
 

@@ -88,7 +88,7 @@ class Timeline(unittest.TestCase):
         self.assertTrue(any(e['args']['decision'] == 'current' for e in self.rows('target')))
 
     def test_managed(self):
-        options = ('build', '-j4', f'--timeline={self.path}')
+        options = ('--ninja', '-j4', f'--timeline={self.path}')
         self.invoke(*options)
         self.load()
         rows = self.diamond('ninja')
@@ -103,7 +103,7 @@ class Timeline(unittest.TestCase):
         self.load()
         self.assertFalse(self.rows('ninja'))
         self.assertEqual(self.rows('graph')[0]['name'], 'reused')
-        self.assertIn("No need to regenerate", self.invoke('build', '-j4').stderr)
+        self.assertIn("No need to regenerate", self.invoke('--ninja', '-j4').stderr)
         (self.root / 'end').unlink()
         self.invoke(*options)
         self.load()
@@ -114,7 +114,7 @@ class Timeline(unittest.TestCase):
             "target: out\\ file other\n\t@sleep 0.01; touch $@\n"
             "out\\ file other &: input\n\t@sleep 0.01; touch 'out file' other\n"
             "input:\n\t@sleep 0.01; touch input\n")
-        self.invoke("build", "-j4", f"--timeline={self.path}", "target")
+        self.invoke("--ninja", "-j4", f"--timeline={self.path}", "target")
         self.load()
         rows = {e['name']: e for e in self.rows('ninja')}
         self.assertEqual(rows['out file']['args'], rows['other']['args'])
@@ -124,7 +124,7 @@ class Timeline(unittest.TestCase):
         self.assertEqual(path['duration_us'], sum(rows[k]['dur'] for k in path['targets']))
 
     def test_generator(self):
-        self.invoke('--ninja', '--regen', f'--timeline={self.path}')
+        self.invoke('--emit-ninja=.', f'--timeline={self.path}')
         self.load()
         self.assertEqual(self.report['mode'], 'generator')
         self.assertFalse(self.rows('ninja'))
@@ -142,7 +142,7 @@ class Timeline(unittest.TestCase):
         self.assertEqual(self.makefile.read_text(), DIAMOND)
         self.assertFalse((self.root / 'start').exists())
         self.path.symlink_to(self.makefile)
-        self.invoke('build', f'--timeline={self.path}', success=False)
+        self.invoke('--ninja', f'--timeline={self.path}', success=False)
         self.assertTrue(self.path.is_symlink())
 
 

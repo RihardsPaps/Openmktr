@@ -107,7 +107,7 @@ def observed(trace, root):
                 path = Path(paths[-1] if line.startswith("sendfile(") else paths[0])
                 if path.is_relative_to(root):
                     name = path.relative_to(root)
-                    if name.parts[0] == ".openmktr" or name.name == ".openmktr.lock":
+                    if name.parts[0] == ".openmktr" or name.name == ".openmktr/build.lock":
                         continue
                     if "\\" in str(name) or name.name.endswith(" (deleted)"):
                         unknown += 1
@@ -127,7 +127,7 @@ def audit(temp, source, goals, artifacts, managed):
               "trace=read,readv,pread64,mmap,sendfile,copy_file_range", "-o", str(trace)]
     baseline = shutil.copytree(source, temp / "baseline")
     root = shutil.copytree(source, temp / "observed")
-    engine = [workspace.executable(), *(["build"] if managed else []), *goals]
+    engine = [workspace.executable(), *(["--ninja"] if managed else []), *goals]
     normal_ns = run(engine, baseline)
     traced_ns = run(prefix + engine, root)
     reads, unknown = observed(trace, root)
@@ -136,7 +136,7 @@ def audit(temp, source, goals, artifacts, managed):
     probe = shutil.copytree(source, temp / "inspection")
     trace = temp / "evaluation"
     dump = subprocess.check_output([*prefix[:-1], str(trace), workspace.executable(),
-                                    "--explain", "--json", *goals], cwd=probe, timeout=120)
+                                    "--why", "--json", *goals], cwd=probe, timeout=120)
     engine_reads, unresolved = observed(trace, probe)
     rows = json.loads(dump)["targets"]
     inputs = {os.path.normpath(n) for row in rows for n in row["prerequisites"] + row["order_only"]}
@@ -161,7 +161,7 @@ def session(temp, source, goals, artifacts, steps):
 
     def monitor(action, **settings):
         nonlocal session_ns, active
-        session_ns += run([tool, "monitor", action], copies["monitored"], os.environ | settings)
+        session_ns += run([tool, "--monitor", action], copies["monitored"], os.environ | settings)
         active = action == "start"
 
     env = os.environ.copy()
@@ -194,8 +194,8 @@ def session(temp, source, goals, artifacts, steps):
             shutil.rmtree(clean)
             observed = dict(step=i, event=event, clean=expected)
             for mode in (("normal", "monitored") if i % 2 == 0 else ("monitored", "normal")):
-                options = ["--enable_graph_optimization=monitor"] if mode == "monitored" else []
-                command = [tool, "build", *options, *goals]
+                options = ["--internal-enable-graph-optimization=monitor"] if mode == "monitored" else []
+                command = [tool, "--ninja", *options, *goals]
                 if event == "interrupt":
                     with subprocess.Popen(command, cwd=copies[mode], env=env, start_new_session=True,
                                           stdout=sys.stderr) as child:

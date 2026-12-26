@@ -16,20 +16,20 @@ recipe and repeat. Keep inputs, arguments and the working directory stable
 apart from the intended change.
 
 ```sh
-omktr --ninja --graph_capsules=reuse --resolved_subgraphs=off \
-  --recipe_preparation=off --incremental_emission=off \
-  --stats_json=stats.jsonl -f Makefile all
+omktr --emit-ninja=. --no-cache --internal-graph-capsules=reuse --internal-resolved-subgraphs=off \
+  --internal-recipe-preparation=off --internal-incremental-emission=off \
+  --stats-json=stats.jsonl -f Makefile all
 sh ./ninja.sh -j4
 ```
 
-Use `--graph_capsules=shadow` to collect records while resolving the graph
+Use `--internal-graph-capsules=shadow` to collect records while resolving the graph
 normally. The default `off` mode skips the experiment. An enabled capsule
 mode conflicts with enabled `resolved_subgraphs`, `recipe_preparation` or
 `incremental_emission` modes. The global off profile and
-`--disable_graph_optimization=graph_capsules` override the selection.
+`--internal-disable-graph-optimization=graph_capsules` override the selection.
 
-The example intentionally runs conversion on every invocation. In a build
-using `--regen`, a valid stamp can skip the converter. Check the statistics
+The example intentionally runs conversion on every invocation. Without
+`--no-cache`, a valid stamp can skip the converter. Check the statistics
 for `capsule.accepted_packets` and `capsule.consumer_entries` to distinguish
 reuse from an ordinary conversion. Compare output contents, required rebuilds
 and end-to-end time with a separate control directory using `off`.
@@ -57,20 +57,20 @@ The arena engine supports `reuse` only. To exercise it, add these options
 to the conversion command above.
 
 ```text
---capsule_engine=arena --capsule_recipe_identity=full
---capsule_snapshot=arena --capsule_validation=scan
---capsule_refresh=delta --capsule_admission=forced
+--internal-capsule-engine=arena --internal-capsule-recipe-identity=full
+--internal-capsule-snapshot=arena --internal-capsule-validation=scan
+--internal-capsule-refresh=delta --internal-capsule-admission=forced
 ```
 
 | Setting | Behavior |
 | --- | --- |
-| `--capsule_engine=legacy` | Default engine, with scan validation and restart refresh |
-| `--capsule_snapshot=segments` | Default storage format. The offset and arena formats are experimental. |
-| `--capsule_validation=journal` | Uses the arena engine with monitored change tracking where available. Incomplete observations require new checks. |
-| `--capsule_refresh=delta` | Requires the arena engine, arena snapshot and forced admission. The default is `restart`. |
-| `--capsule_admission=auto` | Allows cost-based refusal with the arena engine and restart refresh. Forced admission still requires validity and capacity checks. |
+| `--internal-capsule-engine=legacy` | Default engine, with scan validation and restart refresh |
+| `--internal-capsule-snapshot=segments` | Default storage format. The offset and arena formats are experimental. |
+| `--internal-capsule-validation=journal` | Uses the arena engine with monitored change tracking where available. Incomplete observations require new checks. |
+| `--internal-capsule-refresh=delta` | Requires the arena engine, arena snapshot and forced admission. The default is `restart`. |
+| `--internal-capsule-admission=auto` | Allows cost-based refusal with the arena engine and restart refresh. Forced admission still requires validity and capacity checks. |
 
-The parser rejects `--capsule_validation=closed-world` when capsules are
+The parser rejects `--internal-capsule-validation=closed-world` when capsules are
 enabled. The worker is a separate experimental client. Setting the arena
 options alone does not start a persistent service.
 

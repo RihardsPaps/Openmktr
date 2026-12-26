@@ -61,7 +61,7 @@ def main():
 
     try:
         failed = old / "linux-j8-s0-baseline"
-        phase = execute([str(tool), "build", "-j8", *common, "all"],
+        phase = execute([str(tool), "--ninja", "-j8", *common, "all"],
                         failed, "linux recovery after external sed prerequisite fix")
         rows.append(dict(mode="recovery", scenario="recovery", phase=phase,
                          artifacts=artifacts(failed), reference_eligible=False))
@@ -70,8 +70,8 @@ def main():
         # the corrected environment, not from retained pre-fix initramfs bytes.
         template = old / "linux-configuration"
         expected_config = digest(template / ".config")
-        modes = (("ninja-off", ["build", "-j8", "--graph_optimizations=off"]),
-                 ("ninja-default", ["build", "-j16"]),
+        modes = (("ninja-off", ["--ninja", "-j8", "--internal-graph-optimizations=off"]),
+                 ("ninja-default", ["--ninja", "-j16"]),
                  ("direct", ["-j8"]))
         for mode, options in modes:
             build = root / mode

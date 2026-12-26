@@ -23,6 +23,8 @@
 #include "dep.h"
 #include "eval.h"
 #include "exec.h"
+#include "expr.h"
+#include "fileutil.h"
 #include "flags.h"
 #include "graph_import.h"
 #include "graph_optimization.h"
@@ -135,7 +137,7 @@ bool ParseDependencies(std::string text,
     if (word.empty())
       return;
     if (!rhs)
-      match |= Path(word) == Path(output);
+      match |= word == output || Path(word) == Path(output);
     else if (match)
       inputs->push_back(word);
     word.clear();
@@ -239,7 +241,8 @@ void CheckDependencies(const DepNode& node,
            : !file.empty() && file != "-" && ReadRegular(file.c_str(), &text);
   const bool known =
       available &&
-      ParseDependencies(std::move(text), scan ? "omktr-scan" : action.output,
+      ParseDependencies(std::move(text),
+                        scan ? "omktr-scan" : action.DependencyTarget(),
                         &inputs, &different_output);
   Strings doubts, unordered;
   if (!known)
@@ -266,8 +269,8 @@ void CheckDependencies(const DepNode& node,
       ++report.suspicious;
   }
   const bool inferred =
-      g_flags.generate_ninja && (explicit_depfile || g_flags.detect_depfiles ||
-                                 g_flags.GraphOptimizationEnabled("depfiles"));
+      g_flags.generate_ninja &&
+      (explicit_depfile || g_flags.GraphOptimizationEnabled("depfiles"));
   Strings missing;
   if (known) {
     ++report.checked;
@@ -475,7 +478,7 @@ bool ChildDatabase(const Command& command) {
     return false;
   Strings query{args.front(), "--compdb=-", "--compdb-recursive"};
   if (g_flags.generate_ninja)
-    query.emplace_back("--ninja");
+    query.emplace_back("--emit-ninja=.");
   if (g_flags.response_files)
     query.emplace_back("--response-files");
   if (g_flags.strict_compat)
@@ -553,6 +556,15 @@ void WriteDatabase(const std::string& contents) {
 }
 }  // namespace
 
+bool ReadCompilerDependencies(const std::string& depfile,
+                              const std::string& output,
+                              Strings* inputs) {
+  bool mismatch = false;
+  std::string text;
+  return ReadRegular(depfile.c_str(), &text) &&
+         ParseDependencies(std::move(text), output, inputs, &mismatch);
+}
+
 // Return pending work for opaque recursive recipes. A literal submake can
 // answer the query itself without executing an arbitrary shell command.
 int QuerySubmake(const Command& command) {
@@ -565,8 +577,6 @@ int QuerySubmake(const Command& command) {
       !ResolveImportedCommandEnvironment(&child))
     return 1;
   args.insert(args.begin() + 1, "-q");
-  if (g_flags.track_commands)
-    args.insert(args.begin() + 1, "--track-commands");
   int status;
   std::string output;
   if (!Probe(&args, child, {}, &output, &status))
@@ -687,20 +697,31 @@ int CompleteTargets(const char* filename) {
 }
 
 int PrintCompletion(const char* shell) {
-  if (!strcmp(shell, "fish")) {
-    puts(
-        "complete -c omktr -f -a 'build (command omktr --complete)'\n"
-        "complete -c omktr -l targets -l explain -l check-deps -l compdb -l "
-        "profile -l help");
-  } else if (!strcmp(shell, "zsh")) {
-    puts(
-        "#compdef omktr\n"
-        "local -a goals\n"
-        "goals=(build --targets --explain --check-deps --compdb --profile "
-        "--help "
-        "\"${(@f)$(command omktr --complete)}\")\ncompadd -- \"$goals[@]\"");
-  } else {
+  const bool fish = !strcmp(shell, "fish");
+  if (!fish && strcmp(shell, "zsh"))
     ERROR("--completion expects fish or zsh");
+
+  constexpr const char* options[] = {
+#ifdef OMKTR_PORTAGE
+      "portage",
+#endif
+      "targets",    "describe",      "why",        "check-compat",
+      "check-deps", "compdb",        "profile",    "ninja",
+      "emit-ninja", "strict-compat", "cache-info", "cache-clear",
+      "no-cache",   "workspace",     "monitor",    "write-if-changed",
+      "compare",    "shuffle",       "trace",      "timeline",
+      "json",       "public",        "version",    "help"};
+  if (fish) {
+    puts("complete -c omktr -f -a '(command omktr --complete)'");
+    for (const char* option : options)
+      printf("complete -c omktr -l %s\n", option);
+  } else {
+    printf(
+        "#compdef omktr\nlocal -aU goals\ngoals=( \"${(@f)$(command omktr "
+        "--complete)}\"");
+    for (const char* option : options)
+      printf(" --%s", option);
+    puts(" )\ncompadd -- \"$goals[@]\"");
   }
   return 0;
 }
@@ -728,6 +749,85 @@ void ReserveDiagnosticOutput() {
   if (fd < 0 || !(Report().stream = fdopen(fd, "w")) ||
       dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
     PERROR("reserve JSON output");
+}
+
+int CheckCompatibility(std::vector<const DepNode*> pending) {
+  std::unordered_set<const DepNode*> seen;
+  Strings findings;
+  bool direct_only = false;
+  bool incomplete = false;
+  std::unordered_set<std::string_view> reported;
+  size_t additional = 0;
+  auto report = [&](const char* reason, const char* message,
+                    const std::string& target = "", bool missing = false) {
+    incomplete |= missing;
+    direct_only |= !missing;
+    if (g_flags.json) {
+      findings.push_back("{\"reason\":" + JsonString(reason) +
+                         ",\"target\":" + JsonString(target) + "}");
+    } else if (reported.emplace(reason).second) {
+      if (!target.empty())
+        fprintf(Report().stream, "%s — ", Display(target).c_str());
+      fprintf(Report().stream, "%s\n", message);
+    } else {
+      ++additional;
+    }
+  };
+  if (g_flags.is_question || g_flags.is_touch)
+    report("query_or_touch",
+           "Checking freshness or touching files requires Direct.");
+  if (g_flags.ShuffleEnabled())
+    report("shuffle", "Only Direct can shuffle prerequisites.");
+  if (g_flags.pipe_jobserver ||
+      (!g_flags.jobserver_auth.empty() && g_flags.ninja_jobserver_fifo.empty()))
+    report("pipe_jobserver", "Ninja needs a FIFO to share the job limit.");
+  while (!pending.empty()) {
+    const auto* node = pending.back();
+    pending.pop_back();
+    if (!seen.insert(node).second)
+      continue;
+    if (!node->has_rule && !node->is_phony && !node->vpath_provider.IsValid() &&
+        !Exists(node->output.str()))
+      report("missing_input", "File is missing and no rule builds it.",
+             node->output.str(), true);
+    if (node->intermediate && !node->precious)
+      report("remove_intermediates",
+             "Make removes this intermediate after the build.",
+             node->output.str());
+    for (const auto* cmd : node->cmds) {
+      if (cmd && cmd->ContainsEval()) {
+        report("recipe_eval", "The recipe uses $(eval) at build time.",
+               node->output.str());
+        break;
+      }
+    }
+    for (const auto* edges :
+         {&node->deps, &node->order_onlys, &node->validations})
+      for (const auto& edge : *edges)
+        pending.push_back(edge.second);
+  }
+  const char* recommendation = incomplete    ? "incomplete"
+                               : direct_only ? "direct"
+                                             : "either";
+  if (g_flags.json) {
+    fprintf(Report().stream,
+            "{\"schema\":1,\"recommendation\":\"%s\",\"nodes\":%zu,"
+            "\"scope\":\"resolved_graph\",\"findings\":%s}\n",
+            recommendation, seen.size(), Array(findings, false).c_str());
+  } else {
+    if (additional)
+      fprintf(Report().stream, "%zu more %s. Use --json for the full list.\n",
+              additional, additional == 1 ? "finding" : "findings");
+    const char* advice =
+        incomplete    ? "Resolve missing inputs and check again."
+        : direct_only ? "Run these targets in Direct mode with omktr TARGET."
+                      : "No known blockers for Direct or Ninja.";
+    fprintf(Report().stream,
+            "%s\nChecked %zu graph %s. Dynamic expansions and child builds are "
+            "excluded.\n",
+            advice, seen.size(), seen.size() == 1 ? "node" : "nodes");
+  }
+  return incomplete ? 2 : 0;
 }
 
 void PrintTargets(Evaluator* ev) {
@@ -856,13 +956,14 @@ void InspectNode(const DepNode& node,
       recipes.push_back(command.cmd);
     auto loc = node.rule_loc.filename ? node.rule_loc : node.loc;
     const std::string_view text(reason);
-    const char* code = HasPrefix(text, "up to date")       ? "current"
-                       : node.is_phony                     ? "phony"
-                       : text.find("missing") != text.npos ? "missing"
-                       : text.find("-B") != text.npos      ? "forced"
-                       : text.find("-o") != text.npos      ? "assumed_old"
-                       : !causes.empty()                   ? "changed_input"
-                                                           : "rule";
+    const char* code = HasPrefix(text, "up to date")        ? "current"
+                       : node.is_phony                      ? "phony"
+                       : text.find("missing") != text.npos  ? "missing"
+                       : text.find("compiler") != text.npos ? "compiler_changed"
+                       : text.find("-B") != text.npos       ? "forced"
+                       : text.find("-o") != text.npos       ? "assumed_old"
+                       : !causes.empty()                    ? "changed_input"
+                                                            : "rule";
     // Store one predecessor per target instead of an entire copy of every
     // path. Bound both output size and traversal per node on deep graphs.
     Inspection::Cause best;

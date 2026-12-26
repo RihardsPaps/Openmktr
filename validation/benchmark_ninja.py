@@ -43,12 +43,12 @@ def effective_settings(options):
     overrides = {}
     for option in options:
         flag, _, value = option.partition("=")
-        if flag == "--graph_optimizations":
+        if flag == "--internal-graph-optimizations":
             profile = value
-        elif flag in ("--enable_graph_optimization", "--disable_graph_optimization"):
-            overrides[value] = flag == "--enable_graph_optimization"
-    defaults = ("evaluation", "pattern_index", "resolution", "includes", "compact")
-    opt_in = ("recursive", "monitor", "depfiles", "statement_replay", "pinned_recipes")
+        elif flag in ("--internal-enable-graph-optimization", "--internal-disable-graph-optimization"):
+            overrides[value] = flag == "--internal-enable-graph-optimization"
+    defaults = ("evaluation", "pattern_index", "resolution", "includes", "compact", "monitor", "depfiles")
+    opt_in = ("recursive", "statement_replay", "pinned_recipes")
     features = {feature: profile != "off" and overrides.get(feature, feature in defaults)
                 for feature in defaults + opt_in}
     return dict(profile=profile, enabled=features,
@@ -93,8 +93,8 @@ def invocation_commands(tool, entrypoint, jobs, common, options=(), kind="omktr"
     if kind == "make" or entrypoint == "direct":
         return [("invocation", [tool, *arguments, *options])]
     if entrypoint == "build":
-        return [("invocation", [tool, "build", *arguments, *options])]
-    return [("generation", [tool, "--ninja", "--regen", *arguments, *options]),
+        return [("invocation", [tool, "--ninja", *arguments, *options])]
+    return [("generation", [tool, "--emit-ninja=.", *arguments, *options]),
             ("execution", ["sh", "./ninja.sh", f"-j{jobs}"])]
 
 
@@ -196,7 +196,7 @@ def main():
     if args.monitor and "direct" in args.entrypoints:
         parser.error("--monitor cannot be used with direct execution")
     if args.monitor and not effective_settings(args.candidate_option)["enabled"]["monitor"]:
-        parser.error("--monitor requires --candidate-option=--enable_graph_optimization=monitor")
+        parser.error("--monitor conflicts with disabled monitoring")
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     if (root / "metadata.json").exists():
@@ -344,7 +344,7 @@ def main():
                         if args.retained:
                             if initialize:
                                 if variant == "candidate" and args.monitor:
-                                    run([tool, "monitor", "start"], build,
+                                    run([tool, "--monitor", "start"], build,
                                         logs / "setup-monitor-start.log", env, journal)
                                     monitors.append((tool, build))
                                 for phase, command in invocation_commands(
@@ -362,7 +362,7 @@ def main():
                             recursive_source_state = None
                             if (scenario == "source" and variant == "candidate" and
                                     args.project == "linux"):
-                                state_path = build / ".openmktr" / ".kati_recursive_source_fingerprint"
+                                state_path = build / ".openmktr/ninja" / ".kati_recursive_source_fingerprint"
                                 try:
                                     state_metadata = state_path.stat()
                                     recursive_source_state = (
@@ -387,7 +387,7 @@ def main():
                                 start = time.perf_counter()
                                 if scenario == "clean" and variant == "candidate" and args.monitor:
                                     phases["monitor_startup"] = run(
-                                        [tool, "monitor", "start"], build,
+                                        [tool, "--monitor", "start"], build,
                                         logs / "monitor-start.log", env, journal)
                                     monitors.append((tool, build))
                                 for phase, command in invocation_commands(
@@ -428,7 +428,7 @@ def main():
                                     if (build / f"out{i}.o").read_text() != f"{mode}:input {i}\n":
                                         raise RuntimeError(f"Incorrect synthetic output out{i}.o")
                             hashes[scenario] = output_hashes
-                            graph = build / (".openmktr/build.ninja" if entrypoint == "build" else "build.ninja")
+                            graph = build / (".openmktr/ninja/build.ninja" if entrypoint == "build" else "build.ninja")
                             row = dict(project=args.project, entrypoint=entrypoint, jobs=jobs,
                                        sample=sample, warmup=sample < args.warmups, variant=variant,
                                        scenario=scenario, total_seconds=elapsed, phases=phases,
@@ -447,7 +447,7 @@ def main():
                                  "testsrc2=size=64x64:rate=10", "-t", "0.2", "-c:v", "mpeg4",
                                  "-f", "null", "-"], build, logs / "smoke.log", env, journal)
                         if not args.retained and (tool, build) in monitors:
-                            run([tool, "monitor", "stop"], build,
+                            run([tool, "--monitor", "stop"], build,
                                 build / "monitor-stop.log", env, journal)
                             monitors.remove((tool, build))
     except Exception as error:
@@ -458,7 +458,7 @@ def main():
         for tool, build in monitors:
             try:
                 with (build / "monitor-cleanup.log").open("wb") as output:
-                    subprocess.run([tool, "monitor", "stop"], cwd=build, env=env,
+                    subprocess.run([tool, "--monitor", "stop"], cwd=build, env=env,
                                    stdout=output, stderr=subprocess.STDOUT, timeout=10, check=True)
             except (OSError, subprocess.SubprocessError) as error:
                 cleanup_errors.append(f"{build}: {error}")

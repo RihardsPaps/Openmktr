@@ -46,7 +46,7 @@ class Workspace(unittest.TestCase):
         self.env.update(CC="clang", CXX="clang++")
 
     def command(self, action, *args, env=None, success=True):
-        command = [str(TOOL), "workspace", action, "--root", str(self.cache),
+        command = [str(TOOL), "--workspace", action, "--root", str(self.cache),
                    "--name", "category/package", *map(str, args)]
         result = subprocess.run(command, env=env or self.env, text=True,
                                 capture_output=True, timeout=30)
@@ -56,7 +56,7 @@ class Workspace(unittest.TestCase):
 
     def build(self, source=None, *args, env=None):
         options = ["--source", source] if source else []
-        return self.command("run", *options, *args, "--", str(TOOL), "build", "-j4", env=env)
+        return self.command("run", *options, *args, "--", str(TOOL), "--ninja", "-j4", env=env)
 
     def directory(self):
         return Path(self.command("path").stdout.strip())
@@ -152,7 +152,7 @@ class Workspace(unittest.TestCase):
         helper.loader.exec_module(mod)
         for flags in ("--jobserver-auth=fifo:/parent", "--jobs 2", "sj4", "-j"):
             with mock.patch.dict(os.environ, OMKTR_WORKSPACE_TOOL=str(TOOL), MAKEFLAGS=flags):
-                command = [str(TOOL), "build"]
+                command = [str(TOOL), "--ninja"]
                 actual, detail = mod.limit_jobs(command, 1, 2)
                 self.assertEqual(actual, command)
                 if "jobserver" in flags:
@@ -214,11 +214,11 @@ class Workspace(unittest.TestCase):
         (self.source / "Makefile").write_text("include cfg\nall: app\napp: cfg\n\t@echo $(V) > $@\n")
         def build(n):
             (self.source / "cfg").write_text(f"V={n}\n")
-            subprocess.run([TOOL, "build", "all"], cwd=self.source, check=True, capture_output=True, timeout=20)
+            subprocess.run([TOOL, "--ninja", "all"], cwd=self.source, check=True, capture_output=True, timeout=20)
         def storage(*extra, success=True):
             return self.auxiliary("tree-storage", "--source", self.source, *extra, success=success)
         build(0)
-        graph = self.source / ".openmktr"
+        graph = self.source / ".openmktr/ninja"
         shutil.copy(graph / "ninja.sh", self.source / "saved.sh")
         with next(graph.glob(".omktr-generations/*/g-*/.lease")).open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_SH)
@@ -230,7 +230,7 @@ class Workspace(unittest.TestCase):
             plan = storage()["collection"]
             self.assertGreater(len(plan["candidate_packs"]), 0)
             self.assertEqual(plan["live_descriptors"], 3)
-            with (self.source / ".openmktr.lock").open("r+b") as lock:
+            with (self.source / ".openmktr/build.lock").open("r+b") as lock:
                 fcntl.lockf(lock, fcntl.LOCK_EX)
                 self.assertIn("collection_unavailable", storage())
                 storage("--collect-review", plan["review_id"], success=False)
@@ -369,12 +369,12 @@ class Workspace(unittest.TestCase):
 
     def test_run_help_and_executable_hint(self):
         help_text = self.command("run", "--help").stdout
-        self.assertIn("-- omktr build -j2 all", help_text)
+        self.assertIn("-- omktr --ninja -j2 all", help_text)
         self.assertNotIn("--mode", help_text)
         for args in (("all",), ("-j2", "all")):
             result = self.command("run", "--source", self.source, "--", *args, success=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("-- omktr build", result.stderr)
+            self.assertIn("-- omktr --ninja", result.stderr)
 
     def test_profile_enumeration_and_explicit_maintenance(self):
         self.assertEqual(json.loads(self.command("list").stdout), [])
@@ -413,7 +413,7 @@ class Workspace(unittest.TestCase):
             path.unlink()
             external.rename(path)
 
-    def test_workspace_target_keeps_legacy_direct_execution(self):
+    def test_workspace_target_runs_directly(self):
         (self.source / "Makefile").write_text("workspace:\n\t@printf target > result\n")
         subprocess.run([str(TOOL), "workspace"], cwd=self.source, env=self.env,
                        check=True, capture_output=True, timeout=10)
@@ -421,9 +421,9 @@ class Workspace(unittest.TestCase):
 
     def test_cache_is_private_even_with_a_permissive_build_umask(self):
         self.cache.mkdir(mode=0o755)
-        subprocess.run([str(TOOL), "workspace", "run", "--root", str(self.cache),
+        subprocess.run([str(TOOL), "--workspace", "run", "--root", str(self.cache),
                         "--name", "category/package", "--source", str(self.source),
-                        "--", str(TOOL), "build", "-j1"],
+                        "--", str(TOOL), "--ninja", "-j1"],
                        env=self.env, umask=0, capture_output=True, check=True, timeout=30)
         directory = self.directory()
         profile, base = directory.parent.parent, directory.parent.parent.parent
@@ -446,7 +446,7 @@ class Workspace(unittest.TestCase):
                 os.utime(self.source / "template", ns=(100, 100))
                 os.utime(self.source / "generated", ns=(200, 200))
                 name = "generated/" + mode
-                build = [str(TOOL), *(["build", "--adopt-current"] if mode == "ninja" else []), "-j4"]
+                build = [str(TOOL), *(["--ninja", "--adopt-current"] if mode == "ninja" else []), "-j4"]
 
                 def synchronize_and_build():
                     self.command("run", "--name", name, "--source", self.source, "--", *build)
@@ -478,7 +478,7 @@ class Workspace(unittest.TestCase):
             with self.subTest(mode=mode):
                 nested.chmod(0o755)
                 name = "directory/" + mode
-                build = [str(TOOL), *(["build"] if mode == "ninja" else []), "-j4"]
+                build = [str(TOOL), *(["--ninja"] if mode == "ninja" else []), "-j4"]
                 self.command("run", "--name", name, "--source", self.source, "--", *build)
                 directory = Path(self.command("path", "--name", name).stdout.strip())
                 stamp = (directory / "nested/output").stat().st_mtime_ns
@@ -556,7 +556,7 @@ class Workspace(unittest.TestCase):
 
                     link.symlink_to(referent("one"))
                     name = f"links/{mode}/{kind}"
-                    build = [str(TOOL), *(["build"] if mode == "ninja" else []), "-j4"]
+                    build = [str(TOOL), *(["--ninja"] if mode == "ninja" else []), "-j4"]
 
                     def run():
                         self.command("run", "--name", name, "--source", self.source, "--", *build)
@@ -855,7 +855,7 @@ class Workspace(unittest.TestCase):
         self.build(upgraded)
         self.assertEqual(subprocess.check_output([str(directory / "app")], text=True), "12\n")
         self.command("run", "--name", "fresh/control", "--source", upgraded,
-                     "--", str(TOOL), "build", "-j4")
+                     "--", str(TOOL), "--ninja", "-j4")
         fresh = Path(self.command("path", "--name", "fresh/control").stdout.strip())
         for name in ("a.o", "b.o", "app"):
             self.assertEqual((directory / name).read_bytes(), (fresh / name).read_bytes())
@@ -867,7 +867,7 @@ class Workspace(unittest.TestCase):
 
                 def build():
                     self.command("run", "--name", name, "--source", self.source,
-                                 "--", str(TOOL), "build", "-j4")
+                                 "--", str(TOOL), "--ninja", "-j4")
 
                 for value in ("old", "new", "third", "quoted '$ \\ slash\nlast line\n"):
                     metadata = "output: .KATI_DEPFILE = output.d\n" if depfile else ""
@@ -898,7 +898,7 @@ class Workspace(unittest.TestCase):
         self.build(self.source)
         directory = self.directory()
         stamp = (directory / "output").stat().st_mtime_ns
-        subprocess.run(["ninja", "-f", ".openmktr/build.ninja", "-t", "clean"],
+        subprocess.run(["ninja", "-f", ".openmktr/ninja/build.ninja", "-t", "clean"],
                        cwd=directory, check=True, capture_output=True)
         self.assertEqual((directory / "output").stat().st_mtime_ns, stamp)
         self.command("pack")
@@ -920,12 +920,12 @@ class Workspace(unittest.TestCase):
 
         def build():
             self.command("run", "--source", self.source, "--", str(TOOL),
-                         "build", "--detect_depfiles", "-j4")
+                         "--ninja", "-j4")
 
         build()
         directory = self.directory()
-        self.assertIn("omktr_depfile = a.d.tmp\n",
-                      (directory / ".openmktr/build.ninja").read_text())
+        self.assertRegex((directory / ".openmktr/ninja/build.ninja").read_text(),
+                         r"omktr_depfile = .*\.kati-inferred-deps[^\n]*\.tmp\n")
         original = (directory / "a.o").read_bytes()
         stamp = (directory / "a.o").stat().st_mtime_ns
         build()
@@ -955,7 +955,7 @@ class Workspace(unittest.TestCase):
         self.build(self.source)
         directory = self.directory()
         process = subprocess.Popen(
-            [str(TOOL), "workspace", "run", "--root", str(self.cache),
+            [str(TOOL), "--workspace", "run", "--root", str(self.cache),
              "--name", "category/package", "--", "sh", "-c",
              "trap 'printf stopped > stopped; exit 0' TERM; "
              "printf ready > ready; while :; do sleep 1; done"],
@@ -1020,13 +1020,13 @@ class Workspace(unittest.TestCase):
             "        count += 1\n"
             "        if count == 2: os.kill(os.getpid(), signal.SIGTERM)\n"
             "os.replace = interrupt\n")
-        result = self.command("run", "--source", upgraded, "--", str(TOOL), "build",
+        result = self.command("run", "--source", upgraded, "--", str(TOOL), "--ninja",
                               env={**self.env, "PYTHONPATH": str(startup)}, success=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((directory / "00-new.c").exists())
         self.assertEqual((directory / "a.c").read_text(), "two\n")
         self.assertTrue(json.loads(self.command("status").stdout)["synchronization_pending"])
-        result = self.command("run", "--", str(TOOL), "build", success=False)
+        result = self.command("run", "--", str(TOOL), "--ninja", success=False)
         self.assertIn("source synchronization incomplete", result.stderr)
         self.assertNotEqual(self.command("pack", success=False).returncode, 0)
         self.assertEqual((directory / "runs").read_text(), before)
@@ -1035,7 +1035,7 @@ class Workspace(unittest.TestCase):
         self.build(self.source)
         self.assertEqual((directory / "app").read_text(), "one\nheader\nstable\n")
         self.assertFalse((directory / "00-new.c").exists())
-        result = self.command("run", "--source", upgraded, "--", str(TOOL), "build",
+        result = self.command("run", "--source", upgraded, "--", str(TOOL), "--ninja",
                               env={**self.env, "PYTHONPATH": str(startup)}, success=False)
         self.assertNotEqual(result.returncode, 0)
         recovered = self.root / "package-3.0"

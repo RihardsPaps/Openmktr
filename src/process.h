@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share compiler driver recognition between recipe inspection and launch.
+// Scope inherited pipe descriptors to recursive commands.
 // Grow the ready queue worker pool only on admission to real shell work.
 // Share the exact no-op shell check with scheduling and output cleanup.
 // Share direct shell eligibility with deferred recipe execution.
@@ -53,6 +55,19 @@ enum struct RedirectStderr {
 
 inline constexpr size_t kRecipeArgumentLimit = 120000;
 
+inline std::string_view UnversionedToolName(std::string_view name) {
+  const size_t dash = name.rfind('-');
+  if (dash != name.npos && dash + 1 < name.size() &&
+      name.find_first_not_of("0123456789.", dash + 1) == name.npos)
+    return name.substr(0, dash);
+  return name;
+}
+
+inline bool IsCompilerDriverName(std::string_view name) {
+  return name == "cc" || name == "c++" || name == "clang" ||
+         name == "clang++" || name == "gcc" || name == "g++";
+}
+
 // Custom interpreters and flags can make even a single colon observable.
 inline bool IsShellNoop(std::string_view shell,
                         std::string_view flags,
@@ -82,6 +97,7 @@ int RunCommand(const std::string& shell,
                const std::vector<std::string>* extra_env = nullptr,
                const std::vector<std::string>* unset_env = nullptr,
                std::string_view cleanup_output = {},
-               const std::function<void()>& admitted = {});
+               const std::function<void()>& admitted = {},
+               bool recursive = false);
 
 #endif  // PROCESS_H_

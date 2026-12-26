@@ -45,7 +45,7 @@ def main():
             send('\x1bOB\x1bOBs')
             expect('Press r to review')
             send('?')
-            expect('disabled_graph_optimizations')
+            expect('build_stats')
             send('\n/')
             expect('Search category/package:')
             send('cat\n')
@@ -57,7 +57,7 @@ def main():
             os.kill(pid, signal.SIGWINCH)
             time.sleep(.15)
             send(' c')
-            for name in ('mode', 'jobs', 'load', 'strict', 'graph', 'recursive_cache', 'enabled_graph_optimizations', 'disabled_graph_optimizations', 'build_stats', 'regen_debug', 'workspace', 'root'):
+            for name in ('mode', 'jobs', 'load', 'strict', 'build_stats', 'regen_debug', 'workspace', 'root'):
                 expect(name + ':')
                 send('\n')
             expect('Staged.')

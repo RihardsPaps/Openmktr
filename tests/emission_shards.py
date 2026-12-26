@@ -29,7 +29,7 @@ class EmissionShards(unittest.TestCase):
             subprocess.run(["clang", "-std=c17", "-shared", "-fPIC",
                             str(Path(__file__).with_name("generation_faults.c")),
                             "-ldl", "-o", str(library)], check=True)
-            command = [str(BINARY), "--ninja", "-j8", "--stats_json=stats", "all"]
+            command = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j8", "--stats-json=stats", "all"]
             makefile = root / "Makefile"
             makefile.write_text("all: ; @true\n")
             subprocess.run(command, cwd=root, check=True, capture_output=True)
@@ -55,7 +55,7 @@ class EmissionShards(unittest.TestCase):
             root = Path(tmp)
             (root / "Makefile").write_text(
                 ".PHONY: all\nall: output\noutput:\n\t@printf generated > output\n")
-            subprocess.run([str(BINARY), "--ninja", "--emission_shards=force", "all"],
+            subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-emission-shards=force", "all"],
                            cwd=root, check=True, capture_output=True, timeout=120)
             public = root / "build.ninja"
             generation = public.resolve().parent
@@ -79,7 +79,7 @@ class EmissionShards(unittest.TestCase):
                 root = Path(tmp)
                 (root / "Makefile").write_text(
                     ".PHONY: all\nall: output\noutput:\n\t@printf correct > output\n")
-                subprocess.run([str(BINARY), "--ninja", "--emission_shards=force", "all"],
+                subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-emission-shards=force", "all"],
                                cwd=root, check=True, capture_output=True, timeout=120)
                 generation = (root / "build.ninja").resolve().parent
                 leaf = next(generation.glob(".omktr-emission-leaf-*"))
@@ -99,7 +99,7 @@ class EmissionShards(unittest.TestCase):
             root = Path(tmp)
             makefile = root / "Makefile"
             makefile.write_text(".PHONY: all\nall: output\noutput:\n\t@printf old > output\n")
-            args = [str(BINARY), "--ninja", "--emission_shards=force", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-emission-shards=force", "all"]
             subprocess.run(args, cwd=root, check=True, capture_output=True, timeout=120)
             first = (root / "build.ninja").resolve().parent
             self.assertTrue((first / ".omktr-shard-manifest").exists())
@@ -120,7 +120,7 @@ class EmissionShards(unittest.TestCase):
             (root / "Makefile").write_text(
                 ".PHONY: all\nall: output\noutput:\n\t@printf inline > output\n")
             env = dict(os.environ, OMKTR_TEST_OWNED_INPUT="child-unavailable")
-            subprocess.run([str(BINARY), "--ninja", "--emission_shards=force", "all"],
+            subprocess.run([str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-emission-shards=force", "all"],
                            cwd=root, env=env, check=True, capture_output=True, timeout=120)
             generation = (root / "build.ninja").resolve().parent
             self.assertFalse((generation / ".omktr-shard-manifest").exists())
@@ -141,8 +141,8 @@ class EmissionShards(unittest.TestCase):
             (root / "Makefile").write_text(
                 ".SUFFIXES:\n.PHONY: all\nall: output\noutput:\n"
                 "\t@printf '%s' inline > output\n")
-            args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                    f"--stats_json={stats}", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force",
+                    f"--stats-json={stats}", "all"]
             pressure = dict(os.environ, OMKTR_TEST_OWNED_INPUT="shared-draft-full")
             subprocess.run(args, cwd=root, env=pressure, check=True,
                            capture_output=True, timeout=120)
@@ -177,11 +177,11 @@ class EmissionShards(unittest.TestCase):
                 " ".join(sources) + "\n\t@cp $< output\n")
             (root / "output").write_text("old\n")
             stats = root / "stats.jsonl"
-            args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                    "--graph_capsules=reuse", "--capsule_engine=arena",
-                    "--capsule_recipe_identity=full", "--capsule_validation=scan",
-                    "--capsule_refresh=restart", "--capsule_admission=forced",
-                    f"--stats_json={stats}", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force",
+                    "--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
+                    "--internal-capsule-recipe-identity=full", "--internal-capsule-validation=scan",
+                    "--internal-capsule-refresh=restart", "--internal-capsule-admission=forced",
+                    f"--stats-json={stats}", "all"]
 
             def generate():
                 stats.unlink(missing_ok=True)
@@ -275,7 +275,7 @@ class EmissionShards(unittest.TestCase):
                 ".SUFFIXES:\n.PHONY: all\nall: output\noutput:\n"
                 "\t@printf ready > ready; read value < continue; "
                 "printf old > output\n")
-            args = [str(BINARY), "--ninja", "--emission_shards=force", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "--internal-emission-shards=force", "all"]
             subprocess.run(args, cwd=root, check=True, capture_output=True, timeout=120)
             first = (root / "build.ninja").resolve().parent
             self.assertTrue(list(first.glob(".omktr-emission-leaf-*")))
@@ -387,11 +387,11 @@ class EmissionShards(unittest.TestCase):
                 nonlocal steps
                 steps += 1
                 stats = root / f"stats-{steps}.jsonl"
-                args = [str(BINARY), "--ninja", "-j1", *ALL_FEATURES,
-                        "--incremental_emission=reuse", "--resolved_subgraphs=reuse",
-                        f"--stats_json={stats}", "all"]
+                args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", *ALL_FEATURES,
+                        "--internal-incremental-emission=reuse", "--internal-resolved-subgraphs=reuse",
+                        f"--stats-json={stats}", "all"]
                 if shards:
-                    args.insert(-1, "--emission_shards=force")
+                    args.insert(-1, "--internal-emission-shards=force")
                 command(args)
                 counters = {}
                 for row in stats.read_text().splitlines():
@@ -519,9 +519,9 @@ class EmissionShards(unittest.TestCase):
             names = [f"unit-{i:05}.out" for i in range(12288)]
             inserted = "unit-inserted.out"
             stats = root / "stats.jsonl"
-            args = [str(BINARY), "--ninja", "-j1", *ALL_FEATURES,
-                    "--incremental_emission=reuse", "--resolved_subgraphs=reuse",
-                    f"--stats_json={stats}", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "-j1", *ALL_FEATURES,
+                    "--internal-incremental-emission=reuse", "--internal-resolved-subgraphs=reuse",
+                    f"--stats-json={stats}", "all"]
 
             def run(*args):
                 result = subprocess.run(args, cwd=root, encoding="utf-8",
@@ -541,7 +541,7 @@ class EmissionShards(unittest.TestCase):
                                   "\t@printf '%s\\n' '$(MSG)' > $@; printf '%s\\n' '$@' >> actions"))
                 (root / "Makefile").write_text("\n".join(lines) + "\n")
                 stats.unlink(missing_ok=True)
-                run(*args, *(["--emission_shards=force"] if shards else []))
+                run(*args, *(["--internal-emission-shards=force"] if shards else []))
                 counters = {}
                 for row in stats.read_text().splitlines():
                     for name, value in json.loads(row).get("counters", {}).items():
@@ -626,10 +626,10 @@ class EmissionShards(unittest.TestCase):
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       timeout=120)
 
-            nested = run([str(BINARY), "--ninja", "-j1", "all"], child)
+            nested = run([str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "all"], child)
             self.assertEqual(nested.returncode, 0, nested.stdout)
             self.assertTrue(list((child / ".recipes").glob("*.packed-*")))
-            parent = run([str(BINARY), "--ninja", "-j1", "--emission_shards=force", "all"])
+            parent = run([str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force", "all"])
             self.assertEqual(parent.returncode, 0, parent.stdout)
             direct = run(["ninja", "-j1", "all"])
             self.assertNotEqual(direct.returncode, 0, direct.stdout)
@@ -660,9 +660,9 @@ class EmissionShards(unittest.TestCase):
                 return result.stdout
 
             stats = root / "stats.jsonl"
-            args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                    *ALL_FEATURES, "--incremental_emission=reuse",
-                    "--resolved_subgraphs=reuse", f"--stats_json={stats}", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force",
+                    *ALL_FEATURES, "--internal-incremental-emission=reuse",
+                    "--internal-resolved-subgraphs=reuse", f"--stats-json={stats}", "all"]
             run(args)
             reordered = names.copy()
             reordered.insert(630, reordered.pop(6200))
@@ -740,12 +740,12 @@ class EmissionShards(unittest.TestCase):
             source = Path(__file__).with_name("generation_faults.c")
             subprocess.run(["clang", "-std=c17", "-O2", "-shared", "-fPIC",
                             str(source), "-ldl", "-o", str(library)], check=True)
-            args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                    *ALL_FEATURES, "--incremental_emission=reuse",
-                    "--resolved_subgraphs=reuse", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "-j1", "--internal-emission-shards=force",
+                    *ALL_FEATURES, "--internal-incremental-emission=reuse",
+                    "--internal-resolved-subgraphs=reuse", "all"]
 
             def convert(env=None, regen=False):
-                return subprocess.run([*args, *(["--regen"] if regen else [])],
+                return subprocess.run([*args, *([] if regen else ["--no-cache"])],
                                       cwd=root, env=env, text=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       timeout=180)
@@ -888,9 +888,9 @@ class EmissionShards(unittest.TestCase):
                     prefix="omktr-shard-pack-") as tmp:
                 root = Path(tmp)
                 environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
-                args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                        *ALL_FEATURES, "--incremental_emission=reuse",
-                        "--resolved_subgraphs=reuse", "all"]
+                args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force",
+                        *ALL_FEATURES, "--internal-incremental-emission=reuse",
+                        "--internal-resolved-subgraphs=reuse", "all"]
 
                 def run(args, env=environment):
                     return subprocess.run(args, cwd=root, env=env, text=True,
@@ -955,9 +955,9 @@ class EmissionShards(unittest.TestCase):
                     prefix="omktr-shard-descriptor-") as tmp:
                 root = Path(tmp)
                 environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
-                args = [str(BINARY), "--ninja", "-j1", "--emission_shards=force",
-                        *ALL_FEATURES, "--incremental_emission=reuse",
-                        "--resolved_subgraphs=reuse", "all"]
+                args = [str(BINARY), "--emit-ninja=.", "--no-cache", "-j1", "--internal-emission-shards=force",
+                        *ALL_FEATURES, "--internal-incremental-emission=reuse",
+                        "--internal-resolved-subgraphs=reuse", "all"]
 
                 def run(command, env=environment):
                     return subprocess.run(command, cwd=root, env=env, text=True,
@@ -1048,9 +1048,9 @@ class EmissionShards(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="omktr-shard-receipt-") as tmp:
             root = Path(tmp)
             environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
-            args = [str(BINARY), "--ninja", "--regen", "-j1", "--emission_shards=force",
-                    *ALL_FEATURES, "--incremental_emission=reuse",
-                    "--resolved_subgraphs=reuse", "all"]
+            args = [str(BINARY), "--emit-ninja=.", "-j1", "--internal-emission-shards=force",
+                    *ALL_FEATURES, "--internal-incremental-emission=reuse",
+                    "--internal-resolved-subgraphs=reuse", "all"]
 
             def run(*args, expected=0):
                 result = subprocess.run(args, cwd=root, env=environment, text=True,

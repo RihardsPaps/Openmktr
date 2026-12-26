@@ -48,8 +48,9 @@ class Migration(unittest.TestCase):
         binary = self.root / "bin/omktr"
         binary.parent.mkdir()
         shutil.copy(os.environ.get("OMKTR_BINARY", ROOT / "omktr"), binary)
-        helper = shutil.copy(ROOT / "validation/incremental.py", binary.parent / "omktr-compare")
-        Path(helper).chmod(0o755)
+        helper = self.root / "libexec/openmktr/compare.py"
+        helper.parent.mkdir(parents=True)
+        shutil.copy(ROOT / "validation/incremental.py", helper)
         result = subprocess.run([binary, "--compare", "--output", self.args.output],
                                 cwd=self.root, capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stderr)

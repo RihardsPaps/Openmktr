@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Fetch the live binding table once for an entire recipe revision check.
 // Skip non-variable symbols when enumerating materialized globals.
 // Size the initial symbol storage for byte symbols and bootstrap bindings.
 // Pool append-only symbol index nodes for the invocation.
@@ -58,6 +59,13 @@ struct SymbolData {
 
 struct SymbolBindings {
   std::vector<SymbolData> entries;
+
+  Var* PeekMaterialized(Symbol name) const {
+    const auto index = static_cast<size_t>(name.val());
+    if (index >= entries.size())
+      return Var::Undefined();
+    return entries[index].restore ? nullptr : entries[index].gv;
+  }
 };
 #define g_symbol_data (SessionService<SymbolBindings>().entries)
 
@@ -76,10 +84,18 @@ bool Symbol::MaterializedGlobals(std::vector<Symbol>* names) {
 }
 
 Var* Symbol::PeekMaterializedGlobalVar() const {
-  const auto& entries = g_symbol_data;
-  if (static_cast<size_t>(v_) >= entries.size())
-    return Var::Undefined();
-  return entries[v_].restore ? nullptr : entries[v_].gv;
+  return SessionService<SymbolBindings>().PeekMaterialized(*this);
+}
+
+bool Symbol::GlobalBindingsCurrent(
+    const std::vector<std::pair<Symbol, uint64_t>>& bindings) {
+  const auto& globals = SessionService<SymbolBindings>();
+  for (auto [name, revision] : bindings) {
+    const auto* var = globals.PeekMaterialized(name);
+    if (!var || !revision || var->FingerprintRevision() != revision)
+      return false;
+  }
+  return true;
 }
 
 Var* Symbol::PeekGlobalVar() const {

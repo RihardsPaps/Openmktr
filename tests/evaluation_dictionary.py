@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-REPLAY = "--enable_graph_optimization=statement_replay"
+REPLAY = "--internal-enable-graph-optimization=statement_replay"
 
 
 BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1] / "omktr")).resolve()
@@ -32,7 +32,7 @@ class EvaluationDictionary(unittest.TestCase):
         return result
 
     def run_profiles(self, expected, env=None, extra=()):
-        replay = ("build", REPLAY, "--kati_stats")
+        replay = ("--ninja", REPLAY, "--kati-stats")
         for options in ((), replay, replay):
             result = self.run_tool(*options, *extra, env=env)
             self.assertEqual((self.root / "result").read_text(), expected, result.stdout)
@@ -50,7 +50,7 @@ class EvaluationDictionary(unittest.TestCase):
                 ".PHONY: all\nall:\n"
                 "\t@printf '%s' '$(words $(RESULT))' > result\n")
             env = dict(os.environ, BIG="x" * 65536, TIMES="x")
-            command = [str(BINARY), "build", REPLAY, "--kati_stats"]
+            command = [str(BINARY), "--ninja", REPLAY, "--kati-stats"]
             for count in (1, 1200):
                 env["TIMES"] = " ".join(["x"] * count)
                 result = subprocess.run(command, cwd=root, env=env, text=True,
@@ -59,7 +59,7 @@ class EvaluationDictionary(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((root / "result").read_text(), str(count))
                 if count == 1:
-                    self.assertTrue((root / ".openmktr/.kati_stamp.evaluation").is_file())
+                    self.assertTrue((root / ".openmktr/ninja/.kati_stamp.evaluation").is_file())
                 else:
                     match = re.search(r"evaluation fingerprints: (\d+) calls, (\d+) constructed bytes, "
                                       r"(\d+) memo hits, (\d+) memo reused bytes", result.stdout)
@@ -67,7 +67,7 @@ class EvaluationDictionary(unittest.TestCase):
                     self.assertGreater(int(match[4]), 128 * 1024 * 1024)
                     self.assertLess(int(match[2]) * 10, int(match[4]))
                     self.assertNotIn("evaluation recording disabled", result.stdout)
-                    self.assertTrue((root / ".openmktr/.kati_stamp.evaluation").is_file())
+                    self.assertTrue((root / ".openmktr/ninja/.kati_stamp.evaluation").is_file())
             self.assertEqual((root / "effects").read_text(), "once\nonce\n")
 
     def test_nested_simple_append_and_recursive_mutation(self):
@@ -92,10 +92,10 @@ class EvaluationDictionary(unittest.TestCase):
             "$(file >>effects,once)\nall:\n\t@printf done > result\n")
         for count in (1, 3000):
             env = dict(os.environ, BIG="x" * 65536, TIMES=" ".join(["x"] * count))
-            result = self.run_tool("build", REPLAY, "--kati_stats", env=env)
+            result = self.run_tool("--ninja", REPLAY, "--kati-stats", env=env)
             self.assertEqual((self.root / "result").read_text(), "done")
             if count == 1:
-                self.assertTrue((self.root / ".openmktr/.kati_stamp.evaluation").is_file())
+                self.assertTrue((self.root / ".openmktr/ninja/.kati_stamp.evaluation").is_file())
             else:
                 self.assertIn("evaluation recording disabled", result.stdout)
                 match = re.search(r"evaluation regions: (\d+) hits", result.stdout)
@@ -159,7 +159,7 @@ class EvaluationDictionary(unittest.TestCase):
             with self.subTest(diagnostic=diagnostic):
                 (self.root / "Makefile").write_text("X := word\nA := $(sort $(X))\n" +
                                                    source + "all:\n\t@:\n")
-                for options in ((), ("build", REPLAY)):
+                for options in ((), ("--ninja", REPLAY)):
                     result = self.run_tool(*options, check=False)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn(diagnostic, result.stdout)
@@ -169,7 +169,7 @@ class EvaluationDictionary(unittest.TestCase):
             "X := word\nA := $(sort $(X))\n"
             "$(KATI_deprecated_var X,restricted)\nB := $(sort $(X))\n"
             ".PHONY: all\nall:\n\t@printf '%s' '$(A)|$(B)' > result\n")
-        for options in ((), ("build", REPLAY)):
+        for options in ((), ("--ninja", REPLAY)):
             result = self.run_tool(*options)
             self.assertEqual(result.stdout.count("X has been deprecated"), 1, result.stdout)
             self.assertEqual((self.root / "result").read_text(), "word|word")
@@ -199,9 +199,9 @@ class EvaluationDictionary(unittest.TestCase):
         (self.root / "Makefile").write_text(
             "X := marker-one\nA := $(sort $(X) z)\n$(file >>effects,once)\n"
             ".PHONY: all\nall:\n\t@printf '%s' '$(A)' > result\n")
-        args = ("build", REPLAY, "--kati_stats")
+        args = ("--ninja", REPLAY, "--kati-stats")
         self.run_tool(*args)
-        cache = self.root / ".openmktr/.kati_stamp.evaluation"
+        cache = self.root / ".openmktr/ninja/.kati_stamp.evaluation"
         original = self.fields(self.fields(cache.read_bytes())[2])
         count = int(original[1])
         self.assertGreater(count, 1)
@@ -251,9 +251,9 @@ class EvaluationDictionary(unittest.TestCase):
             "\t@printf '%s' '$(words $(V149)):$(words $(S149))' > result\n")
         env = dict(os.environ, BIG="x" * 80000)
         for iteration in range(2):
-            result = self.run_tool("build", REPLAY, "--kati_stats", env=env)
+            result = self.run_tool("--ninja", REPLAY, "--kati-stats", env=env)
             self.assertEqual((self.root / "result").read_text(), "1:0")
-            cache = self.root / ".openmktr/.kati_stamp.evaluation"
+            cache = self.root / ".openmktr/ninja/.kati_stamp.evaluation"
             self.assertGreater(cache.stat().st_size, 0)
             self.assertLessEqual(cache.stat().st_size, 8 * 1024 * 1024)
             self.assertNotIn("skipping incremental evaluation cache", result.stdout)
@@ -267,7 +267,7 @@ class EvaluationDictionary(unittest.TestCase):
         (self.root / "Makefile").write_text(
             definitions + "$(file >>effects,once)\n.PHONY: all\nall:\n"
             "\t@printf '%s' '$(words $(V899)):$(patsubst %899,yes,$(V899))' > result\n")
-        result = self.run_tool("build", REPLAY, "--kati_stats",
+        result = self.run_tool("--ninja", REPLAY, "--kati-stats",
                                env=dict(os.environ, BIG="x" * 80000))
         self.assertEqual((self.root / "result").read_text(), "1:yes")
         match = re.search(r"evaluation fingerprint dictionary: \d+ atoms, \d+ unique bytes, "
@@ -280,7 +280,7 @@ class EvaluationDictionary(unittest.TestCase):
         self.assertIsNotNone(materialization, result.stdout)
         self.assertGreater(int(materialization[3]), 0)
         self.assertEqual((self.root / "effects").read_text(), "once\n")
-        self.assertLessEqual((self.root / ".openmktr/.kati_stamp.evaluation").stat().st_size,
+        self.assertLessEqual((self.root / ".openmktr/ninja/.kati_stamp.evaluation").stat().st_size,
                              8 * 1024 * 1024)
 
     def test_equal_distinct_bindings_probe_before_materializing(self):
@@ -290,7 +290,7 @@ class EvaluationDictionary(unittest.TestCase):
         (self.root / "Makefile").write_text(
             definitions + "$(file >>effects,once)\n.PHONY: all\nall:\n"
             "\t@printf '%s' '$(words $(V0)):$(words $(V599))' > result\n")
-        result = self.run_tool("build", REPLAY, "--kati_stats",
+        result = self.run_tool("--ninja", REPLAY, "--kati-stats",
                                env=dict(os.environ, BIG="x" * 50000))
         self.assertEqual((self.root / "result").read_text(), "1:1")
         summary = re.search(

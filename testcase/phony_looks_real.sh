@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -39,12 +40,12 @@ if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   echo 'Makefile:4: warning: PHONY target "foo/baz" looks like a real file (contains a "/")'
   echo 'END'
 else
-  ${mk} --warn_phony_looks_real 2>&1
+  ${mk} --warn-phony-looks-real 2>&1
 fi
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   # Make doesn't support these warnings, so write the expected output.
   echo 'Makefile:4: *** PHONY target "foo/bar" looks like a real file (contains a "/")'
 else
-  ${mk} --werror_phony_looks_real 2>&1
+  ${mk} --werror-phony-looks-real 2>&1
 fi

@@ -43,7 +43,7 @@ class EfiMetadata(unittest.TestCase):
                     else:
                         (directory / name).unlink(missing_ok=True)
                     result = subprocess.run(
-                        [str(BINARY)] + (["build"] if ninja else []) + ["-j4", "all"],
+                        [str(BINARY)] + (["--ninja"] if ninja else []) + ["-j4", "all"],
                         cwd=root, env=env, text=True, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stdout)

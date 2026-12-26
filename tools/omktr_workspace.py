@@ -815,7 +815,7 @@ def run_child(command, cwd, env):
             process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
         except FileNotFoundError as exc:
             raise RuntimeError(f"cannot start {command[0]!r}. After -- supply a full command "
-                               "such as -- omktr build -j2 all") from exc
+                               "such as -- omktr --ninja -j2 all") from exc
         if interrupted:
             forward(interrupted, None)
         code = process.wait()
@@ -868,9 +868,9 @@ def job_limits():
 def limit_jobs(command, per_job, limit=None):
     """Never replace a parent jobserver or a user-supplied -j policy."""
     jobs = job_limits()
-    if (len(command) < 2 or command[1] != "build" or
+    if (len(command) < 2 or command[1] != "--ninja" or
             Path(shutil.which(str(command[0])) or command[0]).resolve() != executable()):
-        raise RuntimeError("--memory-per-job requires an omktr build invocation")
+        raise RuntimeError("--memory-per-job requires an omktr --ninja invocation")
     jobs.update(per_job_bytes=per_job, applied=False)
     if jobs["jobserver"]:
         jobs["reason"] = "inherited jobserver"
@@ -914,10 +914,10 @@ def diagnose(mode):
 
 
 def explain(root, goals, env=None):
-    result = subprocess.run([executable(), "--explain", "--json", *goals], cwd=root,
+    result = subprocess.run([executable(), "--why", "--json", *goals], cwd=root,
                             env=env, capture_output=True, timeout=120)
     if result.returncode:
-        raise RuntimeError("cannot inspect this graph, run omktr --explain to see the diagnostic")
+        raise RuntimeError("cannot inspect this graph, run omktr --why to see the diagnostic")
     return json.loads(result.stdout)["targets"], len(result.stdout)
 
 
@@ -955,7 +955,7 @@ def graph_report(root, goals):
     targets, size = explain(root, goals)
     shape = graph_shape(targets)
     stack = resource.getrlimit(resource.RLIMIT_STACK)[0]
-    graph = root / ".openmktr/build.ninja"
+    graph = root / ".openmktr/ninja/build.ninja"
     return dict(schema=1, **shape, stack_bytes=None if stack == resource.RLIM_INFINITY else stack,
                 serialized_json_bytes=size, existing_ninja_bytes=graph.stat().st_size if graph.is_file() else None,
                 scope="resolved Make graph for requested goals, excluding runtime submakes")
@@ -980,7 +980,7 @@ def command_kind(commands):
 
 
 def read_log(build):
-    log = build / ".openmktr/.ninja_log"
+    log = build / ".openmktr/ninja/.ninja_log"
     if not log.is_file():
         return b""
     data = log.read_bytes()
@@ -1011,7 +1011,7 @@ def scheduler_delay(targets, intervals):
 def measure_build(command, build, env, stats):
     # Restrict inspection to plain managed invocations. Replaying arbitrary
     # command options could enter another tree, touch outputs or run a subtool.
-    if (len(command) < 2 or command[1] != "build" or
+    if (len(command) < 2 or command[1] != "--ninja" or
             Path(shutil.which(str(command[0])) or command[0]).resolve() != executable() or
             any(arg.startswith("-") and not re.fullmatch(r"-j[0-9]+", arg) for arg in command[2:])):
         raise RuntimeError("--measure requires a managed build with ordinary goals and optional -jN")
@@ -1170,7 +1170,7 @@ def recipe_plan(directory, generation_root):
 
 def tree_storage(root, args):
     """Inventory a normal local managed graph. Never remove success records."""
-    graph = root / ".openmktr"
+    graph = root / ".openmktr/ninja"
     result = dict(bytes=0, allocated_bytes=0, recipes=[], collected=False)
     if not graph.exists():
         if args.collect_review:
@@ -1194,7 +1194,7 @@ def tree_storage(root, args):
         with ExitStack() as stack:
             for path in (graph, directory, graph / ".omktr-generations"):
                 private_metadata_directory(path, readonly=True)
-            lock = root / ".openmktr.lock"
+            lock = root / ".openmktr/build.lock"
             if not stat.S_ISREG(lock.lstat().st_mode):
                 raise RuntimeError("unknown build lock")
             fcntl.lockf(stack.enter_context(metadata_file(lock, writable=True)), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1261,11 +1261,11 @@ def main():
         raise RuntimeError("workspace commands require Python 3.14 or newer")
     run_help = sys.argv[1:2] == ["run"]
     parser = argparse.ArgumentParser(
-        prog="omktr workspace", formatter_class=argparse.RawDescriptionHelpFormatter,
+        prog="omktr --workspace", formatter_class=argparse.RawDescriptionHelpFormatter,
         usage="%(prog)s run --name NAME [--source DIR] [OPTIONS] [-- COMMAND [ARG ...]]" if run_help else None,
-        description=("Run omktr build in a retained workspace. Supply --source for a new configuration. "
+        description=("Run omktr --ninja in a retained workspace. Supply --source for a new configuration. "
                      "After -- give a complete command including its executable." if run_help else __doc__),
-        epilog="omktr workspace run --name demo --source ./project -- omktr build -j2 all")
+        epilog="omktr --workspace run --name demo --source ./project -- omktr --ninja -j2 all")
     def other_action(text=None):
         return argparse.SUPPRESS if run_help else text
 
@@ -1432,7 +1432,7 @@ def main():
                 tool = os.environ.get("OMKTR_WORKSPACE_TOOL") or shutil.which("omktr")
                 if not command and not tool:
                     raise RuntimeError("cannot locate omktr; supply an explicit command after --")
-                command = command or [tool, "build"]
+                command = command or [tool, "--ninja"]
                 if args.memory_per_job:
                     command, stats["job_policy"] = limit_jobs(command, args.memory_per_job, args.memory_budget)
                 if args.measure:
@@ -1455,7 +1455,7 @@ def main():
             key = Path(key).name
         if key not in index["profiles"]:
             if args.profile:
-                raise RuntimeError("unknown workspace profile. Use the profile_id from omktr workspace list")
+                raise RuntimeError("unknown workspace profile. Use the profile_id from omktr --workspace list")
             raise RuntimeError("workspace has no selected configuration; run with --source first")
         workspace, state = read_profile(base, key)
         if args.action != "status":
@@ -1496,8 +1496,8 @@ if __name__ == "__main__":
     try:
         main()
     except WorkspaceCommandError as error:
-        print(f"omktr workspace: {error}", file=sys.stderr)
+        print(f"omktr --workspace: {error}", file=sys.stderr)
         raise SystemExit(error.status)
     except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError, subprocess.SubprocessError) as error:
-        print(f"omktr workspace: {error}", file=sys.stderr)
+        print(f"omktr --workspace: {error}", file=sys.stderr)
         raise SystemExit(1)

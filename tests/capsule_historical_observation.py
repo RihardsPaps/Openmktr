@@ -24,11 +24,11 @@ with tempfile.TemporaryDirectory(prefix="capsule-history-") as name:
     def generate(label, admission):
         stats = root / (label + ".jsonl")
         os.utime(root / "output", (1, 1))
-        subprocess.run([str(binary), "--ninja", "-j1", "--graph_capsules=reuse",
-                        "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                        "--capsule_validation=scan", "--capsule_refresh=restart",
-                        "--capsule_admission=" + admission,
-                        f"--stats_json={stats}", "all"],
+        subprocess.run([str(binary), "--emit-ninja=.", "-j1", "--internal-graph-capsules=reuse",
+                        "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                        "--internal-capsule-validation=scan", "--internal-capsule-refresh=restart",
+                        "--internal-capsule-admission=" + admission,
+                        f"--stats-json={stats}", "all"],
                        cwd=root, env=env, check=True)
         subprocess.run(["ninja", "-j1", "all"], cwd=root, env=env, check=True)
         counters = {}

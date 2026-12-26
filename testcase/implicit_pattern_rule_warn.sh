@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -40,12 +41,12 @@ if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   echo 'Makefile:6: warning: implicit rules are deprecated: %.foo'
   echo 'PASS'
 else
-  ${mk} --no_builtin_rules --warn_implicit_rules 2>&1
+  ${mk} --no-builtin-rules --warn-implicit-rules 2>&1
 fi
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   # Make doesn't support these warnings, so write the expected output.
   echo 'Makefile:6: *** implicit rules are obsolete: %.foo'
 else
-  ${mk} --no_builtin_rules --werror_implicit_rules 2>&1
+  ${mk} --no-builtin-rules --werror-implicit-rules 2>&1
 fi

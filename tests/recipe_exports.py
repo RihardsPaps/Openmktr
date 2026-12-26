@@ -15,11 +15,11 @@ BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1]
 MODES = (
     ("direct", ()),
     ("direct-features", ALL_FEATURES),
-    ("build-default", ("build",)),
-    ("build-features", ("build", *ALL_FEATURES)),
-    ("ninja-default", ("--ninja", "--regen")),
-    ("ninja-features", ("--ninja", "--regen", *ALL_FEATURES)),
-    ("raw-features", ("--ninja", "--regen", *ALL_FEATURES)),
+    ("build-default", ("--ninja",)),
+    ("build-features", ("--ninja", *ALL_FEATURES)),
+    ("ninja-default", ("--emit-ninja=.",)),
+    ("ninja-features", ("--emit-ninja=.", *ALL_FEATURES)),
+    ("raw-features", ("--emit-ninja=.", *ALL_FEATURES)),
 )
 
 
@@ -53,7 +53,7 @@ class RecipeExports(unittest.TestCase):
                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                             timeout=30)
                     self.assertEqual(result.returncode, 0, result.stdout)
-                    if "--ninja" in options:
+                    if "--emit-ninja=." in options:
                         launcher = (["ninja", "-f", "build.ninja", "-j4"] if name.startswith("raw-")
                                     else ["sh", "./ninja.sh", "-j4"])
                         result = subprocess.run(launcher, cwd=root, env=env, text=True,
@@ -71,7 +71,7 @@ class RecipeExports(unittest.TestCase):
             "d: LABEL = $(shell printf x >> effects; printf local)\n"
             "d:\n\t@printenv LABEL > d\ne:\n\t@printenv LABEL > e\n")
         stats = self.root / "stats.jsonl"
-        subprocess.run([str(BINARY), "--ninja", f"--stats_json={stats}", "all"],
+        subprocess.run([str(BINARY), "--emit-ninja=.", f"--stats-json={stats}", "all"],
                        cwd=self.root, env={"PATH": os.environ["PATH"]}, check=True)
         hits = sum(json.loads(line).get("counters", {}).get(
             "recipe.static_inspection_hits", 0) for line in stats.read_text().splitlines())
@@ -257,6 +257,20 @@ class RecipeExports(unittest.TestCase):
             invoke()
             self.assertEqual((root / "result").read_text(), "unset:unset")
 
+    def test_target_unexport_overrides_global_and_preserves_siblings(self):
+        source = ("export FLAG := global\n.PHONY: all a b c d\nall: a c d\n"
+                  "a: unexport FLAG := local\na: b\n"
+                  "b: export FLAG := again\n"
+                  "c: unexport FLAG := local\nc: export FLAG := another\n"
+                  "a b c d:\n\t@printf '%s|%s' '$(FLAG)' \"$${FLAG-unset}\" > $@\n")
+        for root, invoke in self.modes(source, environment={"FLAG": "caller"}):
+            for repeat in (False, True):
+                if repeat:
+                    invoke()
+                for name, expected in (("a", "local|unset"), ("b", "again|again"),
+                                       ("c", "another|another"), ("d", "global|global")):
+                    self.assertEqual((root / name).read_text(), expected)
+
     def test_export_all_preserves_explicit_unexport(self):
         source = (".EXPORT_ALL_VARIABLES:\nunexport LABEL\nLABEL := file\n"
                   ".PHONY: all\nall:\n"
@@ -372,7 +386,7 @@ class RecipeExports(unittest.TestCase):
                 (root / "Makefile").write_text(definition + ".PHONY: all\nall:\n"
                                                "\t@printf '%s' \"$$LABEL\" > result\n")
                 arguments = ["LABEL=hello"] if assignment == "command-line" else []
-                generated = subprocess.run([str(BINARY), "--ninja", *arguments, "all"],
+                generated = subprocess.run([str(BINARY), "--emit-ninja=.", *arguments, "all"],
                     cwd=root, env=dict(os.environ, LABEL="hello"), text=True,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
                 self.assertEqual(generated.returncode, 0, generated.stdout)

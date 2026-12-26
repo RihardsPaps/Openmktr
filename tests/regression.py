@@ -17,7 +17,7 @@ CASES = ROOT / "testcase"
 GOLDEN = Path(__file__).with_name("golden.json")
 KNOWN_CRASHES = Path(__file__).with_name("known_crashes.json")
 TARGET = re.compile(r"^test\d*", re.MULTILINE)
-IGNORED_FILES = {"Makefile", "build.ninja", "env.sh", "ninja.sh", "submake"}
+IGNORED_FILES = {".openmktr", "Makefile", "build.ninja", "env.sh", "ninja.sh", "submake"}
 # This fixture runs a system-wide socket-listing command with volatile output.
 REFERENCE_CASES = {"semicolon_in_var.mk"}
 UNORDERED_OUTPUT_CASES = {
@@ -107,9 +107,9 @@ def run_makefile(source: Path, target: str, ninja: bool) -> dict:
         directory = Path(temp)
         (directory / "Makefile").write_bytes(source.read_bytes())
         (directory / "submake").symlink_to(CASES / "submake", target_is_directory=True)
-        command = [str(KATI), "--use_find_emulator", "-j1"]
+        command = [str(KATI), "--use-find-emulator", "-j1"]
         if ninja:
-            command.append("--ninja")
+            command.append("--emit-ninja=.")
             command.extend(test_features())
         command.extend(["SHELL=/bin/sh"])
         if target:
@@ -177,7 +177,7 @@ def run_script(source: Path) -> dict:
         directory = Path(temp)
         command = ["sh", str(source), str(KATI)]
         if source.name.startswith("ninja_"):
-            command.extend(["--ninja", "--regen"])
+            command.extend(["--emit-ninja=."])
         command.append("SHELL=/bin/sh")
         status, output = invoke(command, directory)
         if source.name == "ninja_pool.sh":

@@ -93,13 +93,14 @@ bool ObservationRecord::Decode(std::string_view bytes,
   return true;
 }
 bool ObservationRecord::Validate(std::string* accepted,
-                                 bool observe_metadata) const {
+                                 bool observe_metadata,
+                                 ProjectionContexts* contexts) const {
   bool valid = false;
   switch (kind) {
     case ObservationKind::Exists:
     case ObservationKind::FileKind: {
       ObservationRecord current;
-      valid = Refresh(&current) && current.fields == fields;
+      valid = Refresh(&current, contexts) && current.fields == fields;
       if (valid && observe_metadata)
         ObservationLog::Record(current);
       break;
@@ -435,17 +436,28 @@ void CaptureProviderObservation(std::string_view lexical,
         std::string(ordered_search)}});
 }
 
-bool ObservationRecord::Refresh(ObservationRecord* current) const {
+bool ObservationRecord::Refresh(ObservationRecord* current,
+                                ProjectionContexts* contexts) const {
   if (!current || FilesystemEffectsActive())
     return false;
   const uint64_t epoch = FilesystemObservationEpoch();
   *current = *this;
   if (kind == ObservationKind::Exists || kind == ObservationKind::FileKind) {
     if (fields.size() != 4 || fields[1].empty() ||
-        ObservationResolutionContext(fields[0]) != fields[1])
+        fields[0].find('\0') != std::string::npos)
+      return false;
+    std::string local;
+    auto& context = !contexts ? local
+                    : (!fields[0].empty() && fields[0][0] == '/')
+                        ? contexts->absolute
+                        : contexts->relative;
+    if (context.empty())
+      context = ObservationResolutionContext(fields[0]);
+    if (context != fields[1])
       return false;
     struct stat metadata = {};
-    const bool exists = stat(fields[0].c_str(), &metadata) == 0;
+    const bool exists = contexts ? ObserveFileImpl(fields[0], &metadata, false)
+                                 : stat(fields[0].c_str(), &metadata) == 0;
     const int error = exists ? 0 : errno;
     if (error && error != ENOENT && error != ENOTDIR)
       return false;

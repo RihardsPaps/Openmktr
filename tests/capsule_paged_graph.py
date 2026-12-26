@@ -18,7 +18,7 @@ class MaterializedRoot(unittest.TestCase):
 
     def test_real_structural_pages_publish_and_reopen(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.generate(extra=options)
         self.assertGreater(self.count("paged.staged_nodes"), 0)
         self.generate(extra=options)
@@ -35,16 +35,16 @@ class MaterializedRoot(unittest.TestCase):
 
     def test_structural_pages_reopen_with_offset_store(self):
         self.fixture(3)
-        options = ("--capsule_engine=arena", "--capsule_snapshot=offset")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-snapshot=offset")
         self.generate(extra=options)
         self.assertGreater(self.count("paged.staged_nodes"), 0)
         self.generate(extra=options)
         self.assertGreater(self.count("paged.loaded_nodes"), 0)
 
     def test_vpath_resolution_stays_live_for_all_reuse_engines(self):
-        for options, mode in ((("--capsule_engine=arena",), "reuse"),
-                              (("--capsule_engine=legacy",), "reuse"),
-                              (("--resolved_subgraphs=reuse",), None)):
+        for options, mode in ((("--internal-capsule-engine=arena",), "reuse"),
+                              (("--internal-capsule-engine=legacy",), "reuse"),
+                              (("--internal-resolved-subgraphs=reuse",), None)):
             with self.subTest(options=options):
                 self.setUp()
                 (self.root / "src").mkdir()
@@ -64,7 +64,7 @@ class MaterializedRoot(unittest.TestCase):
         ordered = names + [names[1023], names[0]]
         self.write(".PHONY: all\nall: many.cap\nmany.cap: " +
                    " ".join(ordered) + "\n\t@printf '%s' '$+' > $@\n")
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         for _ in range(3):
             self.generate(extra=options)
         self.assertGreaterEqual(self.count("family_paged_edges_consumed"), 1100)
@@ -78,7 +78,7 @@ class MaterializedRoot(unittest.TestCase):
                 # Isolate each engine's persistent store in a fresh directory.
                 self.setUp()
                 original = self.fixture(3)
-                options = (f"--capsule_engine={engine}",)
+                options = (f"--internal-capsule-engine={engine}",)
                 for _ in range(3):
                     self.generate(extra=options)
                 self.assertGreater(self.count("accepted_packets"), 0)

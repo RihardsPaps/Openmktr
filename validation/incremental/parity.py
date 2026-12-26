@@ -154,8 +154,8 @@ def run_case(root, name, case, tools, jobs, seed):
             command = {
                 "make": [tools["make"], *args],
                 "direct": [tools["omktr"], *args],
-                "build": [tools["omktr"], "build", *args],
-                "ninja": [tools["omktr"], "--ninja", "--regen", *args],
+                "build": [tools["omktr"], "--ninja", *args],
+                "ninja": [tools["omktr"], "--emit-ninja=.", *args],
             }[mode]
             steps = [command]
             if mode == "ninja":

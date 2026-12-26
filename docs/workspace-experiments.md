@@ -45,7 +45,7 @@ OMKTR_TEST_RECIPE_RETENTION=1 python tests/workspace.py \
 ## Inspect graph shape
 
 ```sh
-omktr workspace graph --source /path/to/tree -- all
+omktr --workspace graph --source /path/to/tree -- all
 ```
 
 The report counts unique edges including order-only prerequisites. Depth is

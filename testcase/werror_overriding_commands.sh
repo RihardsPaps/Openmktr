@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -34,7 +35,7 @@ foo:
 EOF
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
-  # Make doesn't use find emulator, or support --werror_find_emulator, so write
+  # Make doesn't use find emulator, or support --werror-find-emulator, so write
   # expected output.
   echo 'Makefile:5: warning: overriding commands for target "foo"'
   echo 'Makefile:3: warning: ignoring old commands for target "foo"'
@@ -47,5 +48,5 @@ fi
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   echo 'Makefile:5: *** overriding commands for target "foo", previously defined at Makefile:3'
 else
-  ${mk} --werror_overriding_commands 2>&1 && echo "Clean exit"
+  ${mk} --werror-overriding-commands 2>&1 && echo "Clean exit"
 fi

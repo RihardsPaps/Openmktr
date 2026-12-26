@@ -28,8 +28,8 @@ class VpathKindRegeneration(unittest.TestCase):
             def generate(sequence):
                 stats = root / f"stats-{sequence}.jsonl"
                 result = subprocess.run(
-                    [str(BINARY), "--ninja", "--regen", "-j1",
-                     f"--stats_json={stats}", "all"], cwd=root, text=True,
+                    [str(BINARY), "--emit-ninja=.", "-j1",
+                     f"--stats-json={stats}", "all"], cwd=root, text=True,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout)
                 counters = {}
@@ -68,8 +68,8 @@ class VpathKindRegeneration(unittest.TestCase):
 
             def generate(changed, first=False):
                 stats = root / "stats.jsonl"
-                run(str(BINARY), "--ninja", "--regen", "-j1",
-                    f"--stats_json={stats}", "all")
+                run(str(BINARY), "--emit-ninja=.", "-j1",
+                    f"--stats-json={stats}", "all")
                 counters = {}
                 for line in stats.read_text().splitlines():
                     counters.update(json.loads(line).get("counters", {}))
@@ -133,8 +133,8 @@ class VpathKindRegeneration(unittest.TestCase):
                 return result.stdout
 
             def generate():
-                run(str(BINARY), "--ninja", "--regen", "-j1",
-                    f"--stats_json={stats}", "all")
+                run(str(BINARY), "--emit-ninja=.", "-j1",
+                    f"--stats-json={stats}", "all")
                 counters = {}
                 for line in stats.read_text().splitlines():
                     counters.update(json.loads(line).get("counters", {}))

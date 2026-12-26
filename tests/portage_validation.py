@@ -85,7 +85,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_real_packages_require_fresh_compile_and_tests(self):
         log = ('>>> Source configured.\n>>> Compiling source\n'
-               '/usr/bin/omktr-portage -j4\n>>> Source compiled.\n'
+               '/usr/libexec/openmktr/omktr-portage -j4\n>>> Source compiled.\n'
                '>>> Test phase: package\n>>> Completed testing package\n'
                '>>> Completed installing package\n')
         PORTAGE.verify_real_phases(log, 'package')
@@ -93,8 +93,8 @@ class EvidenceTests(unittest.TestCase):
             PORTAGE.verify_real_phases(log.replace('>>> Test phase:', 'Already tested:'),
                                        'package')
         with self.assertRaisesRegex(RuntimeError, 'compile did not exercise'):
-            PORTAGE.verify_real_phases(log.replace('/usr/bin/omktr-portage -j4', 'make -j4')
-                                       + '/usr/bin/omktr-portage install\n', 'package')
+            PORTAGE.verify_real_phases(log.replace('/usr/libexec/openmktr/omktr-portage -j4', 'make -j4')
+                                       + '/usr/libexec/openmktr/omktr-portage install\n', 'package')
 
     def test_pid_sandbox_mount_failure_has_actionable_diagnostic(self):
         with self.assertRaisesRegex(RuntimeError, 'apparmor=unconfined'):

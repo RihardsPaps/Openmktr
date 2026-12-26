@@ -134,12 +134,13 @@ def patch_ebuild(campaign):
     for version in ('1', '1-r1'):
         (package / f'openmktr-reuse-fixture-{version}.ebuild').write_text(
             ebuild + ('PATCHES=( "${FILESDIR}/value.patch" )\n' if version == '1-r1' else ''))
-    bindir = campaign.work / 'patch-bin'
-    bindir.mkdir()
-    shutil.copyfile(campaign.binary, bindir / 'omktr')
-    shutil.copyfile(Path(__file__).resolve().parents[2] / 'packaging/gentoo/omktr-portage',
-                    bindir / 'omktr-portage')
-    for path in bindir.iterdir():
+    prefix = campaign.work / 'patch-prefix'
+    binary = prefix / 'bin/omktr'
+    adapter = prefix / 'libexec/openmktr/omktr-portage'
+    for path, source in ((binary, campaign.binary),
+                         (adapter, Path(__file__).resolve().parents[2] / 'packaging/gentoo/omktr-portage')):
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(source, path)
         path.chmod(0o755)
     cleanup = []
     config = Path('/etc/portage')
@@ -161,7 +162,7 @@ def patch_ebuild(campaign):
                 label = f'ebuild-patch-{mode}-{version}-{state}'
                 work = Path('/var/tmp/portage/dev-build') / ('openmktr-reuse-fixture-' + version) / 'work'
                 campaign.select(state, 'original')
-                settings = (f'export MAKE="{bindir}/omktr-portage"\n'
+                settings = (f'export MAKE="{adapter}"\n'
                             f'export OMKTR_PORTAGE_MODE="{mode}"\n'
                             f'CC="{campaign.work}/cc"\nCFLAGS="-O2"\nMAKEOPTS="-j4"\n'
                             f'FEATURES="${{FEATURES}} test keepwork keeptemp -ccache {PORTAGE.NAMESPACE_FEATURES}"\n')
@@ -213,7 +214,7 @@ def prepare_cache(campaign, seed, case):
 def build(campaign, root, mode, label, failure=False):
     command = [campaign.binary]
     if mode == 'ninja':
-        command.append('build')
+        command.append('--ninja')
     command.extend(['-j' + str(campaign.args.jobs), 'all'])
     measured = campaign.run(command, label, cwd=root, success=not failure)
     inventory = file_inventory(root)
@@ -297,7 +298,7 @@ def fixtures(campaign):
                                                          (str(twin), '/openmktr-src')])
                     for p in new.rglob('*.o'):
                         p.unlink()
-                    commands = [[campaign.binary, *(['build'] if mode == 'ninja' else []),
+                    commands = [[campaign.binary, *(['--ninja'] if mode == 'ninja' else []),
                                  '-j2', 'all'] for _ in range(2)]
                     processes = [subprocess.Popen(command, cwd=root, env=campaign.env,
                                                   start_new_session=True,

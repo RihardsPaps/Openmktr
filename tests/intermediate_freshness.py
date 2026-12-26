@@ -20,7 +20,7 @@ class IntermediateFreshness(unittest.TestCase):
         for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL"):
             env.pop(name, None)
         result = subprocess.run(
-            [str(BINARY)] + (["build"] if ninja else []) + (["--adopt-current"] if adopt else []) +
+            [str(BINARY)] + (["--ninja"] if ninja else []) + (["--adopt-current"] if adopt else []) +
             ["-r", "-k", f"-j{jobs}", "all"], cwd=root, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
         self.assertEqual(result.returncode != 0, fail, result.stdout)
@@ -36,6 +36,21 @@ class IntermediateFreshness(unittest.TestCase):
         (root / "out/a_brk.c").write_text("current")
         os.utime(root / "a.txt", (1000000000, 1000000000))
         os.utime(root / "out/a_brk.c", (1000000100, 1000000100))
+
+    def test_explicit_target_with_implicit_recipe_survives(self):
+        for ninja in (False, True):
+            with self.subTest(ninja=ninja), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "Makefile").write_text(
+                    "all: a.final b.final\n%.final: %.mid\n\t@cp $< $@\n"
+                    "%.mid: %.in\n\t@cp $< $@\na.mid: | ready\nready:\n\t@touch $@\n")
+                for name in ("a.in", "b.in"):
+                    (root / name).write_text(name)
+                self.build(root, 4, ninja=ninja)
+                self.assertEqual((root / "a.mid").read_text(), "a.in")
+                self.assertFalse((root / "b.mid").exists())
+                for name in ("a", "b"):
+                    self.assertEqual((root / (name + ".final")).read_text(), name + ".in")
 
     def test_only_order_work_runs_until_source_changes(self):
         for jobs in (1, 8):

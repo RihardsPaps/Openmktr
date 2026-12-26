@@ -3,6 +3,7 @@
 """Exercise pinned release trees. Only for the external oracle environment."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -23,9 +24,26 @@ PROJECTS = {
 }
 
 
+# Regressions from default-goal builds. Keep the original cross-mode trials
+# usable with just the two archives they require.
+DEFAULT_GOALS = {
+    "busybox": ["busybox", "**/*.o"],
+    "musl": ["lib/libc.a", "lib/libc.so", "obj/**/*.lo", "obj/crt/**/*.o"],
+    "bzip2": ["libbz2.a", "bzip2", "bzip2recover", "*.o"],
+}
+EXTRA_PINS = [
+    dict(id="bzip2", archive="bzip2-1.0.8.tar.gz",
+         source="https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz",
+         sha256="ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"),
+    dict(id="musl", archive="musl-1.2.5.tar.gz",
+         source="https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+         sha256="a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"),
+]
+
+
 def source(campaign, project, archives):
     pins = json.loads((HERE.parent / "dependency-campaign.json").read_text())
-    pin, = [p for p in pins["components"] if p["id"] == project]
+    pin, = [p for p in pins["components"] + EXTRA_PINS if p["id"] == project]
     archive = archives / pin["archive"]
     if digest(archive) != pin["sha256"]:
         raise ValueError(f"Digest mismatch for {archive.name}")
@@ -99,6 +117,79 @@ def compare(probes):
     return failures
 
 
+def default_goal(campaign, project, pristine):
+    """Run both tools in the same path, including the unqualified omktr command."""
+    parent = campaign.root / project
+    configured = parent / "configured"
+    shutil.copytree(pristine, configured, symlinks=True)
+    reference = ["{make}", f"-j{len(os.sched_getaffinity(0))}"]
+    if project == "busybox":
+        campaign.env["HOST_EXTRACFLAGS"] = "-O0"
+        campaign.run(configured, ["{make}", "allnoconfig"], "configure")
+        config = configured / ".config"
+        settings = config.read_text()
+        for name in ("BUSYBOX", "SHOW_USAGE", "ECHO", "CAT", "WC", "TRUE", "FALSE"):
+            settings = settings.replace(f"# CONFIG_{name} is not set", f"CONFIG_{name}=y")
+        config.write_text(settings)
+        campaign.run(configured, ["{make}", "oldconfig"], "oldconfig")
+    elif project == "musl":
+        campaign.run(configured, ["./configure", "--prefix=/usr", "--disable-wrapper"],
+                     "configure")
+
+    tree = parent / "src"
+    patterns = DEFAULT_GOALS[project]
+    results = {}
+
+    def hashes(stage):
+        snap = snapshot(tree, patterns, require=stage)
+        return {name: item["sha256"] for name, item in snap.items()}
+
+    def edit_version():
+        header = tree / "bzlib_private.h"
+        old = b"1.0.8, 13-Jul-2019"
+        if header.read_bytes().count(old) != 1:
+            raise ValueError("unexpected bzip2 version string")
+        header.write_bytes(header.read_bytes().replace(old, b"1.0.8, edit-visible"))
+
+    for mode, command in (("make", reference), ("plain", ["{omktr}"])):
+        shutil.copytree(configured, tree, symlinks=True)
+        campaign.run(tree, command, mode + "-clean")
+        initial = snapshot(tree, patterns, require=mode)
+        results[mode] = {name: item["sha256"] for name, item in initial.items()}
+        if project == "busybox":
+            if not (tree / "docs/busybox.net/BusyBox.html").stat().st_size:
+                raise ValueError("empty BusyBox documentation")
+            campaign.run(tree, ["./busybox", "echo", "42"], mode + "-probe")
+            if Path(campaign.commands[-1]["log"]).read_text().strip() != "42":
+                raise ValueError("BusyBox echo failed")
+        campaign.run(tree, command, mode + "-repeat")
+        if rebuilt(initial, snapshot(tree, patterns, require=mode)):
+            raise ValueError(f"{mode} rewrote current outputs")
+        if project == "bzip2":
+            stage = parent / (mode + "-install")
+            campaign.run(tree, command + [f"PREFIX={stage}", "install"], mode + "-install")
+            if rebuilt(initial, snapshot(tree, patterns, require=mode)):
+                raise ValueError(f"{mode} recompiled during installation")
+            if digest(stage / "bin/bzip2") != results[mode]["bzip2"]:
+                raise ValueError(f"{mode} installed a different bzip2")
+            if mode == "plain":
+                edit_version()
+                campaign.run(tree, command, "edited")
+                results["edited"] = hashes("edited")
+                if b"edit-visible" not in (tree / "bzip2").read_bytes():
+                    raise ValueError("incremental bzip2 still has the old version")
+        tree.rename(parent / mode)
+    if results["make"] != results["plain"]:
+        raise ValueError("default goal changed the file set or output bytes")
+    if project == "bzip2":
+        shutil.copytree(configured, tree, symlinks=True)
+        edit_version()
+        campaign.run(tree, reference, "clean-edited")
+        if hashes("clean-edited") != results["edited"]:
+            raise ValueError("incremental bzip2 differs from clean edited reference")
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archives", type=Path, required=True)
@@ -106,7 +197,7 @@ def main():
     parser.add_argument("--omktr", type=Path, required=True)
     parser.add_argument("--make", default="gmake")
     parser.add_argument("--cc", default="clang")
-    parser.add_argument("--project", choices=PROJECTS, action="append")
+    parser.add_argument("--project", choices=(*PROJECTS, *DEFAULT_GOALS), action="append")
     parser.add_argument("--timeout", type=float, default=240)
     parser.set_defaults(env=["CFLAGS=-O0 -g0"])
     args = parser.parse_args()
@@ -134,6 +225,19 @@ def main():
             original = inventory(pristine)
             record = dict(pin=pin, jobs={})
             report["projects"][project] = record
+            if project in DEFAULT_GOALS:
+                previous = campaign.env
+                campaign.env = dict(previous, CC=campaign.tools["cc"])
+                try:
+                    record["default"] = default_goal(campaign, project, pristine)
+                except Exception as error:
+                    report["failures"].append(f"{project} default: {error}")
+                finally:
+                    campaign.env = previous
+                    if inventory(pristine) != original:
+                        raise ValueError(f"Modified pristine {project} sources")
+                record["source_verified"] = True
+                continue
             for jobs in (1, 4):
                 directory = campaign.root / project / f"jobs-{jobs}"
                 directory.mkdir()

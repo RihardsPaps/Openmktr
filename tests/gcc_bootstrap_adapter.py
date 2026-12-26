@@ -73,9 +73,9 @@ class GCCBootstrap(unittest.TestCase):
         logs.mkdir(exist_ok=True)
         log = logs / f"{len(self.calls)}.log"
         record = dict(status=0, id=f"mock-{len(self.calls)}", log=str(log))
-        if argv[0] == self.config["candidate"] and "build" in argv:
-            output = next((Path(x.split("=", 1)[1]) for x in argv if x.startswith("--ninja_dir=")),
-                          self.build / ".openmktr")
+        if argv[0] == self.config["candidate"] and "--ninja" in argv:
+            output = next((Path(x.split("=", 1)[1]) for x in argv if x.startswith("--output-dir=")),
+                          self.build / ".openmktr/ninja")
             output.mkdir(parents=True, exist_ok=True)
             (output / "build.ninja").write_text("mock graph for " + argv[-1])
         if argv[-1] == "compare":
@@ -160,14 +160,14 @@ class GCCBootstrap(unittest.TestCase):
         self.assertTrue(all(c[2] == self.state["env"] for c in self.calls))
 
     def test_candidate_verification_cannot_replace_normal_bootstrap_graph(self):
-        normal = self.build / ".openmktr"
-        normal.mkdir()
+        normal = self.build / ".openmktr/ninja"
+        normal.mkdir(parents=True)
         graph = normal / "build.ninja"
         graph.write_text("normal bootstrap graph")
         before = (graph.read_bytes(), graph.stat().st_mtime_ns)
         self.verify()
         self.assertEqual((graph.read_bytes(), graph.stat().st_mtime_ns), before)
-        directories = [next(x.split("=", 1)[1] for x in call[0] if x.startswith("--ninja_dir="))
+        directories = [next(x.split("=", 1)[1] for x in call[0] if x.startswith("--output-dir="))
                        for call in self.calls]
         self.assertEqual(len(set(directories)), 1)
         self.assertTrue(Path(directories[0]).is_relative_to(self.work / "gcc-verifications"))

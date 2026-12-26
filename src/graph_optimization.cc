@@ -646,7 +646,7 @@ std::string PublishHashedGraphObject(const std::string& prefix,
 int WriteIfChanged(int argc, char** argv) {
   if (argc < 3 || strcmp(argv[1], "--") != 0) {
     fprintf(stderr,
-            "usage: omktr write-if-changed OUTPUT -- COMMAND [ARG...]\n");
+            "usage: omktr --write-if-changed OUTPUT -- COMMAND [ARG...]\n");
     return 2;
   }
   const std::string output = argv[0];

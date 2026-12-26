@@ -341,7 +341,7 @@ class CapsuleWorker:
                           execution_status=execution_status)
             return result
         start = time.monotonic()
-        if not arguments or arguments[0] != "--ninja" or any(
+        if not arguments or arguments[0] != "--emit-ninja=." or any(
                 arg.startswith("-C") or arg == "-" for arg in arguments):
             raise ValueError("refresh requires fixed-workspace Ninja conversion")
         # A normal external process sees the last graph-only publication, not

@@ -52,7 +52,7 @@ class PinnedRecipes(unittest.TestCase):
         return header + struct.pack("<Q", len(records)) + index + data
 
     def snapshot_recipe(self):
-        graph = (self.root / ".openmktr/build.ninja").resolve()
+        graph = (self.root / ".openmktr/ninja/build.ninja").resolve()
         outer = self.fields((graph.parent / ".kati_dispatch-build.pinned.ninja").read_bytes())
         records = self.fields(outer[2])
         self.assertEqual(records[0], b"pinned-recipes-v2")
@@ -107,10 +107,10 @@ class PinnedRecipes(unittest.TestCase):
         return result.stdout
 
     def build(self, **kwargs):
-        return self.run_tool("build", "--enable_graph_optimization=pinned_recipes", "-j4", "all", **kwargs)
+        return self.run_tool("--ninja", "--internal-enable-graph-optimization=pinned_recipes", "-j4", "all", **kwargs)
 
     def command(self, graph=None):
-        graph = graph or str((self.root / ".openmktr/build.ninja").resolve().parent /
+        graph = graph or str((self.root / ".openmktr/ninja/build.ninja").resolve().parent /
                              "build.pinned.ninja")
         return subprocess.check_output(["ninja", "-f", graph, "-t", "commands", "output"],
                                        cwd=self.root, text=True)
@@ -145,17 +145,17 @@ class PinnedRecipes(unittest.TestCase):
     def test_adopt_prebuilt_without_normal_inputs_and_recheck_recipe(self):
         output = self.root / "output"
         output.write_text("existing")
-        for flags in ([], ["--enable_graph_optimization=pinned_recipes"]):
+        for flags in ([], ["--internal-enable-graph-optimization=pinned_recipes"]):
             with self.subTest(flags=flags):
                 (self.root / "Makefile").write_text(
                     "all: output\noutput: | input\n\t@printf new > output\n")
-                self.run_tool("build", "--adopt-current", *flags, "all")
+                self.run_tool("--ninja", "--adopt-current", *flags, "all")
                 self.assertEqual(output.read_text(), "existing")
-                raw = self.command(".openmktr/build.ninja")
+                raw = self.command(".openmktr/ninja/build.ninja")
                 self.assertIn("--internal-low-resolution-up-to-date", raw)
                 (self.root / "Makefile").write_text(
                     "all: output\noutput: | input\n\t@printf changed > output\n")
-                self.run_tool("build", "--adopt-current", *flags, "all")
+                self.run_tool("--ninja", "--adopt-current", *flags, "all")
                 self.assertEqual(output.read_text(), "changed")
                 shutil.rmtree(self.root / ".openmktr")
                 output.write_text("existing")
@@ -198,7 +198,7 @@ class PinnedRecipes(unittest.TestCase):
         self.assertEqual((self.root / "output").read_text(), "two")
 
     def test_legacy_graph_keeps_raw_execution(self):
-        self.run_tool("--ninja", "--enable_graph_optimization=pinned_recipes", "all")
+        self.run_tool("--emit-ninja=.", "--internal-enable-graph-optimization=pinned_recipes", "all")
         self.assertNotIn("@omktr-pinned-recipe", self.command("build.ninja"))
         for _ in range(2):
             result = subprocess.run(["ninja", "all"], cwd=self.root, env=self.env,
@@ -209,9 +209,9 @@ class PinnedRecipes(unittest.TestCase):
 
     def test_public_build_graph_supports_raw_execution_without_snapshot(self):
         self.build()
-        self.assertNotIn("@omktr-pinned-recipe", self.command(".openmktr/build.ninja"))
+        self.assertNotIn("@omktr-pinned-recipe", self.command(".openmktr/ninja/build.ninja"))
         (self.root / "output").unlink()
-        result = subprocess.run(["ninja", "-f", ".openmktr/build.ninja", "all"],
+        result = subprocess.run(["ninja", "-f", ".openmktr/ninja/build.ninja", "all"],
                                 cwd=self.root, env=self.env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -219,13 +219,13 @@ class PinnedRecipes(unittest.TestCase):
 
     def test_corrupt_dispatch_bundle_is_repaired_or_rejected(self):
         self.build()
-        graph = (self.root / ".openmktr/build.ninja").resolve()
+        graph = (self.root / ".openmktr/ninja/build.ninja").resolve()
         dispatch = graph.parent / ".kati_dispatch-build.pinned.ninja"
         self.assertTrue(dispatch.is_file())
-        self.assertFalse((self.root / ".openmktr/.kati_dispatch-build.pinned.ninja").exists())
+        self.assertFalse((self.root / ".openmktr/ninja/.kati_dispatch-build.pinned.ninja").exists())
         dispatch.write_bytes(b"broken")
         (self.root / "output").unlink()
-        result = subprocess.run([str(BINARY), "build", "--enable_graph_optimization=pinned_recipes", "all"],
+        result = subprocess.run([str(BINARY), "--ninja", "--internal-enable-graph-optimization=pinned_recipes", "all"],
                                 cwd=self.root, env=self.env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         if result.returncode == 0:
@@ -238,7 +238,7 @@ class PinnedRecipes(unittest.TestCase):
                 "\t@printf started > started; while [ ! -f ready ]; do sleep .01; done\n")
         self.write_makefile("printf old > output")
         (self.root / "Makefile").write_text(self.source + gate)
-        process = subprocess.Popen([str(BINARY), "build", "--enable_graph_optimization=pinned_recipes", "all"],
+        process = subprocess.Popen([str(BINARY), "--ninja", "--internal-enable-graph-optimization=pinned_recipes", "all"],
                                    cwd=self.root, env=self.env, text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.addCleanup(lambda: process.kill() if process.poll() is None else None)
@@ -250,8 +250,8 @@ class PinnedRecipes(unittest.TestCase):
         for value in ("new1", "new2", "new3"):
             self.write_makefile(f"printf {value} > output")
             (self.root / "Makefile").write_text(self.source + gate)
-            self.run_tool("--ninja", "--regen", "--internal-pinned-recipes",
-                          "--ninja_dir=.openmktr", "--enable_graph_optimization=pinned_recipes", "all")
+            self.run_tool("--internal-managed",
+                          "--output-dir=.openmktr/ninja", "--internal-enable-graph-optimization=pinned_recipes", "all")
         (self.root / "ready").touch()
         output = process.communicate(timeout=10)[0]
         self.assertEqual(process.returncode, 0, output)
@@ -291,8 +291,8 @@ class PinnedRecipes(unittest.TestCase):
         self.build()
         self.assertEqual((self.root / "tag-effects").read_text(), "x")
         saved = self.root / "saved.ninja"
-        shutil.copy2(self.root / ".openmktr/build.ninja", saved)
-        old_generation = (self.root / ".openmktr/build.ninja").resolve().parent
+        shutil.copy2(self.root / ".openmktr/ninja/build.ninja", saved)
+        old_generation = (self.root / ".openmktr/ninja/build.ninja").resolve().parent
         for index in range(3):
             self.write_makefile(f"printf new{index} > output")
             self.build()

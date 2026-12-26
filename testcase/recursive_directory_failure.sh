@@ -16,7 +16,7 @@ child-dir:
 	@false
 EOF
 
-(cd "$tmp" && "$kati" --ninja --regen -f Makefile all >/dev/null 2>&1)
+(cd "$tmp" && "$kati" --emit-ninja=. -f Makefile all >/dev/null 2>&1)
 if (cd "$tmp" && ./ninja.sh -j2 all >/dev/null 2>&1); then
   echo "directory recipe failure was swallowed" >&2
   exit 1

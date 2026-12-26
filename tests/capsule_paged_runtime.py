@@ -13,7 +13,7 @@ from graph_capsules import CapsuleFixture
 class PagedRuntime(CapsuleFixture, unittest.TestCase):
     def test_capture_and_reload(self):
         self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.generate(extra=options, execute=False)
         self.assertGreater(self.count("paged.staged_nodes"), 0)
         self.run_command(["ninja", "-j1"])
@@ -22,7 +22,7 @@ class PagedRuntime(CapsuleFixture, unittest.TestCase):
 
     def test_foreign_checksummed_page_refuses_reuse(self):
         self.fixture(3)
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.generate(extra=options, execute=False)
         self.assertGreater(self.count("paged.staged_nodes"), 0)
 
@@ -62,7 +62,7 @@ class PagedRuntime(CapsuleFixture, unittest.TestCase):
     def test_paged_publication_refusal_preserves_legacy_store(self):
         self.fixture(3)
         (self.root / ".kati_capsules.chunk-paged-manifest").mkdir()
-        options = ("--capsule_engine=arena",)
+        options = ("--internal-capsule-engine=arena",)
         self.generate(extra=options, execute=False)
         self.assertGreater(self.count("paged.publish_refused"), 0)
         self.run_command(["ninja", "-j1"])
@@ -77,7 +77,7 @@ class PagedRuntime(CapsuleFixture, unittest.TestCase):
         self.write(".SUFFIXES:\n.PHONY: all\nall: a.o b.o\n"
                    "%.o: %.x\n\t@printf x > $@\n"
                    "%.o: %.c\n\t@printf c > $@\n")
-        options = ("--capsule_engine=arena", "--capsule_validation=scan")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-validation=scan")
         for _ in range(3):
             self.generate(extra=options, execute=False)
             self.run_command(["ninja", "-j1"])
@@ -92,7 +92,7 @@ class PagedRuntime(CapsuleFixture, unittest.TestCase):
 
     def test_edit_reuses_unaffected_packets_and_rebuilds_only_changed_output(self):
         text = self.fixture(3)
-        options = ("--capsule_engine=arena", "--capsule_recipe_identity=full")
+        options = ("--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full")
         for _ in range(2):
             self.generate(extra=options, execute=False)
             self.run_command(["ninja", "-j1"])

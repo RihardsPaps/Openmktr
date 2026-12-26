@@ -6,6 +6,7 @@ SPDX-License-Identifier: MPL-2.0
 """
 
 import hashlib
+import io
 import importlib.util
 from pathlib import Path
 import os
@@ -94,8 +95,8 @@ class ReleasePackagingTest(unittest.TestCase):
             binary = archive.getmember(f'openmktr-{VERSION}/bin/omktr')
             self.assertEqual(binary.mode, 0o755)
             self.assertEqual(archive.extractfile(binary).read(), elf_binary())
-            helper = archive.getmember(f'openmktr-{VERSION}/bin/omktr-workspace')
-            self.assertEqual(helper.mode, 0o755)
+            helper = archive.getmember(f'openmktr-{VERSION}/libexec/openmktr/workspace.py')
+            self.assertEqual(helper.mode, 0o644)
             self.assertEqual(archive.extractfile(helper).read(),
                              (self.root / 'tools/omktr_workspace.py').read_bytes())
             readme = archive.extractfile(f'openmktr-{VERSION}/README.txt').read().decode()
@@ -132,9 +133,13 @@ class ReleasePackagingTest(unittest.TestCase):
         prefix = self.root / 'local prefix'
         command = ['sh', source / 'install.sh', prefix]
         subprocess.run(command, check=True, capture_output=True)
-        for tool in ('omktr', 'omktr-workspace', 'omktr-compare'):
-            self.assertTrue((prefix / 'bin' / tool).stat().st_mode & 0o111)
+        self.assertEqual(list((prefix / 'bin').iterdir()), [prefix / 'bin/omktr'])
+        self.assertTrue((prefix / 'bin/omktr').stat().st_mode & 0o111)
+        for helper in ('workspace.py', 'compare.py'):
+            self.assertTrue((prefix / 'libexec/openmktr' / helper).is_file())
         self.assertTrue((prefix / 'share/openmktr/NOTICE').is_file())
+        self.assertFalse(os.path.lexists(prefix / "bin/omktr-make"))
+        self.assertFalse((prefix / "bin/make").exists())
         (prefix / 'bin/omktr').write_text('existing command')
         self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
         self.assertEqual((prefix / 'bin/omktr').read_text(), 'existing command')
@@ -179,8 +184,9 @@ class ReleasePackagingTest(unittest.TestCase):
                  'install_version.py': (package / 'install_version.py').read_bytes(),
                  'LICENSE': b'test', 'NOTICE': b'test',
                  'README.txt': f'Openmktr {version} for Linux\n'.encode()}
-        for executable in ('omktr', 'omktr-compare', 'omktr-workspace'):
-            files['bin/' + executable] = f'{version}-{executable}'.encode()
+        files['bin/omktr'] = f'{version}-omktr'.encode()
+        for helper in ('workspace.py', 'compare.py'):
+            files['libexec/openmktr/' + helper] = version.encode()
         RELEASE.write_archive(archive, version, files)
         with tarfile.open(archive) as bundle:
             bundle.extractall(self.output, filter='data')
@@ -199,8 +205,9 @@ class ReleasePackagingTest(unittest.TestCase):
         run(new, '--versioned')
         run(old, '--remove', 'v1.0.1', success=False)
         run(old, '--switch', 'v1.0.0')
-        for exe in ('omktr', 'omktr-compare', 'omktr-workspace'):
-            self.assertEqual((prefix / 'bin' / exe).read_text(), f'v1.0.0-{exe}')
+        self.assertEqual(list((prefix / 'bin').iterdir()), [prefix / 'bin/omktr'])
+        self.assertEqual((prefix / 'bin/omktr').read_text(), 'v1.0.0-omktr')
+        self.assertFalse(os.path.lexists(prefix / "bin/omktr-make"))
         self.assertTrue((prefix / 'share/openmktr/NOTICE').exists())
         stray = prefix / 'lib/openmktr/v1.0.1/unknown'
         stray.write_text('unmanaged data')
@@ -227,7 +234,7 @@ class ReleasePackagingTest(unittest.TestCase):
             installer.manage(prefix, new, 'versioned', None)
         self.assertEqual((prefix / 'bin/omktr').read_text(), 'v1.0.0-omktr')
         installer.manage(prefix, new, 'switch', 'v1.0.1')
-        (prefix / 'lib/openmktr/v1.0.0/bin/omktr-compare').unlink()
+        (prefix / 'lib/openmktr/v1.0.0/libexec/openmktr/compare.py').unlink()
         with self.assertRaisesRegex(ValueError, 'inventory'):
             installer.manage(prefix, old, 'switch', 'v1.0.0')
         self.assertEqual((prefix / 'bin/omktr').read_text(), 'v1.0.1-omktr')
@@ -247,8 +254,37 @@ class ReleasePackagingTest(unittest.TestCase):
             root = f'openmktr-{VERSION}'
             self.assertEqual(archive.extractfile(f'{root}/bin/omktr').read(), data)
             self.assertIn(b'statically linked', archive.extractfile(f'{root}/README.txt').read())
-            for file in ('install.sh', 'LICENSES/musl-COPYRIGHT.txt', 'bin/omktr-compare'):
+            for file in ('install.sh', 'LICENSES/musl-COPYRIGHT.txt', 'libexec/openmktr/compare.py'):
                 self.assertTrue(archive.getmember(f'{root}/{file}').isfile())
+
+    def test_debian_package(self):
+        portable = self.root / "static"
+        data = bytearray(elf_binary(b''))
+        struct.pack_into('<I', data, 64, 1)
+        portable.write_bytes(data)
+        RELEASE.package(VERSION, REVISION, 'owner/repo', self.output, portable)
+        path = self.output / 'openmktr_0.1.0_amd64.deb'
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertIn(f"{digest}  {path.name}", (self.output / 'SHA256SUMS').read_text())
+        with path.open('rb') as stream:
+            self.assertEqual(stream.read(8), b'!<arch>\n')
+            def read(name):
+                header = stream.read(60)
+                self.assertEqual(header[:16].strip().decode(), name)
+                length = int(header[48:58])
+                payload = stream.read(length)
+                if length % 2:
+                    self.assertEqual(stream.read(1), b'\n')
+                return payload
+            self.assertEqual(read('debian-binary'), b'2.0\n')
+            with tarfile.open(fileobj=io.BytesIO(read('control.tar.gz'))) as bundle:
+                self.assertIn(b'Architecture: amd64', bundle.extractfile('./control').read())
+            with tarfile.open(fileobj=io.BytesIO(read('data.tar.gz'))) as bundle:
+                self.assertEqual(bundle.extractfile('./usr/bin/omktr').read(), data)
+                self.assertNotIn('./usr/bin/omktr-make', bundle.getnames())
+                self.assertIn('./usr/share/doc/openmktr/copyright', bundle.getnames())
+                self.assertNotIn('./usr/bin/make', bundle.getnames())
+            self.assertFalse(stream.read())
 
     def test_reject_mismatched_license(self):
         self.write_source(corrupt_license=True)
@@ -265,7 +301,7 @@ class ReleasePackagingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'musl loader'):
             self.package()
 
-    def test_arm_trial_does_not_enable_publication(self):
+    def test_native_arm_packages_require_matching_elf(self):
         arm = bytearray(elf_binary(b'/lib/ld-musl-aarch64.so.1\0'))
         struct.pack_into('<H', arm, 18, 183)
         self.assertEqual(RELEASE.musl_interpreter(arm, architecture='aarch64'),
@@ -275,8 +311,18 @@ class ReleasePackagingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'program header'):
             RELEASE.musl_interpreter(arm[:100], architecture='aarch64')
         with patch.object(RELEASE.platform, 'machine', return_value='aarch64'):
-            with self.assertRaisesRegex(ValueError, 'x86_64'):
+            with self.assertRaisesRegex(ValueError, 'aarch64'):
                 self.package()
+            (self.root / 'omktr').write_bytes(arm)
+            self.dependencies = '/lib/ld-musl-aarch64.so.1'
+            self.package()
+            self.assertTrue((self.output / f'openmktr-{VERSION}-linux-aarch64-musl.tar.gz').exists())
+            static = bytearray(arm[:120])
+            struct.pack_into('<I', static, 64, 1)
+            portable = self.root / 'omktr-static'
+            portable.write_bytes(static)
+            RELEASE.package(VERSION, REVISION, 'owner/repo', self.output, portable)
+            self.assertTrue((self.output / 'openmktr_0.1.0_arm64.deb').exists())
 
     def test_reject_gnu_runtime(self):
         self.dependencies += 'libgcc_s.so.1\n'

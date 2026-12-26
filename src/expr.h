@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Follow live global bindings in target appends and reject stale identities.
+// Expose literal eval calls for non-executing compatibility inspection.
 // Return a mutation token for borrowed simple-variable text.
 // Expose immediate, read-only access to the final argument of a built-in.
 // Distinguish empty definitions from expressions that expand to nothing.
@@ -83,12 +85,16 @@ class Value : public Evaluable, public SessionAllocated<Value> {
     return *scratch;
   }
 
+  // A target-specific append can refer to a global replaced by a recipe.
+  // Never expose an older structural proof after such a replacement.
+  virtual bool IdentityCurrent() const { return true; }
   std::string_view IncrementalIdentity() const;
   // Borrow only an identity already produced by an ordinary proof; do not
   // materialize evaluator-owned AST bytes for an optional memo lookup.
   std::string_view ExistingIncrementalIdentity() const {
-    return incremental_identity_ ? std::string_view(*incremental_identity_)
-                                 : std::string_view{};
+    return incremental_identity_ && IdentityCurrent()
+               ? std::string_view(*incremental_identity_)
+               : std::string_view{};
   }
   // Opt in only when construction is complete and no live Var object is
   // embedded in the structural identity. Symbolic references remain reads.
@@ -113,6 +119,8 @@ class Value : public Evaluable, public SessionAllocated<Value> {
   virtual ~Value();
   // Recursive += joins unexpanded definitions without evaluating either side.
   virtual bool IsEmptyDefinition() const { return false; }
+  // A structural check only. Do not expand user variables during inspection.
+  virtual bool ContainsEval() const { return false; }
   virtual bool IsLiteral() const { return false; }
   // Only safe after IsLiteral() returns true.
   virtual std::string_view GetLiteralValueUnsafe() const { return ""; }

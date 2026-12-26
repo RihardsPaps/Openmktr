@@ -1,5 +1,6 @@
 #!/bin/sh
 # FORK MODIFICATION NOTICE (2026)
+# Use the unified Openmktr command and option names.
 # Changed by the Openmktr fork, maintained by Rihards Paps and
 # Haralds Paps. Adapted regression fixtures for fork behavior and GNU-free testing.
 # Upstream material retains its Apache-2.0 terms. Fork modifications are
@@ -49,12 +50,12 @@ if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   echo 'Makefile:9: warning: target "out/bad.baz" has no commands. Should "out/bad.bar" be using .KATI_IMPLICIT_OUTPUTS?'
   echo 'END'
 else
-  ${mk} --werror_phony_looks_real --writable=out/ --werror_writable --warn_real_no_cmds 2>&1
+  ${mk} --werror-phony-looks-real --writable=out/ --werror-writable --warn-real-no-cmds 2>&1
 fi
 
 if echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
   # Make doesn't support these warnings, so write the expected output.
   echo 'Makefile:9: *** target "out/bad.baz" has no commands. Should "out/bad.bar" be using .KATI_IMPLICIT_OUTPUTS?'
 else
-  ${mk} --werror_phony_looks_real --writable=out/ --werror_writable --werror_real_no_cmds 2>&1
+  ${mk} --werror-phony-looks-real --writable=out/ --werror-writable --werror-real-no-cmds 2>&1
 fi

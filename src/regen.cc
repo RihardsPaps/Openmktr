@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Avoid ordinary first-generation noise on the command line.
 // Store validation records in blocks and prefetch independent literal globs.
 // Refresh only the verified stamp and transfer shell output to ordered replay.
 // Keep small stamp probes on ordinary validation without monitor IPC.
@@ -622,19 +623,19 @@ class StampChecker {
 
   bool IsMissingOutputs() {
     if (!Exists(GetNinjaFilename())) {
-      if (!g_flags.import_root)
+      if (!g_flags.import_root && (g_flags.regen_debug || g_flags.explain))
         fprintf(stderr, "%s is missing, regenerating...\n",
                 GetNinjaFilename().c_str());
       return true;
     }
     if (!Exists(GetNinjaShellScriptFilename())) {
-      if (!g_flags.import_root)
+      if (!g_flags.import_root && (g_flags.regen_debug || g_flags.explain))
         fprintf(stderr, "%s is missing, regenerating...\n",
                 GetNinjaShellScriptFilename().c_str());
       return true;
     }
     if (!Exists(GetEnvScriptFilename())) {
-      if (!g_flags.import_root)
+      if (!g_flags.import_root && (g_flags.regen_debug || g_flags.explain))
         fprintf(stderr, "%s is missing, regenerating...\n",
                 GetEnvScriptFilename().c_str());
       return true;

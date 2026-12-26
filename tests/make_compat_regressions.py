@@ -59,7 +59,7 @@ class MakeCompatibilityRegressions(unittest.TestCase):
                     environment = dict(os.environ)
                     environment.pop("MAKEFLAGS", None)
                     environment.pop("MFLAGS", None)
-                    command = [str(KATI)] + (["build"] if ninja else []) + ["all"]
+                    command = [str(KATI)] + (["--ninja"] if ninja else []) + ["all"]
                     status, output = run(command, directory, environment)
                     self.assertEqual(status, 0, output)
                     self.assertEqual((directory / "result").read_text(),
@@ -85,7 +85,7 @@ class MakeCompatibilityRegressions(unittest.TestCase):
                 environment = dict(os.environ)
                 environment.pop("MAKEFLAGS", None)
                 environment.pop("MFLAGS", None)
-                command = [str(KATI)] + (["build"] if ninja else []) + ["all"]
+                command = [str(KATI)] + (["--ninja"] if ninja else []) + ["all"]
                 status, output = run(command, directory, environment)
                 self.assertEqual(status, 0, output)
                 self.assertEqual((directory / "doc/bfd.info").read_text(), "released\n")
@@ -111,7 +111,7 @@ class MakeCompatibilityRegressions(unittest.TestCase):
             environment.pop("MAKEFLAGS", None)
             environment.pop("MFLAGS", None)
 
-            status, output = run([str(KATI), "--ninja", "-j1", "all"],
+            status, output = run([str(KATI), "--emit-ninja=.", "-j1", "all"],
                                  directory, environment)
             self.assertEqual(status, 0, output)
 
@@ -129,7 +129,7 @@ class MakeCompatibilityRegressions(unittest.TestCase):
             self.assertTrue((directory / "item").is_symlink())
             # Regeneration must retain the provider identity of the link
             # created by the previous graph, including its unlink guard.
-            status, output = run([str(KATI), "--ninja", "-j1", "all"],
+            status, output = run([str(KATI), "--emit-ninja=.", "-j1", "all"],
                                  directory, environment)
             self.assertEqual(status, 0, output)
             prerequisite.write_text("changed\n")
@@ -158,7 +158,7 @@ class MakeCompatibilityRegressions(unittest.TestCase):
             for remove_source in (False, True):
                 if remove_source:
                     source.unlink()
-                status, output = run([str(KATI), "--ninja", "all"],
+                status, output = run([str(KATI), "--emit-ninja=.", "all"],
                                      directory, environment)
                 self.assertEqual(status, 0, output)
                 status, output = run(["sh", "ninja.sh"], directory, environment)
@@ -228,7 +228,7 @@ class MakeCompatibilityRegressions(unittest.TestCase):
                                "-" if case.get("stdin") else "Makefile"]
                     command += case.get("args", ["all"])
                     if case.get("ninja"):
-                        command.insert(1, "--ninja")
+                        command.insert(1, "--emit-ninja=.")
                     status, output = run(
                         command, directory, case_env,
                         case["text"] if case.get("stdin") else None,

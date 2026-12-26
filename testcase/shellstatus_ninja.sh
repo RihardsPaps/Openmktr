@@ -24,7 +24,7 @@ EOF
 [ "$(cat "$tmp/failure")" = 1 ] || exit 1
 
 rm -f "$tmp/success" "$tmp/failure"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 >/dev/null)
 [ "$(cat "$tmp/success")" = success0 ] || exit 1
 [ "$(cat "$tmp/failure")" = 1 ]

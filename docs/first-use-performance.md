@@ -1,6 +1,9 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # Performance after the first-use fixes
 
+This report preserves the commands used for the original measurements.
+For new builds, see the [current command guide](build-tools.md).
+
 26 December 2026 · Linux x86-64 · Baseline `38420d8` · [First-use verification](first-use-verification.md)
 
 Two regressions surfaced during measurement. The required-input check spent

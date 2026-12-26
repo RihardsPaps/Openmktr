@@ -68,10 +68,10 @@ if [ -e ninja.sh ]; then
   fi
 fi
 
-# Test with --default_pool set
+# Test with --default-pool set
 args=
 if ! echo "${mk}" | grep -Eqv '(ckati|omktr)'; then
-  args=--default_pool=default_pool
+  args=--default-pool=default_pool
 fi
 
 ${mk} ${args} 2>${log}

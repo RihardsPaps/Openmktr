@@ -21,7 +21,7 @@ fi
 grep -F 'load: dynamic make extensions are unsupported by parallel Kati' \
   "$tmp/out" >/dev/null
 
-if (cd "$tmp" && "$mk" --ninja --regen -f Makefile >out-ninja 2>&1); then
+if (cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >out-ninja 2>&1); then
   exit 1
 fi
 grep -F 'load: dynamic make extensions are unsupported by parallel Kati' \

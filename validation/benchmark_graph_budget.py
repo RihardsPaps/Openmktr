@@ -126,7 +126,7 @@ def main():
                     try:
                         if scenario == "source":
                             os.utime(changed_source, None)
-                        phase = execute([str(tools[variant]), "build", "-j" + str(jobs),
+                        phase = execute([str(tools[variant]), "--ninja", "-j" + str(jobs),
                                          *common(project), "all"], build, build / (scenario + ".log"),
                                         project + " j" + str(jobs) + " " + variant + " " + scenario)
                     finally:

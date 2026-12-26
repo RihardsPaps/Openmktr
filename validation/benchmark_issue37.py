@@ -126,7 +126,7 @@ def main():
                 generation = None
                 if mode == "ninja":
                     generation = run(build, build / "generate.log",
-                                     [str(tool), "--ninja", f"-j{jobs}",
+                                     [str(tool), "--emit-ninja=.", f"-j{jobs}",
                                       *common, "all"])
                     command = ["sh", "./ninja.sh", f"-j{jobs}"]
                 else:

@@ -83,7 +83,7 @@ Ninja run. A native supervisor owns the lease, jobserver FIFO and load state,
 forwards cancellation, reaps Ninja and then removes its resources. FIFO creation
 and token seeding require no external shell utilities. A checksummed launch plan
 stores literal exports, unsets and Ninja options in the same published bundle;
-the supervisor validates it before applying the environment. `omktr build`
+the supervisor validates it before applying the environment. `omktr --ninja`
 launches this plan directly, while `ninja.sh` is a short native-launch entry point.
 Collection checks
 exclusive leases, retains the current and preceding
@@ -112,7 +112,7 @@ intermediate-state proofs; they do not depend on a collected bundle directory.
 Shared objects are retained for saved graphs and raw Ninja consumers. Remove them
 only with their owning disposable workspace when all readers have stopped;
 automatic bundle collection intentionally does not guess which saved graphs
-still reference objects. Normal `omktr build` validates and regenerates stale
+still reference objects. Normal `omktr --ninja` validates and regenerates stale
 formats, including runtime-recipe schema v7. Old standalone generated graphs
 should be regenerated when updating the executable.
 
@@ -135,22 +135,22 @@ path. It never replays a persistent mutable evaluator or a complete resolved gra
 Budgets are 16 MiB stored, 64 MiB validation/recording work, 8,192 cache entries,
 and 1 MiB/8,192 observations per query. Oversized identities, invalid records,
 publication failures and budget exhaustion fall back to uncached resolution.
-`--disable_graph_optimization=resolution` provides an ablation; `off` disables it.
+`--internal-disable-graph-optimization=resolution` provides an ablation; `off` disables it.
 Default enables it independently of evaluation memoization.
 
 ## Diagnostics
 
-`--stats_json FILE` appends schema-1 JSON Lines with process identity, monotonic
+`--stats-json FILE` appends schema-1 JSON Lines with process identity, monotonic
 phase durations, peak individual-process RSS, counters and accumulated statistics.
 No raw recipes or environment values are included. Phases can overlap and must
 not be added into a wall-time total. The build supervisor and generation child
 report separately. Missing records on fatal exits never count as success.
-Existing `--kati_stats` diagnostics remain available, including resolution hits
-and misses. `--stat_logs=off` suppresses text statistics while `--stats_json`
+Existing `--kati-stats` diagnostics remain available, including resolution hits
+and misses. `--stat-logs=off` suppresses text statistics while `--stats-json`
 continues collecting phases, counters and accumulated statistics. Use
-`--stat_logs=on` to request text explicitly. The explicit text preference wins
-over `--stats_json` and `--kati_stats` in either argument order; repeated
-`--stat_logs` settings use the last value. Without an explicit preference, both
+`--stat-logs=on` to request text explicitly. The explicit text preference wins
+over `--stats-json` and `--kati-stats` in either argument order; repeated
+`--stat-logs` settings use the last value. Without an explicit preference, both
 legacy options retain their existing text output. The new control applies only
 to the current invocation, is not propagated to recursive Make commands, and
 does not change the persisted graph argument identity.

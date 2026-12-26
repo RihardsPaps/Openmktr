@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "fileutil.h"
 #include "observation.h"
 
 // Persistent pure implicit-chain feasibility results. Graph construction,
@@ -21,6 +22,9 @@ class ResolutionCache {
     bool result;
     std::vector<ObservationRecord> observations;
   };
+  uint64_t epoch_ = 0;
+  FileObservationCache files_;
+  ProjectionContexts contexts_;
   std::string identity_, path_;
   std::map<std::string, Entry> entries_;
   size_t bytes_ = 0, work_ = 0;

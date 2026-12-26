@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Follow live global bindings in target appends and reject stale identities.
+// Check parsed recipe functions without evaluating their arguments.
 // Preserve carriage returns and backslash-newline pairs in argv values.
 // Allow immediate consumers to read literal text directly.
 // Borrow simple references once recording stops and report their revision.
@@ -43,6 +45,7 @@
 // +build ignore
 
 #include "expr.h"
+#include <algorithm>
 #include "fileutil.h"
 #include "graph_optimization.h"
 #include "incremental_eval.h"
@@ -72,6 +75,8 @@ Value::Value(const Loc& loc) : Evaluable(loc) {}
 Value::~Value() {}
 
 std::string_view Value::IncrementalIdentity() const {
+  if (incremental_identity_ && !IdentityCurrent())
+    return {};
   if (!incremental_identity_) {
     auto identity = std::make_unique<std::string>();
     if (!AppendIncrementalIdentity(identity.get()) || identity->empty())
@@ -158,6 +163,10 @@ bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text) {
 class ValueList : public Value {
  public:
   bool IsEmptyDefinition() const override { return vals_.empty(); }
+  bool ContainsEval() const override {
+    return !VisitLeaves(
+        [](const Value* child) { return !child->ContainsEval(); });
+  }
   bool SupportsFingerprintMemoization() const override {
     return VisitLeaves([](const Value* child) {
       return child->SupportsFingerprintMemoization();
@@ -474,6 +483,12 @@ class Func : public Value {
 
   void AddArg(Value* v) { args_.push_back(v); }
 
+  bool ContainsEval() const override {
+    return !strcmp(name(), "eval") ||
+           std::any_of(args_.begin(), args_.end(), [](const Value* arg) {
+             return arg && arg->ContainsEval();
+           });
+  }
   const char* name() const { return fi_->name; }
   int arity() const { return fi_->arity; }
   int min_arity() const { return fi_->min_arity; }

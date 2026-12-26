@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share one automatic jobs and cache policy across builds.
+// Track Make invocation, scheduling and compatibility inspection options.
 // Track deliberate adoption of existing Ninja outputs.
 // Track optional build timing independently of graph identity.
 // Control developer reports, completeness policy and command tracking.
@@ -78,7 +80,6 @@ struct Flags {
   enum class OutputSync { kTarget, kLine, kNone, kRecurse };
 
   bool detect_android_echo;
-  bool detect_depfiles;
   bool dump_kati_stamp;
   const char* dump_include_graph;
   const char* dump_variable_assignment_trace;
@@ -113,7 +114,17 @@ struct Flags {
   bool recursive_compdb = false;
   bool response_files = false;
   bool trace_commands = false;
-  bool track_commands = false;
+  bool no_cache = false;
+  bool cache_info = false;
+  bool cache_clear = false;
+  int managed_arg = 0;
+  bool automatic_jobs = false;
+  bool check_compat = false;
+  bool build_request = false;
+  bool shuffle_reverse = false;
+  std::string shuffle;
+  unsigned shuffle_seed = 0;
+  bool ShuffleEnabled() const { return !shuffle.empty() && shuffle != "none"; }
   int minimum_coverage = 0;
   bool strict_coverage = false;
   bool fresh_scan = false;
@@ -197,6 +208,11 @@ struct Flags {
   int num_jobs;
   bool num_jobs_specified = false;
   std::string ninja_jobserver_fifo;
+  std::string jobserver_auth;
+  bool pipe_jobserver = false;
+  bool jobserver_style_specified = false;
+  int jobserver_read = -1;
+  int jobserver_write = -1;
   double load_limit = -1;
   bool load_limit_set = false;
   int make_level = 0;

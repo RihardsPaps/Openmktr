@@ -22,11 +22,11 @@ with tempfile.TemporaryDirectory(prefix="aggregate-10k-") as name:
     def generate(label, targets=("all",)):
         stats = root / (label + ".jsonl")
         os.utime(root / "output", (1, 1))
-        subprocess.run([str(binary), "--ninja", "-j1", "--graph_capsules=reuse",
-                        "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                        "--capsule_validation=scan", "--capsule_refresh=restart",
-                        "--capsule_admission=forced",
-                        f"--stats_json={stats}", *targets], cwd=root, env=env, check=True)
+        subprocess.run([str(binary), "--emit-ninja=.", "-j1", "--internal-graph-capsules=reuse",
+                        "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                        "--internal-capsule-validation=scan", "--internal-capsule-refresh=restart",
+                        "--internal-capsule-admission=forced",
+                        f"--stats-json={stats}", *targets], cwd=root, env=env, check=True)
         subprocess.run(["ninja", "-j1", *targets], cwd=root, env=env, check=True)
         result = {}
         for line in stats.read_text().splitlines():
@@ -112,9 +112,9 @@ with tempfile.TemporaryDirectory(prefix="aggregate-10k-") as name:
 
     # A later independent goal must not inherit the aggregate's ownership.
     stats = root / "later-root.jsonl"
-    subprocess.run([str(binary), "--ninja", "-j1", "--graph_capsules=reuse",
-                    "--capsule_engine=arena", "--capsule_recipe_identity=full",
-                    f"--stats_json={stats}", "late-output"],
+    subprocess.run([str(binary), "--emit-ninja=.", "-j1", "--internal-graph-capsules=reuse",
+                    "--internal-capsule-engine=arena", "--internal-capsule-recipe-identity=full",
+                    f"--stats-json={stats}", "late-output"],
                    cwd=root, env=env, check=True)
     later = {}
     for line in stats.read_text().splitlines():

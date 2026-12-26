@@ -21,6 +21,6 @@ EOF
 [ "$(cat "$tmp/result")" = "libfoo.a -global -lm" ]
 
 rm -f "$tmp/result"
-(cd "$tmp" && "$kati" --ninja --regen -f Makefile all >/dev/null 2>&1)
+(cd "$tmp" && "$kati" --emit-ninja=. -f Makefile all >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 all >/dev/null)
 [ "$(cat "$tmp/result")" = "libfoo.a -global -lm" ]

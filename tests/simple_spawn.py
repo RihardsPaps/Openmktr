@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,13 +24,13 @@ class SimpleSpawn(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def build(self, source, *args, **env):
+    def build(self, source, *args, clean_env=False, **env):
         (self.root / "Makefile").write_text(source)
         stats = self.root / "stats"
         stats.unlink(missing_ok=True)
-        environment = {**os.environ, "PWD": str(self.root), **env}
+        environment = env if clean_env else {**os.environ, "PWD": str(self.root), **env}
         result = subprocess.run(
-            [BINARY, *args, "-j4", f"--stats_json={stats}", "all"], cwd=self.root,
+            [BINARY, *args, "-j4", f"--stats-json={stats}", "all"], cwd=self.root,
             env=environment, text=True, capture_output=True, timeout=20)
         self.stderr = result.stderr
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -49,6 +50,34 @@ class SimpleSpawn(unittest.TestCase):
             self.assertEqual(count, expected)
             self.assertEqual((self.root / "args").read_text().splitlines(),
                              ["cr", "lib.a", "main.o"])
+
+    def test_direct_compile_with_inferred_dependencies(self):
+        header = self.root / "input.h"
+        header.write_text("#define VALUE 1\n")
+        (self.root / "main.c").write_text('#include "input.h"\nint n = VALUE;\n')
+        source = "all: main.o\nmain.o: main.c\n\t@clang -c $< -o $@\n"
+        self.assertEqual(self.build(source), 1)
+        obj = self.root / "main.o"
+        first = obj.read_bytes()
+        self.assertEqual(self.build(source), 0)
+        header.write_text("#define VALUE 1234\n")
+        self.assertEqual(self.build(source), 1)
+        self.assertNotEqual(obj.read_bytes(), first)
+
+    def test_versioned_driver_literal_and_shell_arguments(self):
+        driver = self.root / "clang++-19.1"
+        driver.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > args\n')
+        driver.chmod(0o755)
+        for arg, expected, direct in (
+                ("'$$VALUE *' '' 'dep file'", ["$VALUE *", "", "dep file"], 1),
+                ('"$$VALUE"', ["expanded"], 0),
+                ("'pre'fix", ["prefix"], 0),
+                ("'literal' && :", ["literal"], 0)):
+            with self.subTest(arg=arg):
+                count = self.build("all:\n\t@clang++-19.1 " + arg + "\n",
+                                   PATH=str(self.root), VALUE="expanded")
+                self.assertEqual(count, direct)
+                self.assertEqual((self.root / "args").read_text().splitlines(), expected)
 
     def test_literal_failure_default(self):
         probe = self.root / "pkg-config"
@@ -87,6 +116,25 @@ class SimpleSpawn(unittest.TestCase):
         self.assertEqual(self.launches, 1)
         self.build(".ONESHELL:\nall:\n\t@# line one\n\techo retained > file\n")
         self.assertEqual((self.root / "file").read_text(), "retained\n")
+
+    def test_literal_exports_after_noops_and_scoped_recipes(self):
+        probe = self.root / "probe"
+        probe.write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$1" "$NAME" '
+                         '"$REMOVED" >> seen\n')
+        probe.chmod(0o755)
+        count = self.build(
+            "export NAME := initial\nunexport REMOVED\n"
+            "all: changed\nwarm:\n\t@:\n\t@:\n"
+            "first: warm\n\t@./probe $@\n"
+            "scoped: private export NAME := local\n"
+            "scoped: first\n\t@./probe $@\n"
+            "again: scoped\n\t@./probe $@\n"
+            "changed: again\n\t@$(eval export NAME := final)./probe $@\n",
+            REMOVED="inherited")
+        self.assertEqual(count, 4)
+        self.assertEqual((self.root / "seen").read_text().splitlines(),
+                         ["first|initial|", "scoped|local|", "again|initial|",
+                          "changed|final|"])
 
     def test_literal_env_interpreter(self):
         shell = self.root / "chosen"
@@ -138,7 +186,7 @@ class SimpleSpawn(unittest.TestCase):
             "absolute := $(shell $(CURDIR)/probe)\n"
             "all:\n\t@echo $(system) $(limit) $(dir) $(files) "
             "$(relative) $(absolute) > result\n")
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 count = self.build(source, *mode)
                 if not mode:
@@ -176,7 +224,7 @@ class SimpleSpawn(unittest.TestCase):
         cmake.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$OLDPWD" "$@" > args\n')
         cmake.chmod(0o755)
         recipe = f'cd {self.root} && {cmake} -E cmake_depends "Unix Makefiles"'
-        for mode in ((), ("build",)):
+        for mode in ((), ("--ninja",)):
             with self.subTest(mode=mode):
                 count = self.build(f"all:\n\t@{recipe}\n", *mode, OLDPWD="/previous")
                 if not mode and hasattr(ctypes.CDLL(None),
@@ -233,12 +281,40 @@ class SimpleSpawn(unittest.TestCase):
         self.assertEqual(self.build("", "-C", "child", PATH=str(self.root),
                                     PWD=str(alias)), 0)
 
+    def test_clean_environment_initializes_pwd(self):
+        # A shell script would repair a missing PWD before we could inspect it.
+        driver = self.root / "clang"
+        driver.write_text(f"#!{sys.executable}\nimport os\n"
+                          "with open('seen', 'w') as output:\n"
+                          "    print(os.environ['PWD'], os.environ['OLDPWD'], file=output)\n")
+        driver.chmod(0o755)
+        nested = self.root / "nested"
+        nested.mkdir()
+        env = dict(clean_env=True, PATH=str(self.root), OLDPWD="/previous")
+        chdir = hasattr(ctypes.CDLL(None), "posix_spawn_file_actions_addchdir_np")
+        for prefix, directory, oldpwd, direct in (
+                ("", self.root, "/previous", 1),
+                (f"cd {self.root} && ", self.root, self.root, int(chdir)),
+                (f"cd {nested} && ", nested, self.root, 0)):
+            with self.subTest(prefix=prefix):
+                count = self.build(f"all:\n\t@{prefix}clang -v\n", **env)
+                self.assertEqual(count, direct)
+                self.assertEqual((directory / "seen").read_text(),
+                                 f"{directory} {oldpwd}\n")
+                (directory / "seen").unlink()
+
+        # An ENOEXEC fallback still executes the original cd under sh.
+        driver.write_text('printf "%s %s\\n" "$PWD" "$OLDPWD" > seen\n')
+        self.assertEqual(self.build(f"all:\n\t@cd {self.root} && clang\n", **env), 0)
+        self.assertEqual((self.root / "seen").read_text(),
+                         f"{self.root} {self.root}\n")
+
     def test_shell_syntax_and_builtins(self):
-        for args in ((), ("build",)):
+        for args in ((), ("--ninja",)):
             with self.subTest(args=args):
                 count = self.build(
                     "all:\n"
-                    "\t@mkdir -p 'quoted dir'\n"
+                    "\t@mkdir -p 'quoted 'dir\n"
                     "\t@mkdir -p $$(printf expanded) && echo ok > result\n"
                     "\t@cd expanded\n"
                     "\t@cd expanded && pwd > ../cwd\n"
@@ -254,7 +330,7 @@ class SimpleSpawn(unittest.TestCase):
         mkdir = custom / "mkdir"
         mkdir.write_text("#!/bin/sh\nprintf '%s %s' \"$MARKER\" \"$*\" > marker\n")
         mkdir.chmod(0o755)
-        for args in ((), ("build",)):
+        for args in ((), ("--ninja",)):
             with self.subTest(args=args):
                 marker = self.root / "marker"
                 marker.unlink(missing_ok=True)

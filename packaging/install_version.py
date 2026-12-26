@@ -13,7 +13,8 @@ import shutil
 import tempfile
 
 
-COMMANDS = ("bin/omktr", "bin/omktr-compare", "bin/omktr-workspace")
+COMMANDS = ("bin/omktr",)
+HELPERS = ("libexec/openmktr/compare.py", "libexec/openmktr/workspace.py")
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 MARKER = "Openmktr versioned install 1\n"
 
@@ -27,7 +28,7 @@ def verify(tree):
             raise ValueError(f"Unexpected release entry: {file}")
         entries.add(file.relative_to(tree).as_posix())
     index = json.loads((tree / "files.json").read_text())
-    if not isinstance(index, dict) or not set((*COMMANDS, "README.txt", "NOTICE", "LICENSE")) <= index.keys():
+    if not isinstance(index, dict) or not set((*COMMANDS, *HELPERS, "README.txt", "NOTICE", "LICENSE")) <= index.keys():
         raise ValueError("Release file inventory is incomplete")
     # Only remove directories whose *entire* contents still match the archive.
     expected = {"files.json", *index}

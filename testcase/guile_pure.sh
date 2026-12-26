@@ -19,7 +19,7 @@ EOF
 [ "$(cat "$tmp/result")" = hello-world ]
 
 rm -f "$tmp/result"
-(cd "$tmp" && "$mk" --ninja --regen -f Makefile >/dev/null 2>&1)
+(cd "$tmp" && "$mk" --emit-ninja=. -f Makefile >/dev/null 2>&1)
 (cd "$tmp" && ./ninja.sh -j2 all >/dev/null)
 [ "$(cat "$tmp/result")" = hello-world ]
 

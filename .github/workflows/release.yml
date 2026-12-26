@@ -149,6 +149,7 @@ jobs:
               `openmktr-${tag}-source.zip`,
               `openmktr-${tag}-linux-x86_64-musl.tar.gz`,
               `openmktr-${tag}-linux-x86_64-static.tar.gz`,
+              `openmktr_${tag.slice(1)}_amd64.deb`,
               'SHA256SUMS'
             ];
             const checksums = fs.readFileSync('dist/SHA256SUMS', 'utf8').trim().split('\n');

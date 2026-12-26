@@ -1,7 +1,8 @@
 <!-- Copyright 2026 Openmktr contributors. SPDX-License-Identifier: MPL-2.0 -->
 # Graph generation and reuse
 
-For a normal incremental build, use [`omktr build`](../../README.md).
+Use [`omktr`](../../README.md) for everyday builds.
+For managed Ninja builds, use `omktr --ninja`.
 It checks the regeneration stamp before deciding whether to convert the
 Makefile again. A valid stamp can skip conversion entirely. A change to an
 included Makefile or the appearance of a higher-priority VPATH provider
@@ -22,25 +23,24 @@ at depths of 50,000 and 100,000, including in dry runs. A wide graph with
 
 Generation can synchronize independent private files concurrently. Publication
 waits for them all before committing the manifest. A synchronization error
-leaves the prior generation available. With `--enable_graph_optimization=pinned_recipes`,
-[`omktr build` can pin recipe data](../pinned-recipe-dispatch.md) to the
+leaves the prior generation available. With `--internal-enable-graph-optimization=pinned_recipes`,
+[`omktr --ninja` can pin recipe data](../pinned-recipe-dispatch.md) to the
 generation being executed.
 
 ## Experiments during conversion
 
-The following switches all default to `off`. Use `shadow` to collect or compare records while
-keeping ordinary computation, and `reuse` to allow validated hits.
-`--graph_optimizations=off` disables these experiments. To exclude a single
-feature, use its name without the leading dashes, for example
-`--disable_graph_optimization=graph_capsules`.
+These internal developer switches default to `off`. Use `shadow` to compare
+records while keeping ordinary computation and `reuse` to allow validated
+hits. See [graph optimizations](../graph-optimizations.md) for the normal
+defaults and restrictions.
 
-| Switch | Work that a validated hit can avoid |
+| Developer switch | Work that a validated hit can avoid |
 | --- | --- |
-| [`--selection_queries`](../selection-queries.md) | Repeating pure implicit-rule feasibility and selection checks |
-| [`--resolved_subgraphs`](../resolved-subgraphs.md) | Resolving eligible dependencies again |
-| [`--recipe_preparation`](../recipe-preparation.md) | Reconstructing eligible recipe data |
-| [`--incremental_emission`](../incremental-emission.md) | Rendering unchanged Ninja rules and edges |
-| [`--graph_capsules`](../terminal-graph-capsules.md) | Rebuilding the private interior of an eligible group of targets |
+| [`--internal-selection-queries`](../selection-queries.md) | Repeating pure implicit-rule feasibility and selection checks |
+| [`--internal-resolved-subgraphs`](../resolved-subgraphs.md) | Resolving eligible dependencies again |
+| [`--internal-recipe-preparation`](../recipe-preparation.md) | Reconstructing eligible recipe data |
+| [`--internal-incremental-emission`](../incremental-emission.md) | Rendering unchanged Ninja rules and edges |
+| [`--internal-graph-capsules`](../terminal-graph-capsules.md) | Rebuilding the private interior of an eligible group of targets |
 
 Graph capsules require `resolved_subgraphs`, `recipe_preparation` and
 `incremental_emission` to be off. Keep these features off for routine builds.

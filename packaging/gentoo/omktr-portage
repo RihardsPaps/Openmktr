@@ -10,66 +10,32 @@ case ${OMKTR_PORTAGE_MODE:-direct} in
 esac
 
 # Manager defaults precede explicit ebuild arguments.
-case ${OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS:-} in
-  '') ;;
-  off|default) set -- "--graph_optimizations=${OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS}" "$@" ;;
-  # Previously generated manager files remain usable until their next save.
-  safe|aggressive) set -- --graph_optimizations=default "$@" ;;
-  *) exit 2 ;;
-esac
-case ${OMKTR_PORTAGE_RECURSIVE_CACHE:-0} in
-  0) ;; 1) set -- --recursive_cache "$@" ;; *) exit 2 ;;
-esac
 case ${OMKTR_PORTAGE_STRICT_COMPAT:-0} in
   0) ;; 1) set -- --strict-compat "$@" ;; *) exit 2 ;;
 esac
 
 case ${OMKTR_PORTAGE_BUILD_STATS:-0} in
-  0) ;; 1) set -- --kati_stats "$@" ;; *) exit 2 ;;
+  0) ;; 1) set -- --profile "$@" ;; *) exit 2 ;;
 esac
 case ${OMKTR_PORTAGE_REGEN_DEBUG:-0} in
   0) ;;
   1) if [ "${OMKTR_PORTAGE_MODE:-direct}" = ninja ] && [ "${EBUILD_PHASE:-}" = compile ]; then
-       set -- --regen_debug "$@"
+       set -- --regen-debug "$@"
      fi ;;
   *) exit 2 ;;
 esac
-# Prepend exclusions first so they take precedence over manager opt-ins.
-for action in disable enable; do
-  case $action in
-    disable) features=${OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS:-} ;;
-    enable) features=${OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS:-} ;;
-  esac
-  case $features in *,) exit 2 ;; esac
-  while [ -n "$features" ]; do
-    feature=${features%%,*}
-    case $feature in
-      recursive|monitor|depfiles|statement_replay|pinned_recipes) ;;
-      evaluation|includes|compact|pattern_index|resolution) [ "$action" = disable ] || exit 2 ;;
-      *) exit 2 ;;
-    esac
-    set -- "--${action}_graph_optimization=$feature" "$@"
-    case $features in *,*) features=${features#*,} ;; *) features= ;; esac
-  done
-done
 
-# Portage configuration uses an absolute pathname. Also permit PATH invocation
-# for diagnostics, without changing the caller's recipe working directory.
-wrapper=$0
-case $wrapper in
-  */*) ;;
-  *) wrapper=$(command -v "$wrapper") ;;
-esac
-bindir=$(CDPATH= cd -P "$(dirname "$wrapper")" && pwd)
-MAKE=$bindir/omktr
+# This private emake adapter lives in PREFIX/libexec/openmktr.
+prefix=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
+MAKE=$prefix/bin/omktr
 export MAKE
 if [ ! -x "$MAKE" ]; then
-  printf 'omktr-portage: sibling executable is missing: %s\n' "$MAKE" >&2
+  printf 'omktr-portage: build executable is missing: %s\n' "$MAKE" >&2
   exit 127
 fi
 
 if [ "${OMKTR_PORTAGE_MODE:-direct}" = ninja ] &&
    [ "${EBUILD_PHASE:-}" = compile ]; then
-  exec "$MAKE" build "$@"
+  exec "$MAKE" --ninja "$@"
 fi
 exec "$MAKE" "$@"

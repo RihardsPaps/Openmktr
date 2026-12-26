@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Validate batches of literal recipe bindings against one live symbol table.
 // Enumerate already materialized global bindings for recipe snapshots.
 // Allow the active traversal set to release individual symbols.
 // Read already-known symbols during private dependency selection probes.
@@ -31,9 +32,11 @@
 #define SYMTAB_H_
 
 #include <bitset>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 const std::vector<std::string*>& SessionSymbols();
@@ -68,6 +71,8 @@ class Symbol {
   Var* PeekGlobalVar() const;
   Var* PeekMaterializedGlobalVar() const;
   static bool MaterializedGlobals(std::vector<Symbol>* names);
+  static bool GlobalBindingsCurrent(
+      const std::vector<std::pair<Symbol, uint64_t>>& bindings);
   Var* GetGlobalVar() const;
   void SetGlobalVar(Var* v,
                     bool is_override = false,
@@ -198,7 +203,7 @@ class SymbolSet {
     if (new_low == low_) {
       bits_.resize((new_high - new_low) / 64);
     } else {
-      std::vector<std::bitset<64> > newbits((new_high - new_low) / 64);
+      std::vector<std::bitset<64>> newbits((new_high - new_low) / 64);
       std::copy(bits_.begin(), bits_.end(),
                 newbits.begin() + (low_ - new_low) / 64);
       bits_.swap(newbits);
@@ -213,7 +218,7 @@ class SymbolSet {
    */
   size_t low_;
   size_t high_;
-  std::vector<std::bitset<64> > bits_;
+  std::vector<std::bitset<64>> bits_;
 };
 
 class ScopedGlobalVar {

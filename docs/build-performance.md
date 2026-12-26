@@ -3,7 +3,7 @@
 
 Converting 10,000 targets with 10,000 variable assignments took 100.2 ms,
 down from 116.2 ms on the previous PR revision and 109.1 ms on main.
-Unchanged regeneration and one-file edits through `omktr build` also
+Unchanged regeneration and one-file edits through `omktr --ninja` also
 improved. The executable and peak memory usage remain larger than on main.
 
 ## Matched builds
@@ -82,8 +82,8 @@ against main (interval -0.340 to -0.294 ms). The direct no-op difference was
 
 ## Generated Ninja wrapper
 
-Running `omktr --ninja --regen` followed by `sh ./ninja.sh` uses a different
-launch path from `omktr build`. The 32-output fixture ran in 24 rotated
+Running `omktr --emit-ninja=.` followed by `sh ./ninja.sh` uses a different
+launch path from `omktr --ninja`. The 32-output fixture ran in 24 rotated
 blocks. Clean timings include configuration. File edits and waits for
 timestamp changes were outside the timer.
 

@@ -78,16 +78,89 @@ obj\ dir/item.o: src\ dir/item.c
 	$(CC) -c "$<" -o "$@"
 ~~~
 
+If a recipe fails only in a checkout such as `Source checkout`, check
+how it passes paths to the shell. `"$(OUT)/audit.o"` stays one argument.
+An unquoted `$(OUT)/audit.o` can split at the space in the checkout name.
+For project-relative paths, `cd "$TASK_ROOT"` before invoking `omktr`
+and use `ROOT := .` in the Makefile.
+
 Spaces separate words in most Make functions. Flattening names into a list
 such as `$^` can lose their boundaries. Test complex escaping with the actual
 compiler's dependency output. The focused suite covers spaces in directories,
 escaped spaces, hashes, colons, dollars and literal backslashes.
 
+## Ordering and status
+
+| Operation | Success | Pending work | Error |
+| --- | --- | --- | --- |
+| Direct and managed Ninja builds | 0 | — | 2 |
+| Direct `-q` | 0 (current) | 1 | 2 |
+
+Inspection commands and standalone generators have their own status conventions.
+For Direct queries, a phony goal with a recipe usually has work. A phony
+alias with only current prerequisites does not. Literal submakes can propagate
+a child's status. Compound recursive shell commands count as pending without
+running them. Managed Ninja rejects `-q` and `-t` with status 2.
+
+- `-t` touches outputs in place of ordinary recipes. `-B` forces a rebuild.
+- `-W FILE` makes consumers see a new input. `-o FILE` suppresses its producer
+  and ignores its timestamp. In Ninja this also permits first-use timestamp
+  checks for existing direct consumers. Other inputs can still force a rebuild.
+  Regenerate standalone graphs without those flags to clear the overrides.
+- `-S` or `--stop` cancels `-k`. `--no-silent` cancels `-s`. Both work with
+  inherited options.
+
+### Job limits
+
+Openmktr uses automatic parallelism. A fixed `-jN` or `--jobs=N` overrides
+inherited `MAKEFLAGS` job counts, which override `KATI_JOBS`. Bare `-j`
+requests the automatic limit. In direct builds with automatic jobs, goals
+run in command-line order and independent prerequisites run concurrently.
+This order survives restarts after remaking included Makefiles.
+Use two invocations for destructive and constructive phases when a fixed
+budget or Ninja could allow goals to overlap. CPU affinity and visible Linux cgroup quotas cap that
+limit. Fractional quotas round up. If affinity is unavailable, the online
+CPU count supplies the initial limit.
+
+`-lN` delays additional recipes while the load average is at least N. One
+recipe can always progress. Zero serializes and bare `-l` clears the limit.
+
+### Check build order
+
+In Direct, `--shuffle` and `--shuffle=random` choose a seed. Use
+`--shuffle=57` for a repeatable traversal or `--shuffle=reverse` for a
+simple ordering check. `--shuffle=none` cancels an inherited setting.
+A failed ordinary build prints the replay option. The seed controls the
+Openmktr traversal, with no guarantee of matching GNU's permutation or
+of repeating parallel completion order. Use `-j1` to inspect the order.
+Scheduling preserves automatic variables such as `$<` and `$^` and leaves
+prerequisite lists with `.WAIT` or `.NOTPARALLEL` constraints in place.
+
 ## Recursive builds
 
-`--jobserver-style=fifo` selects the supported FIFO protocol. An explicit
-incompatible style is diagnosed. An inherited FIFO remains owned by its
-creator. Effective `-Otarget`, `-Oline`, `-Orecurse` and explicit `-Onone`
+Use `$(MAKE)` to invoke the current executable. `$(MAKE) build -C subdir all`
+asks for the two literal goals `build` and `all`. Use `$(MAKE) --ninja -C subdir all`
+for a managed Ninja build.
+
+Openmktr can join a [GNU Make jobserver](https://www.gnu.org/software/make/manual/html_node/Job-Slots.html)
+advertised through `MAKEFLAGS`. With `-jN` for N greater than one, the
+default transport is a FIFO. Select `--jobserver-style=pipe` for pipe-based
+clients. With automatic jobs, Openmktr creates a shared FIFO on demand
+and advertises it in the child’s `MAKEFLAGS`.
+
+For other build tools, mark the recursive recipe with `+`, as in
+`+gmake -C child`. Only recursive recipes receive the pipe
+descriptors. On Linux the pipe client needs `/proc/self/fd`. Unavailable
+inherited endpoints trigger a warning and serial fallback. Omit explicit
+job counts on submakes to share the parent's budget.
+
+Ninja can share an inherited FIFO when there is no explicit job option.
+Use the generated launcher for standalone graphs. It restores the recorded
+recipe environment and shares Openmktr's job limit with recursive children.
+A nested Ninja borrowing one reservation runs serially so separate helpers
+cannot claim that slot twice.
+
+Effective `-Otarget`, `-Oline`, `-Orecurse` and explicit `-Onone`
 settings propagate in `MAKEFLAGS`. Ninja also applies its own output handling
 around the commands it runs. `--warn-undefined-variables` reports missing
 project references with the source file, line number and variable name.

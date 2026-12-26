@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Test compiler depfile detection independently of generated scratch paths.
+// Distinguish directive replacement from raw export state restoration.
 // Track individual graph switches independently of default behavior.
 // Verify duplicate child and edge names in the resolved graph wire format.
 // Check exact emission sizing and graph-cache wire bytes.
@@ -2090,7 +2092,12 @@ void TestResolvedRecords() {
     arena_copy.SetExported(name, false);
     auto arena_unexported = contexts.ArenaScope(&arena_copy, true);
     assert(arena_unexported && arena_unexported != arena_exported);
+    // A later directive replaces the earlier one. Raw scope records can
+    // still contain both bits, which must remain distinct in the arena.
+    const auto unexported_names = arena_copy.unexported();
     arena_copy.SetExported(name, true);
+    assert(contexts.ArenaScope(&arena_copy, true) == arena_exported);
+    arena_copy.RestoreExportState(scope.exported(), unexported_names);
     auto arena_both = contexts.ArenaScope(&arena_copy, true);
     assert(arena_both && arena_both != arena_exported &&
            arena_both != arena_unexported);
@@ -2869,38 +2876,27 @@ void TestOwnedFilesystemPaths() {
   assert(removed == 0);
 }
 
-std::string GetDepfile(std::string cmd, std::string* new_cmd) {
-  new_cmd->clear();
-  std::string r;
-  if (GetDepfileFromCommand(&cmd, &r)) {
-    *new_cmd = cmd;
-    return r;
-  }
-  return "";
+std::string GetDepfile(std::string_view cmd) {
+  std::string path;
+  GetDepfileFromCommand(cmd, &path);
+  return path;
 }
 
 void TestGetDepfile() {
-  std::string new_cmd;
-  ASSERT_EQ(GetDepfile("clang -c source.c -MMD -o out.o", &new_cmd),
-            "out.d.tmp");
-  ASSERT_EQ(new_cmd,
-            "( clang -c source.c -MMD -o out.o ) && cp 'out.d' 'out.d.tmp'");
-  ASSERT_EQ(
-      GetDepfile("ccache clang++ -c source.cc -MD -MFdeps.d -oout.o", &new_cmd),
-      "deps.d.tmp");
+  ASSERT_EQ(GetDepfile("clang -c source.c -MMD -o out.o"), "out.d");
+  ASSERT_EQ(GetDepfile("ccache clang++ -c source.cc -MD -MFdeps.d -oout.o"),
+            "deps.d");
   ASSERT_EQ(GetDepfile("clang -c source.c -MD -o old.o -o new.o -MF old.d "
-                       "-MF new.d",
-                       &new_cmd),
-            "new.d.tmp");
-  ASSERT_EQ(GetDepfile("clang\t-c\tsource.c\t-MMD\t-o\tout.o", &new_cmd),
-            "out.d.tmp");
+                       "-MF new.d"),
+            "new.d");
+  ASSERT_EQ(GetDepfile("clang\t-c\tsource.c\t-MMD\t-o\tout.o"), "out.d");
   // A .P-looking macro is a literal argument, not an Android removal command.
-  ASSERT_EQ(
-      GetDepfile("clang -c source.c -MMD -o out.o -DNAME=out.P", &new_cmd),
-      "out.d.tmp");
+  ASSERT_EQ(GetDepfile("clang -c source.c -MMD -o out.o -DNAME=out.P"),
+            "out.d");
   const char* ambiguous[] = {
       "clang -c source.c -MMD",
       "clang -c source.c -MMD -o",
+      "clang -c source.c -MMD -o out.o -MF /dev/null",
       "clang -c source.c -MMD -o out.o -MF",
       "clang -c source.c -o out.o",
       "clang -coverage source.c -MMD -o out.o",
@@ -2929,7 +2925,7 @@ void TestGetDepfile() {
   for (const char* command : ambiguous) {
     std::string cmd = command;
     std::string depfile;
-    assert(!GetDepfileFromCommand(&cmd, &depfile));
+    assert(!GetDepfileFromCommand(cmd, &depfile));
     ASSERT_EQ(cmd, command);
     ASSERT_EQ(depfile, "");
   }
@@ -3011,7 +3007,7 @@ void TestOffsetCapsuleSnapshot() {
 void TestRelaxedDepfiles() {
   std::string command = "clang -c source.c -MMD -MF 'space name.d' -o out.o";
   std::string depfile;
-  assert(GetDepfileFromCommand(&command, &depfile, true, false));
+  assert(GetDepfileFromCommand(command, &depfile, true));
   ASSERT_EQ(depfile, "space name.d");
   for (const char* source : {"clang -c source.c -MMD -MF \"$DEPFILE\" -o out.o",
                              "clang -c source.c -MMD -o out.o # -MF ignored.d",
@@ -3020,7 +3016,7 @@ void TestRelaxedDepfiles() {
                              "nasm -f elf64 -MD '' -o out.o source.asm"}) {
     command = source;
     depfile.clear();
-    assert(!GetDepfileFromCommand(&command, &depfile, true, false));
+    assert(!GetDepfileFromCommand(command, &depfile, true));
     ASSERT_EQ(command, source);
     ASSERT_EQ(depfile, "");
   }

@@ -46,7 +46,7 @@ def main():
         order = ("baseline", "candidate") if sample % 2 == 0 else ("candidate", "baseline")
         for variant in order:
             log = root / f"s{sample}-{variant}.log"
-            phase = run([str(tools[variant]), "-j1", "--kati_stats", "all"], root,
+            phase = run([str(tools[variant]), "-j1", "--kati-stats", "all"], root,
                         log, env, root / "commands.jsonl")
             hits = sum(map(int, re.findall(r"recipe metadata probes: (\d+) hits", log.read_text())))
             if hits < 1_000_000:

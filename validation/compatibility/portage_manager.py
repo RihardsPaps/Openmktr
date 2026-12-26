@@ -36,7 +36,7 @@ def main():
     cache = Path('/var/cache/openmktr/workspaces')
     cache_existed = cache.exists()
     def run(*args):
-        result = subprocess.run(['/usr/bin/omktr-manager', *args], text=True, capture_output=True)
+        result = subprocess.run(['/usr/bin/omktr', '--portage', *args], text=True, capture_output=True)
         if result.returncode: raise RuntimeError(result.stderr)
         print(result.stdout)
         return result.stdout
@@ -58,7 +58,7 @@ def main():
             run('disable', 'dev-build/openmktr-portage-fixture')
         env = root / 'env/openmktr-direct'
         if before[env] is None:
-            env.write_text('export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
+            env.write_text('export MAKE="/usr/libexec/openmktr/omktr-portage"\nexport OMKTR_PORTAGE_MODE="direct"\n')
             snippet.write_text(snippet.read_text() + 'dev-build/openmktr-portage-fixture openmktr-direct\n')
             run('adopt', 'dev-build/openmktr-portage-fixture')
             assert json.loads(run('show', 'dev-build/openmktr-portage-fixture', '--json'))[0]['state'] == 'managed'

@@ -42,7 +42,7 @@ class Evidence(unittest.TestCase):
                 [("invocation", ["/tool", "-j8", "MODE=release", "all"])])
         commands = benchmark.invocation_commands("/tool", "legacy", 8, [])
         self.assertEqual(len(commands), 2)
-        self.assertIn("--regen", commands[0][1])
+        self.assertIn("--emit-ninja=.", commands[0][1])
 
     def test_parity_requires_enough_pairs_and_no_median_regression(self):
         def rows(count, ratio):
@@ -150,21 +150,21 @@ class Evidence(unittest.TestCase):
         self.assertEqual(default["profile"], "default")
         self.assertTrue(default["adaptive_recursive"])
         for name in ("monitor", "recursive", "statement_replay", "depfiles", "pinned_recipes"):
-            self.assertFalse(default["enabled"][name])
-            enabled = "--enable_graph_optimization=" + name
-            disabled = "--disable_graph_optimization=" + name
+            self.assertEqual(default["enabled"][name], name in ("monitor", "depfiles"))
+            enabled = "--internal-enable-graph-optimization=" + name
+            disabled = "--internal-disable-graph-optimization=" + name
             self.assertTrue(benchmark.effective_settings([disabled, enabled])["enabled"][name])
             self.assertFalse(benchmark.effective_settings([enabled, disabled])["enabled"][name])
         explicit = benchmark.effective_settings([
-            "--enable_graph_optimization=recursive", "--enable_graph_optimization=statement_replay",
-            "--disable_graph_optimization=evaluation"])
+            "--internal-enable-graph-optimization=recursive", "--internal-enable-graph-optimization=statement_replay",
+            "--internal-disable-graph-optimization=evaluation"])
         self.assertTrue(explicit["enabled"]["recursive"])
         self.assertFalse(explicit["adaptive_recursive"])
         self.assertFalse(explicit["general_state_replay"])
         self.assertFalse(benchmark.effective_settings(
-            ["--disable_graph_optimization=recursive"])["adaptive_recursive"])
+            ["--internal-disable-graph-optimization=recursive"])["adaptive_recursive"])
         off = benchmark.effective_settings(
-            ["--graph_optimizations=off", "--enable_graph_optimization=monitor"])
+            ["--internal-graph-optimizations=off", "--internal-enable-graph-optimization=monitor"])
         self.assertFalse(any(off["enabled"].values()))
         self.assertFalse(off["adaptive_recursive"])
 
@@ -220,8 +220,7 @@ class Evidence(unittest.TestCase):
                 "--root", str(root), "--project", "synthetic",
                 "--baseline", str(binary), "--candidate", str(binary),
                 "--baseline-revision", "test", "--candidate-revision", "test",
-                "--baseline-option=--graph_optimizations=off",
-                "--candidate-option=--enable_graph_optimization=monitor",
+                "--baseline-option=--internal-graph-optimizations=off",
                 "--entrypoints", "build", "--jobs", "2", "--samples", "1",
                 "--warmups", "1", "--retained", "--monitor",
             ], capture_output=True, text=True)
@@ -245,7 +244,7 @@ class Evidence(unittest.TestCase):
             self.assertEqual(sum(Path(log).name == "setup-clean.log" for log in logs), 2)
             self.assertEqual(sum(Path(log).name == "setup-monitor-start.log" for log in logs), 1)
             self.assertFalse(any("monitor_startup" in row["phases"] for row in rows))
-            status = subprocess.run([str(binary), "monitor", "status"],
+            status = subprocess.run([str(binary), "--monitor", "status"],
                                     cwd=root / "build-j2-retained-candidate",
                                     capture_output=True, text=True)
             self.assertNotEqual(status.returncode, 0)

@@ -984,22 +984,20 @@ static int GenerateImportedGraphAttempt(
       _exit(3);
     setenv("MAKELEVEL", std::to_string(g_flags.make_level + 1).c_str(), 1);
     std::vector<std::string> arguments = argv;
-    arguments.push_back("--ninja");
-    arguments.push_back("--regen");
+    arguments.push_back("--emit-ninja=" + directory);
     // Adaptive import replaces ordinary Direct submakes. Preserve their
     // timestamp semantics on transition so enabling the optimization does
     // not rerun every child recipe. Forced imports follow the caller's mode.
     if (g_flags.adopt_current || g_flags.AdaptiveRecursiveImport())
       arguments.push_back("--adopt-current");
     for (const auto& feature : g_flags.enabled_graph_optimizations)
-      arguments.push_back("--enable_graph_optimization=" + feature);
+      arguments.push_back("--internal-enable-graph-optimization=" + feature);
     if (g_flags.use_ninja_phony_output)
-      arguments.push_back("--use_ninja_phony_output");
+      arguments.push_back("--use-ninja-phony-output");
     for (const auto& feature : g_flags.disabled_graph_optimizations)
-      arguments.push_back("--disable_graph_optimization=" + feature);
+      arguments.push_back("--internal-disable-graph-optimization=" + feature);
     arguments.push_back("--internal-import-root=" + directory);
     arguments.push_back("--internal-import-gate=" + gate);
-    arguments.push_back("--ninja_dir=" + directory);
     char current_directory[4096];
     if (!getcwd(current_directory, sizeof(current_directory)))
       _exit(3);
@@ -1137,8 +1135,6 @@ bool ValidateImportedGraph(const std::string& path) {
            inherited_observer ? observer.c_str()
                               : std::to_string(getppid()).c_str(),
            1);
-    if (std::find(argv.begin(), argv.end(), "--regen") == argv.end())
-      argv.push_back("--regen");
     if (!inherited_observer && !BeginImportObservation())
       _exit(3);
     if (runtime_environment) {

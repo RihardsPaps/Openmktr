@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: MPL-2.0
-export MAKE="/usr/bin/omktr-portage"
+export MAKE="/usr/libexec/openmktr/omktr-portage"
 export OMKTR_PORTAGE_MODE="direct"
