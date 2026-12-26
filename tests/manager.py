@@ -70,6 +70,62 @@ class ManagerTests(unittest.TestCase):
                 m.settings({option: 'off'})
         self.assertNotIn('GRAPH_OPTIMIZATIONS', m.environment({}))
 
+    def test_upgrade_managed_environment_on_reviewed_save(self):
+        self.apply()
+        path, = (self.root / 'env').iterdir()
+        # Captured from the last manager with configurable graph settings.
+        previous = """# SPDX-License-Identifier: MPL-2.0
+# settings: {"build_stats": true, "disabled_graph_optimizations": "recursive", "enabled_graph_optimizations": "depfiles,monitor", "graph": "off", "jobs": "2", "load": "", "mode": "ninja", "recursive_cache": true, "regen_debug": false, "root": "/var/cache/openmktr/workspaces", "strict": true, "workspace": false}
+export MAKE="/usr/bin/omktr-portage"
+export OMKTR_PORTAGE_MODE="ninja"
+export OMKTR_PORTAGE_GRAPH_OPTIMIZATIONS="off"
+export OMKTR_PORTAGE_RECURSIVE_CACHE="1"
+export OMKTR_PORTAGE_STRICT_COMPAT="1"
+MAKEOPTS="${MAKEOPTS} -j2"
+export OMKTR_PORTAGE_ENABLED_GRAPH_OPTIMIZATIONS="depfiles,monitor"
+export OMKTR_PORTAGE_DISABLED_GRAPH_OPTIMIZATIONS="recursive"
+export OMKTR_PORTAGE_BUILD_STATS="1"
+export OMKTR_PORTAGE_REGEN_DEBUG="0"
+"""
+        path.write_text(previous)
+        info = self.backend.show('cat/pkg')
+        self.assertEqual(info['state'], 'managed')
+        values = m.settings(dict(mode='ninja', jobs='2', build_stats=True, strict=True))
+        self.assertEqual(info['settings'], values)
+        plan = self.backend.plan('configure', ['cat/pkg'], {})
+        self.assertEqual(path.read_text(), previous)
+        self.assertEqual(list(plan['changes'].values()),
+                         [dict(before=previous, after=m.environment(values))])
+        for edited in (previous + 'export MAKE=/custom\n',
+                       previous.replace('depfiles,monitor', 'unsupported'),
+                       previous.replace('CACHE="1"', 'CACHE="0"')):
+            path.write_text(edited)
+            self.assertEqual(self.backend.show('cat/pkg')['state'], 'indeterminate')
+            with self.assertRaises(RuntimeError):
+                self.backend.apply(plan)
+            self.assertEqual(path.read_text(), edited)
+        path.write_text(previous)
+        self.backend.apply(plan)
+        self.assertFalse(self.apply()['changes'])
+        path.write_text(previous)
+        self.apply('disable')
+        self.assertEqual(self.backend.show('cat/pkg')['state'], 'disabled')
+        self.apply()
+        self.assertEqual(path.read_text(), m.environment({}))
+
+    def test_adopt_previous_example_only_if_unmodified(self):
+        (self.root / 'env').mkdir()
+        path = self.root / 'env/openmktr-ninja'
+        example = 'export MAKE="/usr/bin/omktr-portage"\nexport OMKTR_PORTAGE_MODE="ninja"\n'
+        (self.root / 'package.env').write_text('cat/pkg openmktr-ninja\n')
+        path.write_text(example + 'MAKEOPTS="-j4"\n')
+        with self.assertRaises(RuntimeError):
+            self.apply('adopt')
+        path.write_text(example)
+        self.apply('adopt')
+        self.assertEqual(self.backend.show('cat/pkg')['settings']['mode'], 'ninja')
+        self.assertEqual(path.read_text(), example)
+
     def test_snapshot_large_catalog_and_external_edit(self):
         from unittest import mock
         (self.root / 'package.env').write_text('cat/pkg custom\n')

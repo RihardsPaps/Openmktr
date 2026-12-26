@@ -3,6 +3,7 @@
 """Count live fixture jobs without relying on command output ordering."""
 import fcntl
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -24,6 +25,15 @@ elif sys.argv[1] == 'verify':
     active, peak, done = json.loads(Path('counts').read_text())
     assert active == 0 and done == 4, (active, peak, done)
     assert (peak == 1 if sys.argv[2] == 'serial' else 1 < peak <= 4), peak
+    mode = os.environ.get('OMKTR_PORTAGE_MODE')
+    state = Path('.openmktr')
+    if mode == 'ninja':
+        assert (state / 'ninja/build.ninja').is_file(), 'Ninja compilation not selected'
+    elif mode == 'direct':
+        # Direct writes native compiler records in the shared state directory.
+        assert not (state / 'ninja').exists(), 'Unexpected Ninja compilation'
+    else:
+        assert not state.exists(), 'Control package created Openmktr state'
 else:
     update(1)
     time.sleep(0.25)

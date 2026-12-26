@@ -76,6 +76,24 @@ class Reliability(unittest.TestCase):
                     self.assertEqual(self.read("seen"), "input\n")
                     self.assertEqual(self.read("task"), "keep")
 
+    def test_failed_symlink_output_only_unlinks_changed_target(self):
+        for mode in MODES:
+            for policy in ("changed", "unchanged", "precious", "dangling"):
+                with self.subTest(mode=mode, policy=policy):
+                    self.fixture(".DELETE_ON_ERROR:\n" +
+                                 (".PRECIOUS: result\n" if policy == "precious" else "") +
+                                 "result: input\n" +
+                                 ("\t@echo partial > $@\n" if policy != "unchanged" else "") +
+                                 "\t@false\n")
+                    os.utime(self.put("input", "new"), (10, 10))
+                    if policy != "dangling":
+                        os.utime(self.put("actual", "old"), (1, 1))
+                    link = self.root / "result"
+                    link.symlink_to("actual")
+                    self.build(mode, "result", fail=True)
+                    self.assertEqual(self.read("actual"), "old" if policy == "unchanged" else "partial\n")
+                    self.assertEqual(link.is_symlink(), policy in ("unchanged", "precious"))
+
     def test_silent_noop_still_expands_and_respects_dry_run(self):
         self.fixture(".PHONY: all\nall:\n\t@:\n\t:\n")
         self.assertEqual(self.run_tool(BIN).stdout, ":\n")
@@ -784,8 +802,10 @@ class Reliability(unittest.TestCase):
                      " ".join(goals) + ":\n\t@echo $@ >> log\n"
                      "nested:\n\t@$(MAKE) build workspace\n")
         self.run_tool(BIN, *goals)
+        self.assertEqual(self.read("log").splitlines(), list(goals))
         self.run_tool(BIN, "nested")
-        self.assertEqual(self.read("log").splitlines(), [*goals, "build", "workspace"])
+        # The submake inherits a fixed job limit, so either goal can finish first.
+        self.assertCountEqual(self.read("log").splitlines()[len(goals):], ["build", "workspace"])
         self.assertFalse((self.root / ".openmktr/ninja/build.ninja").exists())
         help_text = self.run_tool(BIN, "--help").stdout
         for obsolete in ("--make-compat", "--engine=ninja", "--track-commands",
@@ -845,6 +865,27 @@ class Reliability(unittest.TestCase):
         self.run_tool(BIN)
         self.run_tool(BIN, "--cache-clear")
         self.assertEqual(graph.read_text(), "foreign")
+
+    def test_compiler_budget_shared_with_submake(self):
+        # The child consumes the last slot between two parent admissions.
+        self.fixture("all: first.o child last.o\n.PHONY: child\n"
+                     "child:\n\t@$(MAKE) middle.o\n"
+                     "first.o middle.o last.o: unit.c\n\t@clang -c $< -o $@\n")
+        self.put("unit.c", "int x;\n")
+        folder = self.root / ".openmktr/commands"
+        folder.mkdir(parents=True)
+        # Hard links keep the full-size boundary test small on disk.
+        for i in range(65534):
+            if i % 8192 == 0:
+                seed = self.put(f"seed{i}", "OMKTR_RECIPE1\n")
+            os.link(seed, folder / f"v1-{i}")
+        self.run_tool(BIN, "-j1")
+        self.assertEqual(len(os.listdir(folder)), 65536)
+        self.assertTrue((self.root / "last.o").is_file())
+        self.run_tool(BIN, "-q", "last.o", status=1)
+        self.run_tool(BIN, "-B", "first.o")
+        self.run_tool(BIN, "-q", "first.o")
+        self.assertEqual(len(os.listdir(folder)), 65536)
 
     def test_cache_refuses_symlinked_directory(self):
         self.fixture("out: in\n\t@cp in out\n")

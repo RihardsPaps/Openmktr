@@ -183,6 +183,9 @@ records can cause compiler outputs to be verified by rebuilding them on the
 next run. `--no-cache` bypasses the native graph and compiler records for
 that run. For Ninja it forces graph conversion and preserves Ninja's own
 incremental checks. Use `-B` to request a rebuild.
+The compiler cache admits up to 65,536 records per working directory,
+shared across concurrent builds. At capacity, existing records can still
+be updated. Outputs without a record are rebuilt on their next invocation.
 See [eligibility and invalidation](recursive-cache.md).
 
 ## Export compiler arguments

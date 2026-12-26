@@ -210,6 +210,14 @@ require manual resolution. Existing custom bashrc content requires manual hook
 composition. Use previews before adoption or workspace setup. Configured activation
 does not establish compatibility with an arbitrary package or ebuild.
 
+After upgrading from the manager that used `/usr/bin/omktr-portage`, run
+`omktr --portage configure category/package --dry-run` for the affected packages
+before rebuilding them. Review the diff and repeat without `--dry-run` to
+update the adapter path and remove the retired graph switches. The manager
+keeps supported settings and verifies the entire generated file before saving.
+Use `adopt` for an unchanged direct or Ninja example. Custom files still
+require manual updates.
+
 Saves reject stale previews and leave an exact before/after transaction journal
 if interrupted. `omktr --portage recover`, run as administrator, rolls back a partial
 save only when the files still match the journal; manual edits stop recovery.

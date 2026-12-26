@@ -7,6 +7,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -238,15 +241,27 @@ Usage VisitCommands(bool clear, bool inventory = true) {
   DIR* directory = opendir(kCommandDir);
   if (!directory)
     return {0, 0, true};
-  while (auto* entry = readdir(directory)) {
+  for (;;) {
+    errno = 0;
+    auto* entry = readdir(directory);
+    if (!entry) {
+      usage.failed |= errno != 0;
+      break;
+    }
     std::string_view name(entry->d_name);
     if (!HasPrefix(name, "v1-") || name.size() <= 3 ||
         name.find_first_not_of("0123456789", 3) != name.npos)
       continue;
+    // Count candidate names conservatively for admission. Inventory and
+    // removal still verify ownership and the signature of every record.
+    if (!inventory) {
+      ++usage.entries;
+      continue;
+    }
     struct stat st;
     if (fstatat(dirfd(directory), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) ||
         !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (inventory && !Owned(dirfd(directory), entry->d_name, kCommandHeader)))
+        !Owned(dirfd(directory), entry->d_name, kCommandHeader))
       continue;
     usage.entries++;
     usage.bytes += st.st_size;
@@ -294,11 +309,58 @@ int ManageCache(bool clear) {
 
 namespace {
 constexpr size_t kMaxCommandRecord = 1024 * 1024;
+constexpr size_t kMaxCommands = 65536;
 bool ReadCommandRecord(std::string_view target, std::string* result) {
   if (!Directory(".openmktr", false) || !Directory(kCommandDir, false))
     return false;
   return ReadRecipeOutputReceipt(CommandFile(target), kMaxCommandRecord,
                                  result);
+}
+
+// Called with the commands directory locked. A scan per new output would
+// make a clean build quadratic. Count incoming names from all writers
+// between scans. Without a usable watch, scan under the same lock.
+bool CommandSlotAvailable() {
+#if defined(__linux__)
+  static ScopedFd events(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  static int watched = -1;
+  static size_t count = 0;
+  const int current =
+      inotify_add_watch(events.get(), kCommandDir,
+                        IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM |
+                            IN_ONLYDIR | IN_DONT_FOLLOW);
+  if (current >= 0 && current == watched) {
+    // A replacement can overcount, so recheck when we reach the limit.
+    // Lost events and deletions also force a scan.
+    alignas(inotify_event) char buffer[4096];
+    ssize_t length;
+    bool changed = false;
+    while ((length = read(events.get(), buffer, sizeof(buffer))) > 0) {
+      changed = true;
+      for (ssize_t offset = 0; offset < length;) {
+        const auto* event =
+            reinterpret_cast<const inotify_event*>(buffer + offset);
+        if (event->wd != current || !(event->mask & (IN_CREATE | IN_MOVED_TO)))
+          count = kMaxCommands;
+        else
+          ++count;
+        offset += sizeof(*event) + event->len;
+      }
+    }
+    if (length < 0 && errno == EAGAIN) {
+      if (changed && count < kMaxCommands)
+        return true;
+      if (!changed && count >= kMaxCommands)
+        return false;
+    }
+  }
+  watched = current;
+#endif
+  const Usage usage = VisitCommands(false, false);
+#if defined(__linux__)
+  count = usage.failed ? kMaxCommands : usage.entries;
+#endif
+  return !usage.failed && usage.entries < kMaxCommands;
 }
 
 void WriteCommandRecord(std::string_view target, const std::string& data) {
@@ -308,21 +370,17 @@ void WriteCommandRecord(std::string_view target, const std::string& data) {
       open(".openmktr", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
   if (root.get() < 0 || flock(root.get(), LOCK_SH | LOCK_NB))
     return;
-  // One small record per output. Stop admitting new entries at the budget.
-  static std::mutex mutex;
-  static size_t count = 0;
-  static bool initialized = false;
   const std::string path = CommandFile(target);
+  // The root lock excludes --cache-clear. Serialize new names separately
+  // so a recursive build never needs to upgrade its shared root lock.
+  static std::mutex mutex;
   std::lock_guard<std::mutex> guard(mutex);
-  if (!initialized) {
-    count = VisitCommands(false, false).entries;
-    initialized = true;
-  }
-  if (!RecordFile(path.c_str())) {
-    if (count >= 65536)
-      return;
-    ++count;
-  }
+  ScopedFd dir(
+      open(kCommandDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (dir.get() < 0 || flock(dir.get(), LOCK_EX))
+    return;
+  if (!RecordFile(path.c_str()) && !CommandSlotAvailable())
+    return;
   Publish(path.c_str(), data, kCommandHeader);
 }
 
