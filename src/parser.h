@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Return a single assignment for each command-line variable.
 // Use the current evaluator prefix when interpreting included files.
 // Changed by the Openmktr fork, maintained by Rihards Paps and
 // Haralds Paps.
@@ -38,9 +39,7 @@ void EvalConditionalTail(std::string_view file,
                          const Loc& start,
                          Evaluator* ev);
 void Parse(std::string_view buf, const Loc& loc, std::vector<Stmt*>* out_asts);
-void ParseArgvAssignment(std::string_view buf,
-                         const Loc& loc,
-                         std::vector<Stmt*>* out_asts);
+AssignStmt* ParseArgvAssignment(std::string_view arg);
 void ParseNoStats(std::string_view buf,
                   const Loc& loc,
                   std::vector<Stmt*>* out_asts);

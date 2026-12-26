@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve append precedence and accept tabs between target variable modifiers.
 // End included rules at the boundary of their own makefile.
 // Choose goals during evaluation and load ordered MAKEFILES before normal
 // files. Recognize explicit grouped target separators. Evaluate shell and
@@ -414,10 +415,13 @@ Var* Evaluator::EvalRHS(Symbol lhs,
   // Check precedence before += can mutate a higher-priority binding.
   // MAKEFLAGS is special: Makefiles may extend its normalized transport value.
   Var* prev = nullptr;
-  if (origin == VarOrigin::FILE && !(lhs == Intern("MAKEFLAGS"))) {
+  const bool extend_makeflags =
+      origin == VarOrigin::FILE && lhs == Intern("MAKEFLAGS");
+  if (origin == VarOrigin::FILE && !extend_makeflags) {
     prev = PeekVarInCurrentScope(lhs);
     if (prev->IsDefined() &&
-        (prev->Origin() == VarOrigin::COMMAND_LINE ||
+        (prev->Origin() == VarOrigin::OVERRIDE ||
+         prev->Origin() == VarOrigin::COMMAND_LINE ||
          prev->Origin() == VarOrigin::ENVIRONMENT_OVERRIDE)) {
       prev->Used(this, lhs);
       *needs_assign = false;
@@ -483,9 +487,11 @@ Var* Evaluator::EvalRHS(Symbol lhs,
         text.append(orig_rhs);
         recursive->SetOriginal(Intern(text).str());
       }
-      if (is_commandline_)
-        prev->SetOrigin(VarOrigin::COMMAND_LINE);
     }
+    // Appending is an assignment even when we can reuse the previous Var.
+    // Keep MAKEFLAGS' special transport binding when extended by a file.
+    if (!extend_makeflags)
+      prev->SetOrigin(origin);
   }
   prev->Used(this, lhs);
   if (prev->Deprecated() && *needs_assign)
@@ -705,21 +711,22 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
   bool is_export = false;
   bool is_unexport = false;
   for (;;) {
-    if (HasPrefix(var_name, "private ")) {
+    const size_t split = var_name.find_first_of(" \t");
+    if (split == std::string_view::npos)
+      break;
+    const auto modifier = var_name.substr(0, split);
+    if (modifier == "private") {
       is_private = true;
-      var_name = TrimSpace(var_name.substr(8));
-    } else if (HasPrefix(var_name, "override ")) {
+    } else if (modifier == "override") {
       is_override = true;
-      var_name = TrimSpace(var_name.substr(9));
-    } else if (HasPrefix(var_name, "export ")) {
+    } else if (modifier == "export") {
       is_export = true;
-      var_name = TrimSpace(var_name.substr(7));
-    } else if (HasPrefix(var_name, "unexport ")) {
+    } else if (modifier == "unexport") {
       is_unexport = true;
-      var_name = TrimSpace(var_name.substr(9));
     } else {
       break;
     }
+    var_name = TrimLeftSpace(var_name.substr(split));
   }
 
   Symbol var_sym = Intern(var_name);

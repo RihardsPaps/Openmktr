@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Parse each argv assignment separately from Makefile lines and directives.
 // Resume a selected branch's rule after switching to prefix-aware parsing.
 // Honor live recipe prefixes across includes and active conditional branches.
 // Recognize private modifiers and GNU shell and immediate assignment forms.
@@ -178,6 +179,21 @@ bool HasUnterminatedReference(std::string_view value) {
   return !closers.empty();
 }
 
+Value* ParseAssignmentValue(Loc loc,
+                            AssignOp op,
+                            std::string_view rhs,
+                            ParseExprOpt opt) {
+  if (op == AssignOp::COLON_EQ && opt == ParseExprOpt::NORMAL) {
+    if (Value* list = ContinuedList::Parse(loc, rhs))
+      return list;
+  }
+  if (op == AssignOp::EQ &&
+      HasUnterminatedReference(
+          opt == ParseExprOpt::ARGV ? rhs : StripRuleComment(rhs)))
+    return new DeferredParseError(loc, rhs);
+  return ParseExpr(&loc, rhs, opt);
+}
+
 }  // namespace
 
 class Parser {
@@ -196,15 +212,8 @@ class Parser {
   Parser(std::string_view buf, const char* filename, std::vector<Stmt*>* stmts)
       : buf_(buf), out_stmts_(stmts), loc_(filename, 0), fixed_lineno_(false) {}
 
-  Parser(std::string_view buf,
-         const Loc& loc,
-         std::vector<Stmt*>* stmts,
-         bool argv_assignment = false)
-      : buf_(buf),
-        out_stmts_(stmts),
-        loc_(loc),
-        fixed_lineno_(true),
-        argv_assignment_(argv_assignment) {}
+  Parser(std::string_view buf, const Loc& loc, std::vector<Stmt*>* stmts)
+      : buf_(buf), out_stmts_(stmts), loc_(loc), fixed_lineno_(true) {}
 
   void Parse(Evaluator* immediate = nullptr,
              int start_line = 1,
@@ -447,18 +456,8 @@ class Parser {
     Loc mutable_loc(loc_);
     stmt->set_loc(loc_);
     stmt->lhs = ParseExpr(&mutable_loc, lhs);
-    stmt->rhs = op == AssignOp::COLON_EQ && !argv_assignment_
-                    ? ContinuedList::Parse(mutable_loc, rhs)
-                    : nullptr;
-    if (!stmt->rhs)
-      stmt->rhs =
-          op == AssignOp::EQ &&
-                  HasUnterminatedReference(
-                      argv_assignment_ ? rhs : StripRuleComment(rhs))
-              ? static_cast<Value*>(new DeferredParseError(mutable_loc, rhs))
-              : ParseExpr(&mutable_loc, rhs,
-                          argv_assignment_ ? ParseExprOpt::ARGV
-                                           : ParseExprOpt::NORMAL);
+    stmt->rhs =
+        ParseAssignmentValue(mutable_loc, op, rhs, ParseExprOpt::NORMAL);
     stmt->orig_rhs = rhs;
     stmt->op = op;
     stmt->directive = current_directive_;
@@ -786,7 +785,6 @@ class Parser {
 
   Loc loc_;
   bool fixed_lineno_;
-  bool argv_assignment_ = false;
   Evaluator* immediate_ = nullptr;
   bool active_ = true;
 
@@ -831,13 +829,6 @@ void Parse(std::string_view buf,
   ParseNoStats(buf, loc, out_stmts);
 }
 
-void ParseArgvAssignment(std::string_view buf,
-                         const Loc& loc,
-                         std::vector<Stmt*>* out_stmts) {
-  Parser parser(buf, loc, out_stmts, true);
-  parser.Parse();
-}
-
 void ParseNoStats(std::string_view buf,
                   const Loc& loc,
                   std::vector<Stmt*>* out_stmts) {
@@ -856,11 +847,10 @@ const Parser::DirectiveMap Parser::make_directives_ = {
     {"private", &Parser::ParseModifier},  {"export", &Parser::ParseModifier},
     {"unexport", &Parser::ParseUnexport}};
 
-void ParseAssignStatement(std::string_view line,
-                          size_t sep,
-                          std::string_view* lhs,
-                          std::string_view* rhs,
-                          AssignOp* op) {
+static void ParseAssignmentName(std::string_view line,
+                                size_t sep,
+                                std::string_view* lhs,
+                                AssignOp* op) {
   CHECK(sep != 0);
   *op = AssignOp::EQ;
   size_t lhs_end = sep;
@@ -884,7 +874,39 @@ void ParseAssignStatement(std::string_view line,
       break;
   }
   *lhs = TrimSpace(line.substr(0, lhs_end));
+}
 
+AssignStmt* ParseArgvAssignment(std::string_view arg) {
+  Loc loc("*command line*", 1);
+  const size_t equal = arg.find('=');
+  if (equal == std::string_view::npos ||
+      arg.substr(0, equal).find_first_of("\r\n") != std::string_view::npos)
+    ERROR_LOC(loc, "*** invalid variable assignment.");
+  if (!equal)
+    ERROR_LOC(loc, "*** empty variable name.");
+
+  auto* stmt = new AssignStmt();
+  std::string_view lhs;
+  ParseAssignmentName(arg, equal, &lhs, &stmt->op);
+  // Only horizontal whitespace separates the operator from the value.
+  // Newlines, including leading ones, are data within this single argument.
+  auto rhs = arg.substr(equal + 1);
+  while (!rhs.empty() && (rhs.front() == ' ' || rhs.front() == '\t'))
+    rhs.remove_prefix(1);
+  stmt->set_loc(loc);
+  stmt->directive = AssignDirective::NONE;
+  stmt->lhs = ParseExpr(&loc, lhs, ParseExprOpt::ARGV);
+  stmt->rhs = ParseAssignmentValue(loc, stmt->op, rhs, ParseExprOpt::ARGV);
+  stmt->orig_rhs = rhs;
+  return stmt;
+}
+
+void ParseAssignStatement(std::string_view line,
+                          size_t sep,
+                          std::string_view* lhs,
+                          std::string_view* rhs,
+                          AssignOp* op) {
+  ParseAssignmentName(line, sep, lhs, op);
   *rhs = TrimLeftSpace(line.substr(std::min(sep + 1, line.size())));
 }
 

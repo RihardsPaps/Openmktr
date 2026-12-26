@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep carriage returns in exported assignments out of Ninja syntax.
 // Preserve literal pipes in build paths through Ninja variable expansion.
 // Exclude private global values from launcher exports.
 // Preserve grouped output completeness and invocation-local timestamp options.
@@ -233,6 +234,22 @@ std::string graph_capsule::ExpectedRetainedEmissionOwner(
 }
 
 static std::string EncodeShellScript(std::string_view script) {
+  // Ninja rejects raw CR bytes even inside a quoted shell argument. Escape
+  // backslashes too so printf never interprets escapes from the user's value.
+  if (script.find('\r') != script.npos) {
+    std::string escaped;
+    for (char c : script) {
+      if (c == '\r')
+        escaped += "\\r";
+      else if (c == '\n')
+        escaped += "\\n";
+      else if (c == '\\')
+        escaped += "\\\\";
+      else
+        escaped += c;
+    }
+    return "eval \"$(printf '%b' " + ShellQuote(escaped) + ")\"";
+  }
   std::string encoded = "eval \"$(printf '%s\\n'";
   size_t start = 0;
   while (start <= script.size()) {
@@ -250,7 +267,7 @@ static std::string EncodeShellScript(std::string_view script) {
 // Command bytes are decoded by both Ninja and sealed-script helpers. Only
 // dollars need escaping here; path escapes for spaces/colons are not script.
 static std::string EscapeCommandEnvironment(std::string prefix) {
-  if (prefix.find('\n') != std::string::npos)
+  if (prefix.find_first_of("\r\n") != std::string::npos)
     prefix = EncodeShellScript(prefix) + "; ";
   std::string escaped;
   for (char c : prefix) {
@@ -2104,7 +2121,7 @@ class NinjaGenerator {
 
       std::string encoded_script;
       std::string prefix = include_environment ? c.environment_prefix : "";
-      if (!preserve_newlines && prefix.find('\n') != std::string::npos)
+      if (!preserve_newlines && prefix.find_first_of("\r\n") != prefix.npos)
         prefix = EncodeShellScript(prefix) + "; ";
       const std::string script = prefix + c.cmd;
       if (preserve_newlines)

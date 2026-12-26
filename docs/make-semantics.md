@@ -30,10 +30,33 @@ scripts. For repeatable coverage see `tests/semantics_compat.py` and the
 
 ## Variables and paths
 
+Pass a multiline value as a single quoted argument. For example, in a POSIX
+shell, `omktr "VGX_BUILD=$settings" all` keeps embedded newlines in the
+assignment. A recursive `=` assignment still expands Make references on use.
+Use `$(value VGX_BUILD)` to read the original text.
+
+Built-in tools such as `LD` (`ld`) and `AS` (`as`) have `default` origin.
+An environment value, even an empty one, takes precedence over a default.
+`-r` disables built-in rules and keeps their variables. `-R` disables both.
+Openmktr keeps `CXX=c++` and `RANLIB=ranlib`. Commands such as `$(COMPILE.cpp)`
+expand the current compiler and flags when used in an explicit recipe.
+
 `private` keeps a binding local to its scope. For a target-specific private
 binding, prerequisites see the value that was in scope before the override.
 A private global binding can be used while reading the file and is hidden
 in target recipes.
+
+In this example, `omktr LD=ld.lld module.o` appends `-u keep_me` only when
+linking `module.o`. A change to `config` triggers the link again while
+[`.EXTRA_PREREQS`](build-tools.md#resolve-hidden-inputs-and-grouped-outputs)
+keeps `config` out of `$^`.
+
+~~~make
+module.o: private override LD += -u keep_me
+module.o: .EXTRA_PREREQS := config
+module.o: core.o runtime.a
+	$(LD) -r -o $@ $^
+~~~
 
 | Assignment | Evaluation |
 | --- | --- |

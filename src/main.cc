@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Supply implicit tool variables and carry multiline assignments to children.
 // Trace Direct and managed Ninja builds without modifying generator identity.
 // Propagate output sync, ordered directories, --eval, preloads and restart
 // counts. Disambiguate recursive goals and inspect the managed Ninja graph.
@@ -832,24 +833,74 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
                                   std::vector<Stmt*>* stmts) {
   std::string bootstrap;
   if (!g_flags.no_builtin_variables)
+    // Defaults are recursive so that later tool and flag assignments apply.
+    // Environment variables, including explicitly empty ones, take precedence.
     bootstrap =
         ("CC?=cc\n"
          "CXX?=c++\n"
+         "OBJC?=cc\n"
          "AR?=ar\n"
          "ARFLAGS?=rv\n"
+         "AS?=as\n"
+         "LD?=ld\n"
          "CPP?=$(CC) -E\n"
          "FC?=f77\n"
+         "F77?=$(FC)\n"
+         "F77FLAGS?=$(FFLAGS)\n"
+         "M2C?=m2c\n"
+         "PC?=pc\n"
          "RANLIB?=ranlib\n"
          "RM?=rm -f\n"
-         // These are GNU make's default compilation variables. Projects often
-         // reuse them in explicit pattern rules rather than spelling out the
-         // compiler command, even when they provide their own dependency flags.
-         "COMPILE.c = $(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
-         "COMPILE.f = $(FC) $(FFLAGS) $(TARGET_ARCH) -c\n"
-         "COMPILE.S = $(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c\n"
-         "LINK.c = $(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
-         "LINK.o = $(CC) $(LDFLAGS) $(TARGET_ARCH)\n"
-         "OUTPUT_OPTION = -o $@\n");
+         "LEX?=lex\n"
+         "YACC?=yacc\n"
+         "LINT?=lint\n"
+         "MAKEINFO?=makeinfo\n"
+         "TEX?=tex\n"
+         "TEXI2DVI?=texi2dvi\n"
+         "TANGLE?=tangle\n"
+         "CTANGLE?=ctangle\n"
+         "WEAVE?=weave\n"
+         "CWEAVE?=cweave\n"
+         "GET?=get\n"
+         "CO?=co\n"
+         "COFLAGS?=\n"
+         "CHECKOUT,v?=+$(if $(wildcard $@),,$(CO) $(COFLAGS) $< $@)\n"
+         ".LIBPATTERNS?=lib%.so lib%.a\n"
+         // Explicit rules also use these commands with their own prerequisites.
+         "OUTPUT_OPTION?=-o $@\n"
+         "LINK.o?=$(CC) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.c?=$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.c?=$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.cc?=$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.cc?=$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.C?=$(COMPILE.cc)\n"
+         "COMPILE.cpp?=$(COMPILE.cc)\n"
+         "LINK.C?=$(LINK.cc)\n"
+         "LINK.cpp?=$(LINK.cc)\n"
+         "COMPILE.m?=$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.m?=$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.s?=$(AS) $(ASFLAGS) $(TARGET_MACH)\n"
+         "LINK.s?=$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)\n"
+         "COMPILE.S?=$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c\n"
+         "LINK.S?=$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)\n"
+         "PREPROCESS.S?=$(CPP) $(CPPFLAGS)\n"
+         "COMPILE.f?=$(FC) $(FFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.f?=$(FC) $(FFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.F?=$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.F?=$(FC) $(FFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "PREPROCESS.F?=$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -F\n"
+         "COMPILE.r?=$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.r?=$(FC) $(FFLAGS) $(RFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "PREPROCESS.r?=$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -F\n"
+         "COMPILE.p?=$(PC) $(PFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c\n"
+         "LINK.p?=$(PC) $(PFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.def?=$(M2C) $(M2FLAGS) $(DEFFLAGS) $(TARGET_ARCH)\n"
+         "COMPILE.mod?=$(M2C) $(M2FLAGS) $(MODFLAGS) $(TARGET_ARCH)\n"
+         "LEX.l?=$(LEX) $(LFLAGS) -t\n"
+         "LEX.m?=$(LEX) $(LFLAGS) -t\n"
+         "YACC.y?=$(YACC) $(YFLAGS)\n"
+         "YACC.m?=$(YACC) $(YFLAGS)\n"
+         "LINT.c?=$(LINT) $(LINTFLAGS) $(CPPFLAGS) $(TARGET_ARCH)\n");
   bootstrap += (
       // Pretend to be GNU make 4.2.1, for compatibility.
       "MAKE_VERSION?=4.2.1\n"
@@ -914,7 +965,7 @@ static void AppendMakeOverrideValue(std::string_view value,
                                     bool simple,
                                     std::string* result) {
   for (char c : value) {
-    if (c == '\\' || c == ' ' || c == '\t')
+    if (c == '\\' || isspace(static_cast<unsigned char>(c)))
       *result += '\\';
     // Preserve literal dollars when a child parses a simple assignment.
     if (simple && c == '$')
@@ -1381,13 +1432,8 @@ static int Run(char** argv,
       // Values may change during parsing, but the names and their order
       // are fixed by argv. Keep one entry for repeated appends.
       SymbolSet seen;
-      std::vector<Stmt*> asts;
       for (std::string_view l : g_flags.cl_vars) {
-        asts.clear();
-        // Hashes and preceding backslashes in argv assignments are literal.
-        ParseArgvAssignment(l, Loc("*bootstrap*", 0), &asts);
-        CHECK(asts.size() == 1);
-        asts[0]->Eval(&ev);
+        ParseArgvAssignment(l)->Eval(&ev);
         const auto lhs = CommandLineVariableName(l);
         if (!lhs.empty()) {
           Symbol name = Intern(lhs);
