@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep phony targets independent of same-named files during execution.
 // Reuse proven compiler recipe purity across equivalent live bindings.
 // Reuse observed metadata and collect dependencies only on real compiles.
 // Order automatic goals and verify safe compiler recipes and inputs.
@@ -396,9 +397,11 @@ class Executor {
           ce_.evaluator()->Enter(FrameType::EXEC, n.output.c_str(), n.loc));
     }
     FileStamp& output_ts = visit.output;
-    output_ts = initial_timestamp ? *initial_timestamp
-                                  : FileStamp::Read(n.output.c_str());
-    if (output_ts == kNotExist && n.vpath_provider.IsValid())
+    // A phony target never takes its age (including for $?) from disk.
+    if (!n.is_phony)
+      output_ts = initial_timestamp ? *initial_timestamp
+                                    : FileStamp::Read(n.output.c_str());
+    if (!n.is_phony && output_ts == kNotExist && n.vpath_provider.IsValid())
       output_ts = FileStamp::Read(n.vpath_provider.c_str());
 
     if ((!g_flags.old_files.empty() &&
@@ -525,9 +528,8 @@ class Executor {
 
   size_t ScheduleEdge(const DepNode& n, size_t edge) {
     const size_t count = n.deps.size() + n.order_onlys.size();
-    if (count < 2 || n.is_notparallel || !n.wait_groups.empty())
-      return edge;
-    if (!g_flags.ShuffleEnabled()) {
+    if (count < 2 || n.is_notparallel || !n.wait_groups.empty() ||
+        !g_flags.ShuffleEnabled()) {
       return edge < n.deps.size() ? edge + n.order_onlys.size()
                                   : edge - n.deps.size();
     }
@@ -909,11 +911,12 @@ class Executor {
 
     bool node_failed = false;
     bool ran_recipe = false;
+    bool ignored_failure = false;
     const bool dry_run = g_flags.is_dry_run;
     // Expansion (including export side effects) is complete. Only a real
     // command can leave a partial output for interruption cleanup.
     std::string output_stamp;
-    if (!dry_run && !n.precious &&
+    if (!dry_run && !n.is_phony && !n.precious &&
         !std::all_of(commands.begin(), commands.end(),
                      [&](const Command& c) { return IsNoop(c); }))
       output_stamp = GetOutputStamp(n.output.str());
@@ -934,12 +937,12 @@ class Executor {
       const bool recursive = IsRecursiveKatiCommand(command.cmd);
       if (dry_run) {
         std::lock_guard<std::mutex> lock(output_mu_);
-        if (!command.cmd.empty() && command.cmd != ":")
+        if (!command.cmd.empty())
           printf("%s\n", command.cmd.c_str());
         fflush(stdout);
         if (!recursive && !command.force_run)
           continue;
-      } else if (command.echo && !command.cmd.empty() && command.cmd != ":") {
+      } else if (command.echo && !command.cmd.empty()) {
         if (command.verbose)
           printf("%s\n", command.display_cmd.c_str());
         else
@@ -976,11 +979,13 @@ class Executor {
       ran_recipe = !dry_run;
       const bool interrupted =
           !dry_run && (GetBuildSignal() != 0 || WIFSIGNALED(result));
-      if (interrupted && !output_stamp.empty())
-        DeleteChangedOutput(n.output.str(), output_stamp);
-      if (result == 0 && !interrupted)
+      if (result == 0 && !interrupted) {
+        if (ran_recipe && record.tracked() && &command != &commands.back())
+          record.FinishCommand(&command - commands.data());
         continue;
+      }
       if (command.ignore_error && !interrupted) {
+        ignored_failure = true;
         if (!dry_run)
           fprintf(stderr, "[%s] Error %d (ignored)\n", command.output.c_str(),
                   CommandExitStatus(result));
@@ -993,25 +998,21 @@ class Executor {
       }
       node_failed = true;
       failed_.store(true, std::memory_order_relaxed);
-      if (n.grouped) {
-        if (interrupted || n.delete_on_error) {
-          if (!output_stamp.empty())
-            DeleteChangedOutput(n.output.str(), output_stamp);
-          for (const auto& peer : peers)
-            DeleteChangedOutput(peer.first.str(), peer.second);
-        }
-      } else {
-        DeleteFailedOutput(n, output_ts);
+      if ((interrupted || n.delete_on_error) && !output_stamp.empty()) {
+        DeleteChangedOutput(n.output.str(), output_stamp);
+        for (const auto& peer : peers)
+          DeleteChangedOutput(peer.first.str(), peer.second);
       }
       if (!g_flags.keep_going)
         cancel_requested_.store(true, std::memory_order_relaxed);
       break;
     }
 
-    if (ran_recipe && !node_failed && !dry_run && record.tracked())
+    // An ignored error still cannot certify a previous compiler output.
+    if (ran_recipe && !node_failed && !ignored_failure && record.tracked())
       record.Save(n.output.str());
     if (ran_recipe && !node_failed && !bootstrap_owner.empty()) {
-      if (bootstrap_identity.empty()) {
+      if (ignored_failure || bootstrap_identity.empty()) {
         // A previous dynamic recipe can no longer certify this output.
         if (unlink((bootstrap_owner + ".success").c_str()) && errno != ENOENT)
           ERROR("cannot retire bootstrap receipt: %s", bootstrap_owner.c_str());
@@ -1020,8 +1021,9 @@ class Executor {
         WriteNinjaRecipeState(bootstrap_owner + ".success", bootstrap_identity);
       }
     }
-    FileStamp completed_ts =
-        ran_recipe ? FileStamp::Read(n.output.c_str()) : logical_ts;
+    FileStamp completed_ts = ran_recipe && !n.is_phony
+                                 ? FileStamp::Read(n.output.c_str())
+                                 : logical_ts;
     // A successful recipe counts as updating its target for this invocation,
     // even if it deliberately leaves no file behind (Automake's force rules
     // are a common example).  Dependents must observe that logical update.
@@ -1246,7 +1248,8 @@ class Executor {
       };
       auto add = [&](const DepNode* node, const char* parent) {
         struct stat metadata;
-        const bool present = ObserveFile(node->output.c_str(), &metadata);
+        const bool present =
+            !node->is_phony && ObserveFile(node->output.c_str(), &metadata);
         FileStamp timestamp =
             present ? FileStamp::FromStat(metadata) : kNotExist;
         // The ready graph is assembled before any command runs. For a regular
@@ -1431,14 +1434,6 @@ class Executor {
     return lock;
   }
 
-  void DeleteFailedOutput(const DepNode& node, FileStamp previous_ts) {
-    if (node.delete_on_error && !node.precious &&
-        FileStamp::Read(node.output.str()) != previous_ts) {
-      ScopedFilesystemEffect effect;
-      unlink(node.output.c_str());
-    }
-  }
-
   std::unique_ptr<std::mt19937> random_;
   std::unordered_map<const DepNode*, std::vector<size_t>> orders_;
   CommandEvaluator ce_;
@@ -1511,7 +1506,7 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
     pending.pop_back();
     if (!visited.insert(node->output).second)
       continue;
-    if (node->intermediate && !node->precious &&
+    if (node->intermediate && !node->is_phony && !node->precious &&
         executor.WasBuilt(node->output)) {
       ScopedFilesystemEffect effect;
       unlink(node->output.str().c_str());

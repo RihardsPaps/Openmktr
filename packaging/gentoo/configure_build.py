@@ -6,6 +6,7 @@
 import os
 from pathlib import Path
 import shlex
+import sys
 
 
 def flags(*names, required=()):
@@ -18,6 +19,7 @@ def main():
     compile_flags = flags('CPPFLAGS', 'CXXFLAGS', required=(
         '-std=c++17', '-DNOLOG', '-DOMKTR_PORTAGE', '-Wall', '-Wextra', '-stdlib=libc++',
         '-pthread', '-ffunction-sections', '-fdata-sections',
+        f'-DOMKTR_PYTHON_EXECUTABLE="{sys.executable}"',
         '-DOMKTR_NINJA_EXECUTABLE="/usr/bin/ninja-reference"'))
     # Small native tests link only a subset of the runtime. Keep the portable
     # graph's section collection so unused functions need no extra objects.

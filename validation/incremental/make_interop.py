@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Run only in the external reference image with GNU Make 4.4 or later."""
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -46,7 +48,10 @@ class MakeInterop(unittest.TestCase):
     def test_recursive_budget(self):
         for parent, child in (((OMKTR,), "gmake"),
                               (("gmake",), OMKTR), ((OMKTR,), OMKTR)):
-            for style in ("fifo", "pipe"):
+            styles = ["fifo", "pipe"]
+            if parent == (OMKTR,) and len(os.sched_getaffinity(0)) >= 2:
+                styles.append("auto")
+            for style in styles:
                 with self.subTest(parent=parent, child=child, style=style), \
                         tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -60,9 +65,21 @@ class MakeInterop(unittest.TestCase):
                         "start = time.monotonic_ns()\ntime.sleep(.15)\n"
                         "Path('log-' + sys.argv[1]).write_text("
                         "f'{start} {time.monotonic_ns()}')\n")
+                    expected = 2
+                    if style == "auto":
+                        command = [sys.executable, "-c",
+                                   "import os, sys; "
+                                   "os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2]); "
+                                   "os.execv(sys.argv[1], sys.argv[1:])", *parent]
+                        info = subprocess.check_output(
+                            [*command, "--why", "--json", "all"], cwd=root,
+                            env=self.env, timeout=10)
+                        expected = json.loads(info)["jobs"]
+                        self.assertIn(expected, (1, 2))
+                    else:
+                        command = [*parent, f"--jobserver-style={style}", "-j2"]
                     result = subprocess.run(
-                        [*parent, f"--jobserver-style={style}", "-j2"],
-                        cwd=root, env=self.env, timeout=20, capture_output=True, text=True)
+                        command, cwd=root, env=self.env, timeout=20, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result)
                     self.assertNotIn("jobserver unavailable", result.stderr)
                     intervals = [tuple(map(int, p.read_text().split()))
@@ -70,7 +87,7 @@ class MakeInterop(unittest.TestCase):
                     self.assertEqual(len(intervals), 6)
                     peak = max(sum(a <= t < b for a, b in intervals)
                                for t, _ in intervals)
-                    self.assertEqual(peak, 2, (intervals, result))
+                    self.assertEqual(peak, expected, (intervals, result))
 
 
 if __name__ == "__main__":

@@ -46,8 +46,8 @@ requires Ninja 1.13.2 or newer. Your system's `ninja` alternative may remain Sam
 installing Openmktr does not change that alternative. The portable source build
 continues to use `ninja` from `PATH` unless configured at build time with
 `OMKTR_NINJA_EXECUTABLE`.
-The current binary release archives require musl; this ebuild builds natively
-on Gentoo rather than installing those archives on glibc.
+The ebuild builds natively on Gentoo and runs workspace and comparison
+commands with the Python interpreter selected by Portage.
 
 To run Openmktr's own test suite during installation, add
 `dev-build/openmktr test` to `package.use` (or its `openmktr` snippet), and enable

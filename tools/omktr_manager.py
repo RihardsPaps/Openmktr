@@ -409,7 +409,7 @@ def trial_files(tree):
         dirs[:] = [item for item in dirs if item != '.openmktr']
         for name in names:
             path = Path(folder) / name
-            if not path.is_symlink() and path.is_file() and name != '.openmktr/build.lock':
+            if not path.is_symlink() and path.is_file():
                 info = path.stat()
                 records[str(path.relative_to(tree))] = [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     return records

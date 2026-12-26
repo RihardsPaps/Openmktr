@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Advertise a lazily created FIFO to GNU submakes at process launch.
 // Synthesize missing PWD only in the direct child's environment.
 // Launch literal compiler recipes, including quoted depfile paths, directly.
 // Forward pipe jobserver descriptors only to recursive recipe children.
@@ -409,6 +410,7 @@ int RunCommandImpl(const std::string& shell,
                          (job.reserved() ? "1" : "0")
                    : "";
   std::vector<char*> child_env;
+  std::string makeflags, mflags;
   const std::string level_env = "MAKELEVEL=" + std::to_string(make_level);
   const bool custom_env = forward_slot || make_level >= 0 ||
                           extra_env != nullptr || unset_env != nullptr;
@@ -424,6 +426,31 @@ int RunCommandImpl(const std::string& shell,
     if (unset_env != nullptr)
       for (const std::string& name : *unset_env)
         replaced.insert(name);
+    // Automatic jobs defer FIFO creation until the first real command.
+    // MAKEFLAGS can be inherited or supplied by a recursive recipe. Only
+    // update a job count in the options, never a user variable after "--".
+    auto append = [&](std::string_view entry) {
+      if (fifo && *fifo && g_flags.automatic_jobs &&
+          g_flags.jobserver_auth.empty() &&
+          (HasPrefix(entry, "MAKEFLAGS=") || HasPrefix(entry, "MFLAGS="))) {
+        auto options = entry.substr(entry.find('=') + 1);
+        options = options.substr(0, options.find(" -- "));
+        if (options.find("--jobserver-auth=") == options.npos) {
+          auto& flags = HasPrefix(entry, "MAKEFLAGS=") ? makeflags : mflags;
+          const std::string jobs = "-j" + std::to_string(g_flags.num_jobs);
+          for (auto word : WordScanner(options)) {
+            if (word == jobs) {
+              flags = entry;
+              flags.insert(word.data() - entry.data(),
+                           "--jobserver-auth=fifo:" + std::string(fifo) + " ");
+              child_env.push_back(flags.data());
+              return;
+            }
+          }
+        }
+      }
+      child_env.push_back(const_cast<char*>(entry.data()));
+    };
     for (char** entry = environ; *entry != nullptr; ++entry) {
       const std::string_view inherited(*entry);
       if (replaced.count(inherited.substr(0, inherited.find('='))) != 0)
@@ -432,7 +459,7 @@ int RunCommandImpl(const std::string& shell,
         continue;
       if (make_level >= 0 && strncmp(*entry, "MAKELEVEL=", 10) == 0)
         continue;
-      child_env.push_back(*entry);
+      append(inherited);
     }
     if (forward_slot)
       child_env.push_back(const_cast<char*>(reserved_env.c_str()));
@@ -444,7 +471,7 @@ int RunCommandImpl(const std::string& shell,
         // A make export must not add a second, stale copy of the variable.
         if (forward_slot && HasPrefix(entry, "KATI_JOBSERVER_RESERVED="))
           continue;
-        child_env.push_back(const_cast<char*>(entry.c_str()));
+        append(entry);
       }
     }
     child_env.push_back(nullptr);

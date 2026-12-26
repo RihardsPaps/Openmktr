@@ -240,7 +240,8 @@ class BuildCorrectness(unittest.TestCase):
                 self.assertTrue((self.directory / "out.o").is_file())
                 graph = (self.directory / ".openmktr/ninja/build.ninja").read_text()
                 if wrapper_name in ("ccache", "sccache"):
-                    self.assertIn("omktr_depfile = out.d.tmp\n", graph)
+                    self.assertRegex(graph,
+                                     r"omktr_depfile = .*\.kati-inferred-deps[^\n]*\.tmp\n")
                 else:
                     self.assertNotIn("omktr_depfile =", graph)
         self.directory = root
@@ -302,8 +303,8 @@ class BuildCorrectness(unittest.TestCase):
         self.direct(*command)
         self.assertEqual((self.directory / "out.o").read_bytes(), b"cached object")
         self.assertFalse((self.directory / "out.d").exists())
-        self.assertIn("omktr_depfile = out.d.tmp\n",
-                      (self.directory / ".openmktr/ninja/build.ninja").read_text())
+        self.assertRegex((self.directory / ".openmktr/ninja/build.ninja").read_text(),
+                         r"omktr_depfile = .*\.kati-inferred-deps[^\n]*\.tmp\n")
         (self.directory / "out.o").unlink()
         (self.directory / "cached.o").unlink()
         self.direct(*command)
@@ -769,8 +770,8 @@ class BuildCorrectness(unittest.TestCase):
         header = self.directory / "header.h"
         header.write_text("#define VALUE 1\n")
         self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "-j2", "all")
-        self.assertIn("omktr_depfile = out.d.tmp\n",
-                      (self.directory / ".openmktr/ninja/build.ninja").read_text())
+        self.assertRegex((self.directory / ".openmktr/ninja/build.ninja").read_text(),
+                         r"omktr_depfile = .*\.kati-inferred-deps[^\n]*\.tmp\n")
         original = (self.directory / "out.o").read_bytes()
         header.write_text("#define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2
@@ -786,8 +787,8 @@ class BuildCorrectness(unittest.TestCase):
         header = self.directory / "header.inc"
         header.write_text("%define VALUE 1\n")
         self.direct("--ninja", "--internal-enable-graph-optimization=depfiles", "-j2", "all")
-        self.assertIn("omktr_depfile = out.d.tmp\n",
-                      (self.directory / ".openmktr/ninja/build.ninja").read_text())
+        self.assertRegex((self.directory / ".openmktr/ninja/build.ninja").read_text(),
+                         r"omktr_depfile = .*\.kati-inferred-deps[^\n]*\.tmp\n")
         original = (self.directory / "out.o").read_bytes()
         header.write_text("%define VALUE 2\n")
         future = (self.directory / "out.o").stat().st_mtime + 2

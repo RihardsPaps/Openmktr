@@ -747,7 +747,7 @@
   },
   "delete_on_error.mk:test:ninja": {
     "files": [],
-    "output": "[1/1] build file\nFAILED: [code=1] file \ncd '<TESTDIR>' && '<KATI>' --internal-run-recipe '/bin/sh' '-c' '( cd '\\''<TESTDIR>'\\'' && if [ -r '\\''././env.sh'\\'' ]; then . '\\''././env.sh'\\''; fi; if [ \"${KATI_RECIPE_CHANGED:-0}\" != 1 ] && [ -e '\\''file'\\'' ]; then :; else (touch file ) && (false ); fi ); kati_status=$?; if [ $kati_status -ne 0 ] && [ -e '\\''file'\\'' ] && [ ! -d '\\''file'\\'' ]; then rm -f '\\''file'\\''; fi; exit $kati_status' '<TESTDIR>/file' '<TESTDIR>/./.kati_recipes/aad01178f02a6a23'\nninja: build stopped: subcommand failed.\n",
+    "output": "[1/1] build file\nFAILED: [code=1] file \ncd '<TESTDIR>' && '<KATI>' --internal-run-recipe '/bin/sh' '-c' 'omktr_peer_0=$('\\''<KATI>'\\'' --internal-output-stamp '\\''file'\\'') || exit 1; ( cd '\\''<TESTDIR>'\\'' && if [ -r '\\''././env.sh'\\'' ]; then . '\\''././env.sh'\\''; fi; if [ \"${KATI_RECIPE_CHANGED:-0}\" != 1 ] && [ -e '\\''file'\\'' ]; then :; else (touch file ) && (false ); fi ); kati_status=$?; if [ $kati_status -ne 0 ]; then '\\''<KATI>'\\'' --internal-delete-changed-output '\\''file'\\'' \"$omktr_peer_0\"; fi; exit $kati_status' '<TESTDIR>/file' '<TESTDIR>/./.kati_recipes/aad01178f02a6a23'\nninja: build stopped: subcommand failed.\n",
     "status": 1
   },
   "deprecated_export.mk:test:direct": {

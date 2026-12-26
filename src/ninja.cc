@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Protect phony names on failure and respect compiler dependency targets.
 // Share compiler driver recognition without expanding inferred depfiles.
 // Honor declared directory recipes before adopting Ninja-created parents.
 // Capture missing user-header dependencies during literal compilation.
@@ -157,6 +158,7 @@
 #include "graph_optimization.h"
 #include "import_observer.h"
 #include "regen.h"
+#include "rule.h"
 #include "scoped_fd.h"
 
 #ifndef OMKTR_NINJA_EXECUTABLE
@@ -315,22 +317,20 @@ static bool EnsureDirectory(std::string_view path) {
   return true;
 }
 
-static bool ParseCompiler(std::string*,
-                          std::string*,
-                          bool,
-                          bool,
-                          CompileAction*);
+static bool ParseCompiler(std::string_view, std::string*, bool, CompileAction*);
 
-bool GetDepfileFromCommand(std::string* cmd,
+bool GetDepfileFromCommand(std::string_view cmd,
                            std::string* out,
-                           bool relaxed_flags,
-                           bool copy_for_makefile) {
-  return ParseCompiler(cmd, out, relaxed_flags, copy_for_makefile, nullptr);
+                           bool relaxed_flags) {
+  return ParseCompiler(cmd, out, relaxed_flags, nullptr);
+}
+
+bool CompileAction::Produces(std::string_view target) const {
+  return output == target || GoalPath(output) == GoalPath(target);
 }
 
 bool ParseCompileAction(const std::string& command, CompileAction* action) {
-  std::string copy = command;
-  return ParseCompiler(&copy, nullptr, true, false, action);
+  return ParseCompiler(command, nullptr, true, action);
 }
 
 std::string CompileAction::DependencyFlags(const std::string& file) {
@@ -339,10 +339,9 @@ std::string CompileAction::DependencyFlags(const std::string& file) {
 
 // Infer only a literal compiler invocation. Shell syntax, response files and
 // unknown wrappers require explicit .KATI_DEPFILE metadata.
-static bool ParseCompiler(std::string* cmd,
+static bool ParseCompiler(std::string_view cmd,
                           std::string* out,
                           bool relaxed_flags,
-                          bool copy_for_makefile,
                           CompileAction* action) {
   std::vector<std::string> owned_words;
   std::vector<std::string_view> words;
@@ -351,7 +350,7 @@ static bool ParseCompiler(std::string* cmd,
     char quote = 0;
     bool escaped = false;
     bool started = false;
-    for (char c : *cmd) {
+    for (char c : cmd) {
       if (escaped) {
         if (c != '\n')
           word += c;
@@ -392,11 +391,11 @@ static bool ParseCompiler(std::string* cmd,
       words.emplace_back(word);
   } else {
     size_t start = 0;
-    for (size_t i = 0; i <= cmd->size(); ++i) {
-      const char c = i == cmd->size() ? ' ' : (*cmd)[i];
+    for (size_t i = 0; i <= cmd.size(); ++i) {
+      const char c = i == cmd.size() ? ' ' : cmd[i];
       if (c == ' ' || c == '\t') {
         if (i > start)
-          words.emplace_back(cmd->data() + start, i - start);
+          words.emplace_back(cmd.data() + start, i - start);
         start = i + 1;
       } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                    (c >= '0' && c <= '9') ||
@@ -494,7 +493,7 @@ static bool ParseCompiler(std::string* cmd,
           flattened += ' ';
         flattened += k == i ? bytes : ShellQuote(std::string(words[k]));
       }
-      if (!ParseCompiler(&flattened, nullptr, true, false, action))
+      if (!ParseCompiler(flattened, nullptr, true, action))
         return false;
       action->infer_dependencies = false;
       action->arguments = std::move(owned_words);
@@ -515,14 +514,30 @@ static bool ParseCompiler(std::string* cmd,
         depfile = value;
       else
         output = value;
+    } else if (HasPrefix(word, "-MT") || HasPrefix(word, "-MQ")) {
+      auto value = word.substr(3);
+      if (value.empty()) {
+        if (++i == words.size())
+          return false;
+        value = words[i];
+      }
+      // Repeated switches put multiple names on the same dependency rule.
+      if (action && action->dep_target.empty()) {
+        if (HasPrefix(word, "-MT")) {
+          const auto names = Rule::QuotedPaths(value);
+          if (!names.empty())
+            action->dep_target = names.front();
+        } else {
+          action->dep_target = value;
+        }
+      }
     } else if (word == "-I" || word == "-D" || word == "-U" ||
                word == "-include" || word == "-imacros" || word == "-isystem" ||
                word == "-iquote" || word == "-idirafter" ||
                word == "-isysroot" || word == "-target" || word == "-x" ||
                (action && (word == "--sysroot" || word == "--target" ||
                            word == "-B" || word == "-include-pch" ||
-                           word == "-resource-dir" || word == "-arch")) ||
-               word == "-MT" || word == "-MQ") {
+                           word == "-resource-dir" || word == "-arch"))) {
       // Option operands must never be mistaken for dependency flags.
       if (++i == words.size())
         return false;
@@ -546,7 +561,7 @@ static bool ParseCompiler(std::string* cmd,
     action->output = output.empty()
                          ? std::string(StripExt(Basename(source))) + ".o"
                          : std::string(output);
-    if (dependencies)
+    if (dependencies && depfile != "/dev/null" && !HasSuffix(source, ".s"))
       action->depfile = depfile.empty()
                             ? std::string(StripExt(action->output)) + ".d"
                             : std::string(depfile);
@@ -578,17 +593,9 @@ static bool ParseCompiler(std::string* cmd,
   }
   std::string detected = depfile.empty() ? std::string(StripExt(output)) + ".d"
                                          : std::string(depfile);
-  if (detected == "-" || detected.front() == '-')
+  if (detected == "/dev/null" || detected.front() == '-')
     return false;
-  if (copy_for_makefile) {
-    // Ninja consumes our copy; keep the original for Makefile include
-    // directives.
-    *cmd = "( " + *cmd + " ) && cp " + ShellQuote(detected) + " " +
-           ShellQuote(detected + ".tmp");
-    *out = detected + ".tmp";
-  } else {
-    *out = std::move(detected);
-  }
+  *out = std::move(detected);
   return true;
 }
 
@@ -654,7 +661,7 @@ static std::vector<InferredCompiler> GetCompilersFromRecipe(
     // invocation and must never be replaced independently.
     std::string command(recipe.substr(begin, end - begin));
     std::string depfile;
-    if (GetDepfileFromCommand(&command, &depfile, true, false))
+    if (GetDepfileFromCommand(command, &depfile, true))
       result.push_back({begin, end, std::move(depfile)});
   };
   size_t begin = 0;
@@ -2188,17 +2195,21 @@ class NinjaGenerator {
     }
   }
 
-  bool GetDepfile(const DepNode* node,
-                  std::string* cmd_buf,
-                  std::string* depfile) {
-    if (node->depfile_var) {
-      node->depfile_var->Eval(ev_, depfile);
-      return true;
-    }
-    if (!g_flags.GraphOptimizationEnabled("depfiles"))
-      return false;
+  // Ninja owns the scratch stream it consumes. In particular it may remove
+  // it, so never use the project's depfile or an adjacent .tmp file.
+  std::string DependencyStream(const DepNode* node) {
+    std::string path;
+    AbsPath(GetFilename(".kati-inferred-deps%s-") +
+                GraphDigest(node->output.str()) + ".tmp",
+            &path);
+    return path;
+  }
 
-    return GetDepfileFromCommand(cmd_buf, depfile, true);
+  void RecordDepfile(const std::string& path) {
+    EmissionDepfile(path);
+    std::string absolute;
+    AbsPath(path, &absolute);
+    EmissionDepfile(absolute);
   }
 
   std::string StableEmissionPath() const {
@@ -2846,10 +2857,8 @@ class NinjaGenerator {
           CompileAction action;
           if (ParseCompileAction(commands.front().cmd, &action) &&
               action.infer_dependencies &&
-              action.output == node->output.str()) {
-            AbsPath(GetFilename(".kati-inferred-deps%s-") +
-                        GraphDigest(node->output.str()) + ".tmp",
-                    &inferred_depfile);
+              action.Produces(node->output.str())) {
+            inferred_depfile = DependencyStream(node);
             depfile_commands = commands;
             depfile_commands.front().cmd +=
                 CompileAction::DependencyFlags(inferred_depfile);
@@ -2857,19 +2866,12 @@ class NinjaGenerator {
           }
         } else if (!ambiguous && count) {
           inferred_depfile_from_recipe = true;
-          if (count == 1) {
-            for (const auto& candidates : compilers)
-              if (!candidates.empty())
-                inferred_depfile = candidates.front().depfile + ".tmp";
-          } else {
-            const std::string stream = GetFilename(".kati-inferred-deps%s-") +
-                                       GraphDigest(node->output.str()) + ".tmp";
-            AbsPath(stream, &inferred_depfile);
-          }
+          inferred_depfile = DependencyStream(node);
           depfile_commands = commands;
           for (size_t i = 0; i < compilers.size(); ++i) {
             for (auto compiler = compilers[i].rbegin();
                  compiler != compilers[i].rend(); ++compiler) {
+              RecordDepfile(compiler->depfile);
               const std::string original = depfile_commands[i].cmd.substr(
                   compiler->begin, compiler->end - compiler->begin);
               const std::string capture =
@@ -2905,22 +2907,14 @@ class NinjaGenerator {
         cmd_buf = "rm -f " + EscapeNinja(ShellQuote(depfile)) + " && ( " +
                   cmd_buf + " )";
         has_depfile = true;
+      } else if (node->depfile_var) {
+        node->depfile_var->Eval(ev_, &depfile);
+        has_depfile = true;
       } else {
-        has_depfile = GetDepfile(node, &cmd_buf, &depfile);
+        has_depfile = false;
       }
-      if (has_depfile) {
-        EmissionDepfile(depfile);
-        if (HasSuffix(depfile, ".d.tmp")) {
-          const std::string original = depfile.substr(0, depfile.size() - 4);
-          EmissionDepfile(original);
-          std::string original_absolute;
-          AbsPath(original, &original_absolute);
-          EmissionDepfile(original_absolute);
-        }
-        std::string absolute;
-        AbsPath(depfile, &absolute);
-        EmissionDepfile(absolute);
-      }
+      if (has_depfile)
+        RecordDepfile(depfile);
       if (has_depfile && g_flags.import_root) {
         std::string absolute;
         AbsPath(depfile, &absolute);
@@ -3300,10 +3294,8 @@ class NinjaGenerator {
       // including the graph's environment snapshot.
       cmd_buf = working_prefix_ + cmd_buf;
 
-      const std::string output = ShellQuote(node->output.str());
-
-      if (node->delete_on_error && !node->precious && node->grouped) {
-        // A failed multi-output generator may leave only some peers changed.
+      if (node->delete_on_error && !node->is_phony && !node->precious) {
+        // A failed generator may leave existing outputs unchanged.
         std::string before, cleanup;
         size_t index = 0;
         auto track = [&](Symbol file) {
@@ -3320,15 +3312,7 @@ class NinjaGenerator {
         cmd_buf = before + "( " + cmd_buf +
                   " ); kati_status=$$?; if [ $$kati_status -ne 0 ]; then " +
                   cleanup + "fi; exit $$kati_status";
-      } else if (node->delete_on_error && !node->precious) {
-        cmd_buf = "( " + cmd_buf +
-                  " ); kati_status=$$?; "
-                  "if [ $$kati_status -ne 0 ] && [ -e " +
-                  output + " ] && [ ! -d " + output + " ]; then rm -f " +
-                  output + "; fi; exit $$kati_status";
       }
-      // Every ordinary Ninja recipe participates in the same budget as
-      // recursive executors. A recursive boundary holds no token itself.
       // The helper forwards one live reservation to indirect child builds.
       const bool token_recipe =
           !use_local_pool &&

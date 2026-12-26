@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain negative resolver probes for Direct graph reuse.
 // Read bounded recipe records without allocating a separate stdio stream.
 // Share metadata probes with implicit-rule projection validation.
 // Batch literal wildcard probes without sharing the glob cache with workers.
@@ -274,6 +275,20 @@ bool ScopedFileObservations::valid() const {
          SessionService<FilesystemSession>().effects.load(
              std::memory_order_acquire) == 0;
 }
+bool ScopedFileObservations::CollectMissing(
+    std::unordered_set<std::string>* paths) const {
+  if (!valid())
+    return false;
+  for (const auto& [path, file] : state_->files) {
+    if (!file.error)
+      continue;
+    if (file.error != ENOENT)
+      return false;
+    paths->insert(path);
+  }
+  return true;
+}
+
 std::unordered_map<std::string, std::string>
 ScopedFileObservations::Identities() const {
   std::unordered_map<std::string, std::string> result;

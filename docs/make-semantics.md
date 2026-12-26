@@ -110,6 +110,7 @@ Openmktr uses automatic parallelism. A fixed `-jN` or `--jobs=N` overrides
 inherited `MAKEFLAGS` job counts, which override `KATI_JOBS`. Bare `-j`
 requests the automatic limit. In direct builds with automatic jobs, goals
 run in command-line order and independent prerequisites run concurrently.
+This order survives restarts after remaking included Makefiles.
 Use two invocations for destructive and constructive phases when a fixed
 budget or Ninja could allow goals to overlap. CPU affinity and visible Linux cgroup quotas cap that
 limit. Fractional quotas round up. If affinity is unavailable, the online
@@ -138,7 +139,8 @@ for a managed Ninja build.
 Openmktr can join a [GNU Make jobserver](https://www.gnu.org/software/make/manual/html_node/Job-Slots.html)
 advertised through `MAKEFLAGS`. With `-jN` for N greater than one, the
 default transport is a FIFO. Select `--jobserver-style=pipe` for pipe-based
-clients. With automatic jobs, Openmktr creates a shared FIFO on demand.
+clients. With automatic jobs, Openmktr creates a shared FIFO on demand
+and advertises it in the child’s `MAKEFLAGS`.
 
 For other build tools, mark the recursive recipe with `+`, as in
 `+gmake -C child`. Only recursive recipes receive the pipe

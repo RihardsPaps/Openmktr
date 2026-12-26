@@ -156,6 +156,9 @@ identity digest in one per-output record. They discard the temporary depfile
 even if compilation fails. A missing or invalid record triggers verification
 by rebuilding. Neither `-n` nor `-q` runs a dependency scan. Explicit
 dependency options, response files and wrappers bypass automatic collection.
+Direct builds honor literal `-MT` and `-MQ` targets and capture inputs before
+a later recipe line moves the depfile. Sending dependencies to `/dev/null`
+leaves header tracking to the Makefile.
 A newly added header that shadows an existing include, or a change in a
 system header excluded by `-MMD`, can still require a clean rebuild.
 
@@ -243,9 +246,10 @@ observed inputs. An explicit Makefile dependency also orders generated inputs
 on the first build and works with other Make implementations.
 
 For Ninja, explicit `.KATI_DEPFILE` metadata takes precedence. If a project
-already uses `-MD` or `-MMD` with a recognized `-o`, Ninja consumes a copy of
-the depfile and the original remains available to Makefile includes. Otherwise,
-the same [automatic header collection](#track-compiler-commands) applies to
+already uses `-MD` or `-MMD` with a recognized `-o`, Ninja consumes a copy
+of the depfile in the graph directory. The original stays available for
+Makefile includes, and adjacent project files such as `main.d.tmp` stay intact.
+Otherwise, the same [automatic header collection](#track-compiler-commands) applies to
 eligible single-command rules. Ninja consumes the result in its dependency
 log. Use explicit metadata for ambiguous commands.
 

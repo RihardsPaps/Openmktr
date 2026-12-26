@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use all normal prerequisites for $? on phony targets in both modes.
 // Reuse proven compiler recipe purity across equivalent live bindings.
 // Respect scoped unexports when reusing literal recipe environments.
 // Use the same compiler driver names as the direct recipe launcher.
@@ -4187,19 +4188,25 @@ void AutoLessVar::Eval(Evaluator* ev, std::string* s) const {
     *s += EffectivePrerequisite(ev, n, ai[0]).str();
 }
 
-void AutoHatVar::Eval(Evaluator* ev, std::string* s) const {
-  const DepNode* n = ce_->current_dep_node();
+static void AppendUniquePrerequisites(CommandEvaluator* ce,
+                                      Evaluator* ev,
+                                      std::string* s) {
+  const DepNode* n = ce->current_dep_node();
   if (!n)
     return;
   SymbolSet seen;
   WordWriter ww(s);
-  for (Symbol ai : ce_->first_mentions()) {
+  for (Symbol ai : ce->first_mentions()) {
     ai = EffectivePrerequisite(ev, n, ai);
     if (!seen.exists(ai)) {
       seen.insert(ai);
       ww.Write(ai.str());
     }
   }
+}
+
+void AutoHatVar::Eval(Evaluator* ev, std::string* s) const {
+  AppendUniquePrerequisites(ce_, ev, s);
 }
 
 void AutoPlusVar::Eval(Evaluator* ev, std::string* s) const {
@@ -4222,6 +4229,10 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
   const DepNode* n = ce_->current_dep_node();
   if (!n || ce_->actual_inputs().empty())
     return;
+  if (n->is_phony) {
+    AppendUniquePrerequisites(ce_, ev, s);
+    return;
+  }
 
   if (ev->avoid_io()) {
     std::unordered_set<std::string_view> seen;

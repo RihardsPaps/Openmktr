@@ -7,12 +7,14 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "dep.h"
 
 class Evaluator;
+class ScopedFileObservations;
 struct Command;
 
 bool EnsureStateDirectory();
@@ -29,13 +31,20 @@ class CompilerRecord {
                     bool infer);
   bool tracked() const { return tracked_; }
   void Prepare(std::vector<Command>* commands);
+  void FinishCommand(size_t index);
   void Save(std::string_view target) const;
 
  private:
   bool Inputs(const std::vector<std::string>& discovered,
               std::string* digest) const;
   bool tracked_ = false;
-  std::vector<std::pair<std::string, std::string>> explicit_deps_;
+  struct Depfile {
+    std::string path;
+    std::string target;
+    size_t index;
+    std::vector<std::string> captured;
+  };
+  std::vector<Depfile> explicit_deps_;
   size_t capture_ = std::string::npos;
   std::string temporary_;
   std::string command_record_;
@@ -48,6 +57,7 @@ class RecursiveCache {
   explicit RecursiveCache(const std::string& arguments);
   ~RecursiveCache();
   bool Reuse();
+  void ObserveResolution(const ScopedFileObservations& observations);
   void Save(const std::vector<NamedDepNode>& roots, Evaluator* ev);
   RecursiveCache(const RecursiveCache&) = delete;
   RecursiveCache& operator=(const RecursiveCache&) = delete;
@@ -56,6 +66,7 @@ class RecursiveCache {
   bool Lock();
   int lock_ = -1;
   std::string key_;
+  std::unordered_set<std::string> missing_candidates_;
   // Views remain owned by certificate_ through Save. They certify eligibility
   // only: returning a no-op still requires every input/graph identity to match.
   std::string certificate_;

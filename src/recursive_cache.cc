@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
@@ -157,7 +158,8 @@ bool SafeCommand(std::string_view source, Evaluator* ev) {
 
 bool SafeFile(const Makefile& file,
               Evaluator* ev,
-              const std::unordered_set<std::string>& files) {
+              const std::unordered_set<std::string>& files,
+              const std::unordered_set<std::string>& missing) {
   COLLECT_STATS("recursive cache eligibility time");
   if (!file.Exists())
     return false;
@@ -174,16 +176,16 @@ bool SafeFile(const Makefile& file,
           name == "MAKEFLAGS" || name == "MAKEOVERRIDES")
         return false;
     } else if (const auto* include = dynamic_cast<const IncludeStmt*>(stmt)) {
-      if (!include->expr->IsLiteral() || !include->should_exist ||
-          include->expr->GetLiteralValueUnsafe().find_first_of("*?[$\\") !=
+      if (!include->expr->IsLiteral() ||
+          include->expr->GetLiteralValueUnsafe().find_first_of("*?[$~\\") !=
               std::string_view::npos)
         return false;
-      // Search-path resolution can change when a previously absent nearer
-      // include appears. Until misses are tracked, require the direct spelling
-      // to be present in the evaluated source set.
+      // Require a directly resolved source or a recorded literal miss.
+      // A search through -I can change when a nearer match appears.
       for (std::string_view name :
            WordScanner(include->expr->GetLiteralValueUnsafe()))
-        if (!files.count(std::string(name)))
+        if (!files.count(std::string(name)) &&
+            (include->should_exist || !missing.count(std::string(name))))
           return false;
     } else if (const auto* rule = dynamic_cast<const RuleStmt*>(stmt)) {
       if (!rule->lhs->IsLiteral() || rule->sep != RuleStmt::SEP_NULL)
@@ -348,9 +350,21 @@ bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
   };
   if (!observe(discovered))
     return false;
-  for (const auto& [depfile, output] : explicit_deps_) {
+  for (const auto& depfile : explicit_deps_) {
+    // Later recipe lines can move or replace the compiler's depfile.
+    // In this case discovered holds the inputs as written by the compiler.
+    // Check the final path too, including its presence or absence.
+    if (depfile.index != std::string::npos) {
+      const auto identity = GetFileIdentity(depfile.path);
+      if (identity == "unreadable" || discovered.empty())
+        return false;
+      AppendGraphString(depfile.path, &identities);
+      AppendGraphString(identity, &identities);
+      continue;
+    }
     std::vector<std::string> inputs;
-    if (!ReadCompilerDependencies(depfile, output, &inputs) || !observe(inputs))
+    if (!ReadCompilerDependencies(depfile.path, depfile.target, &inputs) ||
+        !observe(inputs))
       return false;
   }
   *digest = GraphDigest(identities);
@@ -371,9 +385,11 @@ const char* CompilerRecord::Check(std::string_view target,
     if (!compile)
       continue;
     if (!action.depfile.empty() && action.depfile != "-")
-      explicit_deps_.emplace_back(std::move(action.depfile),
-                                  std::move(action.output));
-    else if (infer && action.infer_dependencies && action.output == target &&
+      explicit_deps_.push_back({std::move(action.depfile),
+                                action.DependencyTarget(),
+                                i + 1 < commands.size() ? i : std::string::npos,
+                                {}});
+    else if (infer && action.infer_dependencies && action.Produces(target) &&
              !command.ignore_error) {
       if (capture_ != std::string::npos)
         infer = false;
@@ -444,7 +460,7 @@ const char* CompilerRecord::Check(std::string_view target,
   }
   std::string inputs;
   const bool needs_discovery = capture_ != std::string::npos;
-  if (needs_discovery != !discovered.empty() || !Inputs(discovered, &inputs))
+  if ((needs_discovery && discovered.empty()) || !Inputs(discovered, &inputs))
     return "outdated: compiler dependency data unavailable";
   return expected == inputs ? nullptr : "outdated: compiler inputs changed";
 }
@@ -461,6 +477,15 @@ void CompilerRecord::Prepare(std::vector<Command>* commands) {
   (*commands)[capture_].cmd += CompileAction::DependencyFlags(temporary_);
 }
 
+void CompilerRecord::FinishCommand(size_t index) {
+  for (auto& depfile : explicit_deps_) {
+    if (depfile.index == index &&
+        !ReadCompilerDependencies(depfile.path, depfile.target,
+                                  &depfile.captured))
+      depfile.captured.clear();
+  }
+}
+
 void CompilerRecord::Save(std::string_view target) const {
   if (command_record_.empty())
     return;
@@ -472,6 +497,14 @@ void CompilerRecord::Save(std::string_view target) const {
       (temporary_.empty() ||
        !ReadCompilerDependencies(temporary_, std::string(target), &discovered)))
     return;
+  for (const auto& depfile : explicit_deps_) {
+    if (depfile.index != std::string::npos) {
+      if (depfile.captured.empty())
+        return;
+      discovered.insert(discovered.end(), depfile.captured.begin(),
+                        depfile.captured.end());
+    }
+  }
   std::string inputs;
   if (!Inputs(discovered, &inputs))
     return;
@@ -521,7 +554,7 @@ RecursiveCache::RecursiveCache(const std::string& arguments) {
   char cwd[4096];
   if (!getcwd(cwd, sizeof(cwd)))
     return;
-  Put(&key_, "OMKTR-NOOP-3");
+  Put(&key_, "OMKTR-NOOP-4");
   Put(&key_, cwd);
   Put(&key_, arguments);
   Put(&key_, GetFileIdentity(g_flags.executable_path));
@@ -579,14 +612,22 @@ bool RecursiveCache::Reuse() {
   uint32_t count;
   if (!GetInt(&input, &count) || count > kMaxEntries)
     return false;
-  bool unchanged = true;
+  // Views remain valid until all workers have joined. Keep the serial path
+  // for small graphs and when a parent already owns the parallel budget.
+  struct Check {
+    std::string_view path, identity;
+  };
+  std::vector<Check> checks;
+  if (count > input.size() / (3 * sizeof(uint32_t)))
+    return false;
+  checks.reserve(count);
   std::unordered_map<std::string, std::string_view> sources;
   for (uint32_t i = 0; i < count; ++i) {
     std::string_view path, identity, contents;
     if (!Get(&input, &path) || !Get(&input, &identity) ||
         !Get(&input, &contents) || identity == "unreadable")
       return false;
-    unchanged &= GetFileIdentity(path) == identity;
+    checks.push_back({path, identity});
     if (!contents.empty()) {
       // An explicit kind marker distinguishes even an empty Makefile from a
       // graph-only record. Never infer eligibility from filesystem metadata.
@@ -609,6 +650,22 @@ bool RecursiveCache::Reuse() {
   // can prove source eligibility later, but only after normal evaluation has
   // read exactly the same complete source set and Save rechecks those bytes.
   eligible_sources_ = std::move(sources);
+  std::atomic<bool> unchanged{true};
+  auto validate = [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end && unchanged.load(std::memory_order_relaxed);
+         ++i) {
+      if (GetFileIdentity(checks[i].path) != checks[i].identity) {
+        unchanged.store(false, std::memory_order_relaxed);
+        break;
+      }
+    }
+  };
+  if (checks.size() < 2048 || g_flags.num_jobs <= 1 || g_flags.make_level ||
+      !g_flags.jobserver_auth.empty())
+    validate(0, checks.size());
+  else
+    VisitFileBatches(checks.size(), kFileBatch, std::min(8, g_flags.num_jobs),
+                     validate);
   if (!unchanged)
     return false;
   for (const auto& [path, contents] : eligible_sources_) {
@@ -626,6 +683,14 @@ bool RecursiveCache::Reuse() {
   return true;
 }
 
+// New implicit producers can change rule selection even when every
+// declared input and the included Makefiles themselves are unchanged.
+void RecursiveCache::ObserveResolution(
+    const ScopedFileObservations& observations) {
+  if (!key_.empty() && !observations.CollectMissing(&missing_candidates_))
+    key_.clear();
+}
+
 void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
                           Evaluator* ev) {
   if (key_.empty() || MakefileCacheManager::Get().requires_evaluation())
@@ -635,8 +700,45 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
   // Such absent search candidates are not part of a no-op certificate yet.
   if (ev->LookupVar(Intern("VPATH"))->IsDefined())
     return;
+  // Collect each node once while checking for cycles. Reject volatile
+  // targets before inspecting every source and rule on a phony build.
+  std::vector<const DepNode*> plan;
+  std::unordered_map<const DepNode*, bool> complete;
+  std::function<bool(const DepNode*, size_t)> collect = [&](const DepNode* node,
+                                                            size_t depth) {
+    if (depth > 512 || (node->is_phony && (depth || !node->cmds.empty())))
+      return false;
+    auto [entry, inserted] = complete.try_emplace(node, false);
+    if (!inserted)
+      return entry->second;
+    for (const auto& dep : node->deps)
+      if (!collect(dep.second, depth + 1))
+        return false;
+    for (const auto& dep : node->order_onlys)
+      if (!collect(dep.second, depth + 1))
+        return false;
+    complete.at(node) = true;
+    plan.push_back(node);
+    return true;
+  };
+  std::unordered_set<const DepNode*> root_nodes;
+  for (const auto& root : roots) {
+    if (!collect(root.second, 0))
+      return;
+    root_nodes.insert(root.second);
+  }
   std::unordered_set<std::string> files;
   MakefileCacheManager::Get().GetAllFilenames(&files);
+  // The include remake pass already excludes generated Makefiles. An
+  // optional literal miss can be certified only if there was no search
+  // path and the recipe did not create the file after evaluation.
+  std::unordered_set<std::string> missing;
+  for (const auto& include : ev->missing_includes()) {
+    if (include.required || !g_flags.include_dirs.empty() ||
+        GetFileIdentity(include.filename) != "missing")
+      return;
+    missing.insert(include.filename);
+  }
   std::unordered_set<Symbol> outputs;
   for (const Rule* rule : ev->rules()) {
     if (rule->is_suffix_rule || !rule->output_patterns.empty() ||
@@ -648,29 +750,21 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
         return;
     }
   }
-  std::unordered_map<const DepNode*, int> colors;
-  std::function<bool(const DepNode*, size_t)> acyclic = [&](const DepNode* node,
-                                                            size_t depth) {
-    if (depth > 512 || colors[node] == 1)
-      return false;
-    if (colors[node] == 2)
-      return true;
-    colors[node] = 1;
-    for (const auto& dep : node->deps)
-      if (!acyclic(dep.second, depth + 1))
-        return false;
-    for (const auto& dep : node->order_onlys)
-      if (!acyclic(dep.second, depth + 1))
-        return false;
-    colors[node] = 2;
-    return true;
-  };
-  for (const auto& root : roots)
-    if (!acyclic(root.second, 0))
-      return;
+  missing_candidates_.insert(missing.begin(), missing.end());
+  const size_t count = plan.size() + files.size() + missing_candidates_.size();
+  if (count > kMaxEntries || roots.size() > kMaxEntries)
+    return;
   std::string data(kGraphHeader);
   Put(&data, key_);
-  std::vector<std::string> records;
+  PutInt(&data, count);
+  auto append = [&](std::string_view path, std::string_view identity,
+                    std::string_view contents = {}) {
+    Put(&data, path);
+    Put(&data, identity);
+    Put(&data, contents);
+  };
+  for (const auto& name : missing_candidates_)
+    append(name, "missing");
   const bool sources_proven =
       files.size() == eligible_sources_.size() &&
       std::all_of(files.begin(), files.end(), [&](const std::string& name) {
@@ -684,27 +778,15 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
   for (const auto& name : files) {
     const auto& file = MakefileCacheManager::Get().ReadMakefile(name);
     std::string current;
-    if ((!sources_proven && !SafeFile(file, ev, files)) ||
+    if ((!sources_proven && !SafeFile(file, ev, files, missing)) ||
         !Read(name, &current) || current != file.buf())
       return;
-    std::string record;
-    Put(&record, name);
-    Put(&record, GetFileIdentity(name));
-    Put(&record, "M" + current);
-    records.push_back(std::move(record));
+    append(name, GetFileIdentity(name), "M" + current);
+    if (data.size() > kMaxCache)
+      return;
   }
   ScopedFileObservations observations;
-  std::unordered_set<const DepNode*> root_nodes, visited;
-  std::vector<const DepNode*> pending;
-  for (const auto& root : roots) {
-    root_nodes.insert(root.second);
-    pending.push_back(root.second);
-  }
-  while (!pending.empty()) {
-    const DepNode* node = pending.back();
-    pending.pop_back();
-    if (!visited.insert(node).second)
-      continue;
+  for (const DepNode* node : plan) {
     if (node->rule_vars || node->vpath_provider.IsValid() ||
         node->intermediate || node->oneshell || node->export_all_variables ||
         node->is_notparallel || !node->DoubleColon().inputs.empty() ||
@@ -717,7 +799,6 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
     struct stat st;
     const bool exists = ObserveFile(node->output.str(), &st);
     if ((!exists && errno != ENOENT) || (exists && !S_ISREG(st.st_mode)) ||
-        (node->is_phony && (!root || !node->cmds.empty())) ||
         (!exists && !(root && node->cmds.empty())))
       return;
     const auto timestamp =
@@ -726,25 +807,18 @@ void RecursiveCache::Save(const std::vector<NamedDepNode>& roots,
       // A missing/phony recipe-less prerequisite can propagate an infinite
       // logical timestamp through aggregate nodes. Never certify that graph.
       const auto prerequisite = FileStamp::Read(dep.first.c_str());
-      if (dep.second->is_phony || !prerequisite.exists() ||
+      if (!prerequisite.exists() ||
           (dep.second->has_rule && dep.second->cmds.empty()) ||
           (!node->cmds.empty() && prerequisite > timestamp))
         return;
-      pending.push_back(dep.second);
     }
-    for (const auto& dep : node->order_onlys)
-      pending.push_back(dep.second);
-    std::string record;
-    Put(&record, node->output.str());
-    Put(&record, exists ? GetFileIdentityFromStat(st) : "missing");
-    Put(&record, "");
-    records.push_back(std::move(record));
+    append(node->output.str(),
+           exists ? GetFileIdentityFromStat(st) : "missing");
+    if (data.size() > kMaxCache)
+      return;
   }
   if (!observations.valid())
     return;
-  PutInt(&data, records.size());
-  for (const auto& record : records)
-    data += record;
   PutInt(&data, roots.size());
   for (const auto& root : roots)
     Put(&data, root.first.str());

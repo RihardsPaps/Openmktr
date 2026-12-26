@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reject query and touch requests during standalone graph export.
 // Unify command parsing, automatic jobs and cache policy.
 // Group help by build mode and share option parsing with MAKEFLAGS.
 // Select quota-aware jobs, parse shuffle and expose compatibility checks.
@@ -1461,6 +1462,10 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
   }
   if (no_cache && !generate_ninja && setenv("OMKTR_NO_CACHE", "1", 1))
     PERROR("propagate cache policy");
+  if (exporting && (is_question || is_touch || is_dry_run))
+    ERROR(
+        "--emit-ninja exports a graph only. Use omktr without --emit-ninja for "
+        "-q, -t or -n.");
   if (managed_dir) {
     if (exporting || !*managed_dir)
       ERROR(

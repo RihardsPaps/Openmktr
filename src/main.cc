@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve resolver misses from includes and goals in Direct cache checks.
 // Dispatch one literal-goal command and isolate managed Ninja state.
 // Normalize build statuses and support literal Make goals and preflight.
 // Limit remake diagnostics to unresolved required inputs on large depfile
@@ -1128,14 +1129,26 @@ static void UpdateMakeFlags(Evaluator* ev,
          (token == "--silent" || token == "--quiet")))
       continue;
     std::string filtered;
+    const auto operand = token.find_first_of("jlOI");
+    const auto switches = token.substr(0, operand);
     if (!HasPrefix(token, "--") &&
         (token.front() == '-' || token.data() == makeflags_value.data()) &&
-        token.find_first_not_of("-BdeiknpqrRsStw") == std::string_view::npos &&
-        token.find_first_of("ksS") != std::string_view::npos) {
-      for (char c : token)
+        switches.find_first_not_of("-BdeiknpqrRsStw") ==
+            std::string_view::npos &&
+        switches.find_first_of("ksS") != std::string_view::npos) {
+      for (char c : switches)
         if (c != 'S' && (c != 'k' || g_flags.keep_going) &&
             (c != 's' || g_flags.is_silent_mode))
           filtered += c;
+      // -j, -l and -O are regenerated below from the effective settings.
+      if (operand != token.npos) {
+        if (token[operand] == 'I')
+          filtered += token.substr(operand);
+        else if (operand + 1 == token.size()) {
+          skip_job_count = token[operand] == 'j';
+          skip_load_count = token[operand] == 'l';
+        }
+      }
       if (filtered.empty() || filtered == "-")
         continue;
       token = filtered;
@@ -1368,7 +1381,7 @@ static int Run(char** argv,
   }
   RecursiveCache recursive_cache(orig_args);
   if (!g_flags.check_compat && !g_flags.explain && !g_flags.always_make &&
-      !g_flags.print_database && !g_flags.list_targets &&
+      !g_flags.print_database && !g_flags.list_targets && !restarts &&
       recursive_cache.Reuse())
     return 0;
 
@@ -1381,7 +1394,9 @@ static int Run(char** argv,
       ((g_flags.regen && !g_flags.no_cache) || g_flags.dump_kati_stamp ||
        g_flags.explain)) {
     ScopedTimeReporter tr("regen check time");
-    const bool needs_regen = NeedsRegen(start_time, orig_args);
+    // A remake can leave identical bytes but change MAKE_RESTARTS or the
+    // proof for an include. Always finish that evaluation before reuse.
+    const bool needs_regen = restarts || NeedsRegen(start_time, orig_args);
     if (g_flags.explain) {
       SetRegeneration(needs_regen);
       if (!g_flags.json && !g_flags.check_deps && !g_flags.compdb)
@@ -1694,8 +1709,7 @@ static int Run(char** argv,
             g_flags.GraphOptimizationEnabled("includes"));
         MakeDep(&ev, ev.rules(), ev.rule_vars(), include_targets,
                 &include_nodes, &include_storage, false);
-        // The resolver can reuse observations in either mode. Only the
-        // Ninja stamp needs the serialized identities for a certificate.
+        recursive_cache.ObserveResolution(observations);
         if (g_flags.generate_ninja && !g_flags.explain &&
             observations.valid()) {
           include_observations_valid = true;
@@ -2011,6 +2025,16 @@ static int Run(char** argv,
         // The owner descriptor closes on exec, discarding any tokens. Do
         // not advertise that empty FIFO to the restarted invocation.
         jobserver.reset();
+        // Do not mistake the flags we exported for inherited limits after
+        // exec. In particular, automatic clean/build goal ordering must
+        // survive a generated Makefile restart.
+        for (const char* name : {"MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}) {
+          const auto* value = InvocationEnvironmentValue(name);
+          if (value ? setenv(name, value->c_str(), 1) : unsetenv(name))
+            PERROR("restore invocation flags before restart");
+        }
+        if (g_flags.automatic_jobs && unsetenv("KATI_JOBS"))
+          PERROR("restore automatic jobs before restart");
         if (setenv("OMKTR_FORCE_RESTART", std::to_string(restarts + 1).c_str(),
                    1))
           PERROR("set makefile restart marker");
@@ -2055,6 +2079,7 @@ static int Run(char** argv,
       else
         MakeDep(&ev, ev.rules(), ev.rule_vars(), targets, &nodes,
                 &node_storage);
+      recursive_cache.ObserveResolution(observations);
     }
 
     auto finish = [&](int status) {
@@ -2566,7 +2591,10 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       if (!compare)
         setenv("OMKTR_WORKSPACE_TOOL", executable.c_str(), 1);
       std::vector<char*> arguments;
-      arguments.push_back(const_cast<char*>("python3"));
+#ifndef OMKTR_PYTHON_EXECUTABLE
+#define OMKTR_PYTHON_EXECUTABLE "python3"
+#endif
+      arguments.push_back(const_cast<char*>(OMKTR_PYTHON_EXECUTABLE));
       arguments.push_back(helper.data());
       if (compare) {
         arguments.push_back(const_cast<char*>("--omktr"));

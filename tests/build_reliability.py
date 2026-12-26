@@ -51,6 +51,118 @@ class Reliability(unittest.TestCase):
             return result
         return self.run_tool(*command)
 
+    def test_automatic_goal_order_survives_include_restart(self):
+        self.fixture("include config.mk\nconfig.mk: ; @touch $@\n"
+                     "clean: ; @sleep .1; rm -f product\nall: ; @touch product\n")
+        self.run_tool(BIN, "clean", "all")
+        self.assertTrue((self.root / "product").exists())
+
+    def test_export_rejects_execution_modes(self):
+        self.fixture("out:\n\t@touch out\n")
+        for flag in ("-q", "-t", "-n"):
+            self.run_tool(BIN, "--emit-ninja=graph", flag, "out", status=2)
+            self.assertEqual(list(self.root.iterdir()), [self.root / "Makefile"])
+
+    def test_phony_collision_and_failure_cleanup(self):
+        for mode in MODES:
+            for j in (1, 4):
+                with self.subTest(mode=mode, j=j):
+                    self.fixture(".DELETE_ON_ERROR:\n.PHONY: task\n"
+                                 "task: input input | order\n\t@echo \"$?\" > seen\n\t@false\n")
+                    self.put("task", "keep")
+                    self.put("order", "")
+                    os.utime(self.put("input", ""), (1, 1))
+                    self.build(mode, j=j, fail=True)
+                    self.assertEqual(self.read("seen"), "input\n")
+                    self.assertEqual(self.read("task"), "keep")
+
+    def test_silent_noop_still_expands_and_respects_dry_run(self):
+        self.fixture(".PHONY: all\nall:\n\t@:\n\t:\n")
+        self.assertEqual(self.run_tool(BIN).stdout, ":\n")
+        self.assertEqual(self.run_tool(BIN, "-n").stdout, ":\n:\n")
+        self.assertEqual(self.run_tool(BIN, "-s").stdout, "")
+        self.run_tool(BIN, "-q", status=1)
+
+    def test_optional_include_cache_rechecks_absence_and_implicit_producers(self):
+        self.fixture("CC := false\nall: out\nout: in\n\t@cp $< $@\n"
+                     "-include missing.d deps.mk\n")
+        self.put("in", "one")
+        self.put("deps.mk", "unused.h:\n")
+
+        def reused(status=0):
+            return "Validated graph reused" in self.run_tool(
+                BIN, "--profile", status=status).stderr
+
+        self.assertFalse(reused())
+        self.assertTrue(reused())
+        self.put("missing.d", "newer.h:\n")
+        self.assertFalse(reused())
+        self.assertTrue(reused())
+        (self.root / "missing.d").unlink()
+        self.assertFalse(reused())
+        self.assertTrue(reused())
+        self.put("missing.d.c", "make can now remake the include")
+        self.assertFalse(reused(2))
+
+    def test_parallel_cache_rechecks_last_input_and_missing_outputs(self):
+        names = [f"out{i}" for i in range(2050)]
+        self.fixture(".PHONY: all\nall: " + " ".join(names) + "\n" +
+                     " ".join(names) + ": input\n\t@cp $< $@\n")
+        os.utime(self.put("input", "expected"), (1, 1))
+        for name in names:
+            self.put(name, "old")
+        self.run_tool(BIN, "-j4", "--profile")
+        self.assertIn("Validated graph reused", self.run_tool(BIN, "-j4", "--profile").stderr)
+        (self.root / names[-1]).unlink()
+        self.run_tool(BIN, "-j4", "--profile")
+        self.assertEqual(self.read(names[-1]), "expected")
+        self.assertEqual(self.read(names[0]), "old")
+
+    def test_dependency_flags_and_temporary_depfiles(self):
+        for options, after in (("-MT custom", ""), ("-MQcustom", ""),
+                               ("-MT 'a.o a.d'", ""), ("", "\t@mv -f a.d a.Po\n"),
+                               ("-MT custom", "\t@echo 'custom: a.c' > a.d\n")):
+            with self.subTest(options=options, after=after):
+                self.fixture("a.o: a.c\n\t@clang -MMD -MF a.d " + options +
+                             " -c $< -o ./$@\n" + after)
+                self.put("a.c", '#include "value.h"\nint n = VALUE;\n')
+                self.put("value.h", "#define VALUE 1\n")
+                self.run_tool(BIN)
+                self.run_tool(BIN, "-q")
+                self.put("value.h", "#define VALUE 2\n")
+                self.run_tool(BIN, "-q", status=1)
+                self.run_tool(BIN)
+                self.run_tool(BIN, "-q")
+
+    def test_ignored_compile_failure_never_certifies_old_object(self):
+        self.fixture("a.o: a.c\n\t-@clang $(OPT) -c $< -o $@\n")
+        self.put("a.c", "int n;\n")
+        self.run_tool(BIN)
+        self.run_tool(BIN, "-q")
+        invalid = "OPT=-not-a-real-flag"
+        self.run_tool(BIN, invalid)
+        self.run_tool(BIN, "-q", invalid, status=1)
+        self.assertIn("ignored", self.run_tool(BIN, invalid).stderr)
+
+    def test_dependency_stream_preserves_adjacent_files(self):
+        for mode in MODES:
+            for flags in ("", "-MMD -MF a.d", "-MMD -MF /dev/null"):
+                with self.subTest(mode=mode, flags=flags):
+                    self.fixture(f"a.o: a.c\n\t@clang {flags} -c $< -o ./$@\n")
+                    self.put("a.c", '#include "value.h"\nint n = VALUE;\n')
+                    self.put("value.h", "#define VALUE 1\n")
+                    self.put("a.d.tmp", "keep")
+                    self.build(mode)
+                    obj = self.root / "a.o"
+                    first = obj.stat().st_mtime_ns
+                    self.build(mode)
+                    self.assertEqual(obj.stat().st_mtime_ns, first)
+                    self.assertEqual(self.read("a.d.tmp"), "keep")
+                    if "/dev/null" not in flags:
+                        self.put("value.h", "#define VALUE 2\n")
+                        self.build(mode)
+                        self.assertNotEqual(obj.stat().st_mtime_ns, first)
+
     def test_shuffle_preserves_inputs_barriers_and_seed(self):
         self.fixture("all: a b c d\n\t@echo '$^ $<' >> ran\n"
                      "a b c d:\n\t@echo $@ >> ran\n")
@@ -63,7 +175,7 @@ class Reliability(unittest.TestCase):
         self.assertEqual(order("--shuffle=57"), order("--shuffle=57"))
         self.env["MAKEFLAGS"] = "--shuffle=reverse"
         self.assertEqual(order("--shuffle=none"), "a\nb\nc\nd\na b c d a\n")
-        for guard in ("all: a b .WAIT c d\n", ".NOTPARALLEL:\nall: a b c d\n"):
+        for guard in ("all: a b .WAIT c d\n", ".NOTPARALLEL:\nall: a b c | d\n"):
             self.put("Makefile", guard + "a b c d:\n\t@echo $@ >> ran\n")
             self.assertEqual(order("--shuffle=reverse"), "a\nb\nc\nd\n")
         self.put("Makefile", "all:\n\t@$(MAKE) -f child.mk\n")
@@ -135,10 +247,16 @@ class Reliability(unittest.TestCase):
     def test_cancel_inherited_modes_and_scope_jobserver_descriptors(self):
         self.fixture("all:\n\t@$(MAKE) -f child.mk\n")
         self.put("child.mk", "all: fail ok\nfail:\n\tfalse\nok:\n\t@touch wrong\n")
-        self.env["MAKEFLAGS"] = "ks"
-        result = self.run_tool(BIN, "-j1", "-S", "--no-silent", status=2)
-        self.assertIn("false", result.stdout)
-        self.assertFalse((self.root / "wrong").exists())
+        for flags in ("ks", "ksj2", "-ksOtarget"):
+            self.env["MAKEFLAGS"] = flags
+            result = self.run_tool(BIN, "-j1", "-S", "--no-silent", status=2)
+            self.assertIn("false", result.stdout)
+            self.assertFalse((self.root / "wrong").exists())
+        self.put("Makefile", 'all:\n\t@echo "$$MAKEFLAGS"\n')
+        for flags in ("ksj 2", "-ksl 0.5"):
+            self.env["MAKEFLAGS"] = flags
+            result = self.run_tool(BIN, "-j1", "-S", "--no-silent")
+            self.assertNotIn(flags.split()[1], result.stdout.split())
         del self.env["MAKEFLAGS"]
         self.put("Makefile", "all:\n\t@python3 fds.py closed\n\t+@python3 fds.py open\n")
         self.put("fds.py", "import os, sys, re, stat\n"

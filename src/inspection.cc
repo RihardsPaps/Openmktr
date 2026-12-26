@@ -241,7 +241,8 @@ void CheckDependencies(const DepNode& node,
            : !file.empty() && file != "-" && ReadRegular(file.c_str(), &text);
   const bool known =
       available &&
-      ParseDependencies(std::move(text), scan ? "omktr-scan" : action.output,
+      ParseDependencies(std::move(text),
+                        scan ? "omktr-scan" : action.DependencyTarget(),
                         &inputs, &different_output);
   Strings doubts, unordered;
   if (!known)

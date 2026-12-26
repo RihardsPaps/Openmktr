@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep the dependency rule target separate from the compiler output.
 // Capture missing user-header dependencies during literal compilation.
 // Share literal driver recognition with opt-in Direct command tracking.
 // Expose literal compiler argument analysis for developer tools.
@@ -93,6 +94,11 @@ struct CompileAction {
   std::string source;
   std::string output;
   std::string depfile;
+  std::string dep_target;
+  const std::string& DependencyTarget() const {
+    return dep_target.empty() ? output : dep_target;
+  }
+  bool Produces(std::string_view target) const;
   bool driver = false;
   bool staging_independent = false;
   bool infer_dependencies = false;
@@ -100,9 +106,8 @@ struct CompileAction {
 };
 bool ParseCompileAction(const std::string& command, CompileAction* action);
 
-bool GetDepfileFromCommand(std::string* cmd,
+bool GetDepfileFromCommand(std::string_view cmd,
                            std::string* out,
-                           bool relaxed_flags = false,
-                           bool copy_for_makefile = true);
+                           bool relaxed_flags = false);
 
 #endif  // NINJA_H_

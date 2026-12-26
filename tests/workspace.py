@@ -924,8 +924,8 @@ class Workspace(unittest.TestCase):
 
         build()
         directory = self.directory()
-        self.assertIn("omktr_depfile = a.d.tmp\n",
-                      (directory / ".openmktr/ninja/build.ninja").read_text())
+        self.assertRegex((directory / ".openmktr/ninja/build.ninja").read_text(),
+                         r"omktr_depfile = .*\.kati-inferred-deps[^\n]*\.tmp\n")
         original = (directory / "a.o").read_bytes()
         stamp = (directory / "a.o").stat().st_mtime_ns
         build()

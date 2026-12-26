@@ -21,7 +21,13 @@ literal assignments/includes, explicit static rules and side-effect-free recipe
 expansions are admitted. Generated includes, conditionals, functions, exports,
 implicit rules, cycles, directories, phony work, and intermediate aggregates
 are declined. VPATH, MAKEFILES and includes resolved through a search path also
-fall back until absent search candidates are tracked. This eligibility boundary keeps uncertain builds on ordinary evaluation.
+fall back to ordinary evaluation.
+
+A literal optional include such as `-include deps.mk` can be missing. The
+record checks that path and the missing inputs of potential implicit rules.
+Adding the include or a source that could generate it forces fresh resolution.
+Large records are checked in batches within the job limit. Recursive
+invocations and `-j1` keep validation serial.
 
 The record in `.openmktr/graph` is bounded to 64 MiB, checksummed and
 published by atomic rename. It contains Makefile contents and a digest

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose missing rule candidates for Direct cache validation.
 // Reuse metadata without capturing stronger evidence during projection
 // validation. Batch independent literal wildcard probes during graph
 // validation. Share bounded filesystem workers with generation publication.
@@ -60,6 +61,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 bool Exists(std::string_view f);
@@ -121,6 +123,7 @@ class ScopedFileObservations {
                                   FileObservationCache* cache = nullptr);
   ~ScopedFileObservations();
   bool valid() const;
+  bool CollectMissing(std::unordered_set<std::string>* paths) const;
   std::unordered_map<std::string, std::string> Identities() const;
   ScopedFileObservations(const ScopedFileObservations&) = delete;
   ScopedFileObservations& operator=(const ScopedFileObservations&) = delete;
