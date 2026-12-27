@@ -5493,7 +5493,11 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         *out_selected_implicit_rule = link.get();
         *pattern_rule = std::move(link);
       };
-      if (rule_merger && names(Intern(output.str() + ".o")) &&
+      // Compact aggregate traces replay the .o and .c names in this
+      // order, including the .c probe with an empty .SUFFIXES list.
+      const bool record = g_flags.generate_ninja || !main_graph_ ||
+                          ObservationLog::Active() || !ev_->vpaths().empty();
+      if ((record || rule_merger) && names(Intern(output.str() + ".o")) &&
           (!suffixes_specified_ || active_suffixes_.count("o")) &&
           std::none_of(irules.begin(), irules.end(), [](const Rule* rule) {
             return rule->output_patterns == std::vector<Symbol>{Intern("%")} &&
@@ -5507,17 +5511,21 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       // permanent symbol for each unsuccessful probe. Keep the full lookup
       // during trace capture, provider search and include resolution.
       auto available = [&](const std::string& path) {
-        if (!main_graph_ || ObservationLog::Active() || !ev_->vpaths().empty() ||
-            path.size() >= PATH_MAX)
+        if (record || path.size() >= PATH_MAX)
           return Exists(Intern(path));
         const auto symbol = FindSymbol(path);
         return symbol.IsValid() ? Exists(symbol) : ::Exists(path);
       };
       // A recipe-less explicit rule can contribute additional objects
       // without naming the executable's same-stem source.
+      if (available(output.str() + ".c") &&
+          (!suffixes_specified_ || active_suffixes_.count("c"))) {
+        select_link("%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+        return true;
+      }
       auto candidate = output.str() + ".";
       const size_t prefix = candidate.size();
-      for (const char* suffix : {"c", "cc", "cpp", "C", "f", "F", "r"}) {
+      for (const char* suffix : {"cc", "cpp", "C", "f", "F", "r"}) {
         if (suffixes_specified_ && !active_suffixes_.count(suffix))
           continue;
         candidate.resize(prefix);
