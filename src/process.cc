@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve symlink traversal when probing target-local PATH components.
 // Honor target-local search paths and return Make-compatible launch errors.
 // Advertise a lazily created FIFO to GNU submakes at process launch.
 // Synthesize missing PWD only in the direct child's environment.
@@ -241,7 +242,10 @@ bool LiteralArguments(std::string_view cmd,
       for (;;) {
         auto end = rest.find(':');
         auto dir = rest.substr(0, end);
-        const auto file = ConcatDir(dir, program);
+        std::string file(dir);
+        if (!file.empty())
+          file += '/';
+        file += program;
         if (!access(file.c_str(), F_OK) || errno != ENOENT)
           return false;
         if (end == rest.npos)

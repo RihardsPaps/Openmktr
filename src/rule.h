@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share quoted archive lists between targets and prerequisites.
 // Provide the implicit stem during secondary expansion.
 // Expand deferred prerequisite lists as one ordered expression per rule.
 // Share escaped path parsing across targets and prerequisites.
@@ -66,6 +67,7 @@ class Rule : public SessionAllocated<Rule> {
 
   // Expanded Make path lists allow quoting separators. Unlike function
   // argument lists, a quoted space belongs to its surrounding file name.
+  static std::vector<std::string> ArchivePaths(std::string_view text);
   static size_t RuleColon(std::string_view text);
   static std::vector<std::string> QuotedPaths(std::string_view text,
                                               bool secondary = false);

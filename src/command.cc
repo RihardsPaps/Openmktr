@@ -4539,7 +4539,7 @@ void AutoPipeVar::Eval(Evaluator* ev, std::string* s) const {
     return;
   WordWriter ww(s);
   for (Symbol input : ce_->order_only_inputs())
-    ww.Write(EffectivePrerequisite(ev, n, input).str());
+    ww.Write(PrerequisiteName(EffectivePrerequisite(ev, n, input)));
 }
 
 void AutoSuffixDVar::Eval(Evaluator* ev, std::string* s) const {

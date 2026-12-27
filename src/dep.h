@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track whether an explicit member has an active suffix for $*.
 // Track aliases and ordered diagnostics for deferred and grouped prerequisites.
 // Track per-member cleanup, wait ordering and deferred recipe inputs.
 // Track protected sibling outputs independently of the selected target.
@@ -147,6 +148,7 @@ struct DepPlan {
   bool is_phony;
   bool is_restat;
   bool low_resolution = false;
+  bool archive_suffix = false;
   bool delete_on_error;
   bool precious;
   bool intermediate;

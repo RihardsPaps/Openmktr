@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain overridden immediate effects and interleaved pattern appends.
+// Expand archive target lists and preserve member names through VPATH.
 // Retain assignment order, export modifiers and include remake decisions.
 // Observe target binding precedence, wildcard targets and export recursion.
 // Remember required includes even when they already exist.
@@ -82,6 +84,7 @@ struct UndefinedVariables {
 #include <iterator>
 #include <numeric>
 
+#include "archive.h"
 #include "expr.h"
 #include "fact_stats.h"
 #include "file.h"
@@ -406,6 +409,17 @@ void Evaluator::in_toplevel_makefile() {
   is_commandline_ = false;
 }
 
+// An overridden assignment still evaluates an immediate right-hand side.
+// Keep recursive and conditional assignments lazy.
+void Evaluator::EvalSkippedAssignment(AssignOp op, Value* rhs) {
+  if (op == AssignOp::SHELL_EQ) {
+    std::string ignored;
+    EvalShellAssignment(rhs, this, &ignored);
+  } else if (op == AssignOp::COLON_EQ || op == AssignOp::ESCAPED_EQ) {
+    EvalOperand(rhs);
+  }
+}
+
 Var* Evaluator::EvalRHS(Symbol lhs,
                         Value* rhs_v,
                         std::string_view orig_rhs,
@@ -436,10 +450,7 @@ Var* Evaluator::EvalRHS(Symbol lhs,
          prev->Origin() == VarOrigin::ENVIRONMENT_OVERRIDE)) {
       // Immediate assignment effects occur even when precedence retains
       // the caller's value.
-      if (op == AssignOp::SHELL_EQ) {
-        std::string ignored;
-        EvalShellAssignment(rhs_v, this, &ignored);
-      }
+      EvalSkippedAssignment(op, rhs_v);
       prev->Used(this, lhs);
       *needs_assign = false;
       return prev;
@@ -634,6 +645,7 @@ static std::string_view ParseRuleTargets(const Loc& loc,
                                          const std::string_view& before_term,
                                          const Rule* previous,
                                          std::vector<Symbol>* targets,
+                                         SymbolSet* literals,
                                          size_t* current_dir_index,
                                          bool* is_pattern_rule,
                                          bool* grouped) {
@@ -667,6 +679,7 @@ static std::string_view ParseRuleTargets(const Loc& loc,
       std::string literal;
       if (UnquotePattern(targets->back().str(), &literal) == word.npos) {
         targets->back() = Intern(literal);
+        literals->insert(targets->back());
         return;
       }
     }
@@ -685,7 +698,10 @@ static std::string_view ParseRuleTargets(const Loc& loc,
     }
     add_path(word);
   };
-  if (targets_string.find('\\') != targets_string.npos) {
+  if (targets_string.find('(') != targets_string.npos) {
+    for (const auto& word : Rule::ArchivePaths(targets_string))
+      add_target(word);
+  } else if (targets_string.find('\\') != targets_string.npos) {
     for (const std::string& word : Rule::QuotedPaths(targets_string))
       add_target(word);
   } else {
@@ -733,6 +749,7 @@ void Evaluator::MarkVarsReadonly(Value* vars_list) {
 }
 
 void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
+                                       const SymbolSet& literals,
                                        const RuleStmt* stmt,
                                        const std::string_view& after_targets,
                                        size_t separator_pos) {
@@ -775,6 +792,17 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
   Symbol var_sym = Intern(var_name);
   bool is_final = (stmt->sep == RuleStmt::SEP_FINALEQ);
   for (Symbol target : targets) {
+    const bool literal = literals.exists(target);
+    if (literal) {
+      // The literal a\% and the pattern a% may both have assignments.
+      // Keep independent scopes while resolving both for the literal goal.
+      std::string spelling = target.str();
+      for (size_t i = 0; (i = spelling.find('%', i)) != spelling.npos; i += 2)
+        spelling.insert(i, 1, '\\');
+      auto key = Intern(spelling);
+      literal_scopes_[target] = key;
+      target = key;
+    }
     auto p = rule_vars_.emplace(target, nullptr);
     if (p.second) {
       p.first->second = new Vars;
@@ -790,8 +818,7 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
       rhs = Value::NewLiteral(Intern(rhs_string).str());
 
     Vars* target_scope = p.first->second;
-    if (Rule::IsPatternRule(target.str()))
-      pattern_assignment_order_[target][var_sym] = ++pattern_assignment_count_;
+    const bool pattern = Rule::IsPatternRule(target.str()) && !literal;
     Vars* enclosing_scope = current_scope_;
     const bool active_target =
         IsEvaluatingCommand() && target.str() == EvalVar(Intern("@"));
@@ -819,6 +846,7 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
                        });
       if ((inherited == VarOrigin::COMMAND_LINE && !bootstrap_flags) ||
           inherited == VarOrigin::ENVIRONMENT_OVERRIDE) {
+        EvalSkippedAssignment(assign_op, rhs);
         if (is_export || is_unexport)
           target_scope->SetExported(var_sym, is_export && !is_unexport);
         current_scope_ = enclosing_scope;
@@ -871,7 +899,9 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
           !conditional->TargetAppend())
         conditional->SetTargetAppend(Value::NewLiteral(""));
     }
-    if (assign_op == AssignOp::COLON_EQ) {
+    if (assign_op == AssignOp::COLON_EQ ||
+        (pattern && assign_op == AssignOp::PLUS_EQ &&
+         dynamic_cast<SimpleVar*>(target_scope->Peek(var_sym)))) {
       std::string expanded_rhs;
       expanded_rhs = EvalOperand(rhs);
       // Literal values retain a string_view, so intern the expanded text
@@ -909,6 +939,34 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
       }
       if (is_final) {
         rhs_var->SetReadOnly();
+      }
+      if (pattern && (needs_assign || assign_op == AssignOp::PLUS_EQ) &&
+          target_scope->Peek(var_sym) == rhs_var) {
+        // A subsequent += mutates the target-local Var. Keep an independent
+        // expression for each contribution, so matching peers can interleave
+        // them without either losing or duplicating an earlier suffix.
+        auto& history = pattern_assignments_[target][var_sym];
+        Var* part;
+        if (assign_op == AssignOp::PLUS_EQ) {
+          part = new RecursiveVar(rhs, rhs_var->Origin(), stack_.back(), loc_,
+                                  Intern(rhs_string).str());
+          part->SetTargetAppend(
+              rhs->IsEmptyDefinition()
+                  ? rhs
+                  : Value::NewExpr(loc_, Value::NewLiteral(" "), rhs));
+        } else {
+          history.clear();
+          if (auto* recursive = dynamic_cast<RecursiveVar*>(rhs_var)) {
+            part = new RecursiveVar(recursive->Expression(), rhs_var->Origin(),
+                                    stack_.back(), loc_, recursive->String());
+          } else {
+            part = new SimpleVar(std::string(rhs_var->String()),
+                                 rhs_var->Origin(), stack_.back(), loc_);
+          }
+        }
+        part->SetAssignOp(assign_op);
+        part->SetPrivate(rhs_var->Private());
+        history.emplace_back(++pattern_assignment_count_, part);
       }
     }
     if (is_export || is_unexport)
@@ -956,10 +1014,11 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   }
 
   std::vector<Symbol> targets;
+  SymbolSet literals;
   size_t current_dir_index = std::string_view::npos;
   bool is_pattern_rule, grouped;
   std::string_view after_targets =
-      ParseRuleTargets(loc_, before_term, previous, &targets,
+      ParseRuleTargets(loc_, before_term, previous, &targets, &literals,
                        &current_dir_index, &is_pattern_rule, &grouped);
 
   // Comments were removed by the parser. A hash still present here came
@@ -977,14 +1036,15 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
     // A rule can name several targets with different earlier bindings.
     for (auto target : targets) {
       Vars* outer = current_scope_;
-      auto scope = rule_vars_.find(target);
+      auto scope = rule_vars_.find(
+          literals.exists(target) ? LiteralScope(target) : target);
       if (scope != rule_vars_.end())
         current_scope_ = scope->second;
       auto name = EvalOperand(stmt->assignment_name);
       current_scope_ = outer;
       if (TrimSpace(name).empty())
         Error("*** empty variable name.");
-      EvalRuleSpecificAssign({target}, stmt, name, name.size());
+      EvalRuleSpecificAssign({target}, literals, stmt, name, name.size());
     }
     return;
   }
@@ -1015,7 +1075,8 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   // If variable name is not empty, we have rule- or target-specific
   // variable assignment.
   if (separator == '=' && separator_pos) {
-    EvalRuleSpecificAssign(targets, stmt, after_targets, separator_pos);
+    EvalRuleSpecificAssign(targets, literals, stmt, after_targets,
+                           separator_pos);
     return;
   }
 
@@ -1425,6 +1486,16 @@ void Evaluator::RefreshVpath() {
 }
 
 std::string Evaluator::ResolveVpath(Symbol target) const {
+  if (!g_flags.generate_ninja && !vpaths_.empty()) {
+    if (auto member = ArchiveMember::Parse(target.str())) {
+      // VPATH applies to the archive itself. Retain the member for the
+      // subsequent freshness check and the consuming rule's $<.
+      auto provider = ResolveVpath(Intern(member.archive));
+      if (provider.empty())
+        return {};
+      return provider + "(" + std::string(member.member) + ")";
+    }
+  }
   RecordStatCounter("vpath_resolution_queries");
   auto finish = [&](std::string result) {
     if (FactCensusEnabled() && !vpaths_.empty())

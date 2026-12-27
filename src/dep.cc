@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Merge pattern appends in order and retain static secondary stem directories.
 // Match implicit member rules and resolve archive providers in Direct mode.
 // Check deferred candidates, directory aliases and grouped entries.
 // Order prerequisite branches and resolve grouped, implicit and VPATH inputs.
@@ -858,11 +859,14 @@ std::string DepPlan::Stem() const {
   if (member != name.npos) {
     auto value =
         std::string_view(name).substr(member + 1, name.size() - member - 2);
-    if (output_pattern.IsValid() && HasPrefix(output_pattern.str(), "(")) {
-      return std::string(Pattern(output_pattern.str())
-                             .Stem(std::string_view(name).substr(member)));
+    if (!output_pattern.IsValid() || output_pattern.empty())
+      return archive_suffix ? std::string(StripExt(value)) : std::string();
+    if (HasPrefix(output_pattern.str(), "(")) {
+      auto match = std::string_view(name).substr(member);
+      Pattern pattern(output_pattern.str());
+      return pattern.Match(match) ? std::string(pattern.Stem(match))
+                                  : std::string();
     }
-    return std::string(StripExt(value));
   }
   if (!output_pattern.IsValid() || output_pattern.empty())
     return {};
@@ -3591,6 +3595,20 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       ObservationLog::Record({ObservationKind::SelectionMembership,
                               {target.str(), membership ? "1" : "0"}});
     }
+    if (!membership && !g_flags.generate_ninja) {
+      if (auto member = ArchiveMember::Parse(target.str())) {
+        if (ObservationLog::Active())
+          ObservationLog::Invalidate();
+        if (archive_index_.Timestamp(member).exists())
+          return true;
+        if (ev_->vpaths().empty())
+          return false;
+        auto provider = ev_->ResolveVpath(target);
+        return !provider.empty() &&
+               archive_index_.Timestamp(ArchiveMember::Parse(provider))
+                   .exists();
+      }
+    }
     return membership || ::Exists(target.str()) ||
            (NeedsProviderProbe(target) && !ev_->ResolveVpath(target).empty());
   }
@@ -4078,7 +4096,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   Vars* LookupRuleVars(Symbol o) {
     if (rule_vars_.empty())
       return nullptr;
-    auto found = rule_vars_.find(o);
+    auto found = rule_vars_.find(ev_->LiteralScope(o));
 
     if (found != rule_vars_.end())
       return found->second;
@@ -5073,7 +5091,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
   Vars* MergeImplicitRuleVars(Symbol output, Vars* vars) {
     COLLECT_STATS("pattern variable merge");
-    auto exact = rule_vars_.find(output);
+    auto exact = rule_vars_.find(ev_->LiteralScope(output));
     if (exact != rule_vars_.end() && exact->second != vars) {
       if (!vars) {
         vars = exact->second;
@@ -5096,7 +5114,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       size_t count = 0;
       for (const auto& entry : rule_vars_) {
         const auto& key = entry.first.str();
-        if (key.find('%') == std::string::npos)
+        if (key.find('%') == std::string::npos ||
+            !ev_->IsVariablePattern(entry.first))
           continue;
         // The first percent is the wildcard. A final percent can also be
         // literal, so leave that bucket unfiltered and check Pattern below.
@@ -5113,7 +5132,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
     auto consider = [&](const auto& p) {
       std::string_view key = p.first.str();
-      if (key.find('%') == std::string_view::npos)
+      if (key.find('%') == std::string_view::npos ||
+          !ev_->IsVariablePattern(p.first))
         return;
       Pattern pat(key);
       if (!pat.Match(target, 1))
@@ -5207,12 +5227,17 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         const auto& [target_pattern, scope] = patterns[j];
         result->MergeExportStateFrom(*scope);
         for (const auto& entry : *scope) {
-          if (end == i + 1)
+          if (end == i + 1) {
             merge(entry);
-          else
-            bindings.emplace_back(
-                ev_->PatternAssignmentOrder(target_pattern, entry.first),
-                entry);
+          } else if (const auto* history =
+                         ev_->PatternAssignments(target_pattern, entry.first)) {
+            for (const auto& assignment : *history)
+              bindings.emplace_back(
+                  assignment.first,
+                  std::make_pair(entry.first, assignment.second));
+          } else {
+            bindings.emplace_back(0, entry);
+          }
         }
       }
       std::stable_sort(
@@ -5353,6 +5378,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
             }
             return result;
           };
+          if (ArchiveMember::Parse(output.str())) {
+            auto member_only = [](const Rule* r) {
+              return HasPrefix(r->output_patterns.front().str(), "(");
+            };
+            if (member_only(a) != member_only(b))
+              return !member_only(a);
+          }
           return stem_size(a) < stem_size(b);
         });
 
@@ -8797,8 +8829,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     n->is_notparallel = notparallel_;
     n->delete_on_error = delete_on_error_;
     n->precious = precious_.exists(special_output);
-    n->low_resolution = low_resolution_.exists(special_output) ||
-                        ArchiveMember::Parse(output.str());
+    n->low_resolution = low_resolution_.exists(special_output);
+    if (auto member = ArchiveMember::Parse(output.str())) {
+      n->low_resolution = true;
+      auto ext = GetExt(member.member);
+      n->archive_suffix =
+          !ext.empty() && ActiveSuffix(std::string(ext.substr(1)));
+    }
     n->intermediate = intermediate_.exists(special_output) && !secondary_all_ &&
                       !secondary_.exists(special_output) && !n->precious;
     n->oneshell = oneshell_;
@@ -8895,6 +8932,22 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                          new SimpleVar(std::move(value), VarOrigin::AUTOMATIC,
                                        frame, n->loc));
       };
+      std::string secondary_stem;
+      if (!secondary_rule->output_patterns.empty()) {
+        if (secondary_rule == pattern_rule) {
+          secondary_stem = n->Stem();
+        } else {
+          const auto pattern = secondary_rule->output_patterns.front();
+          std::string literal;
+          const auto wildcard = UnquotePattern(pattern.str(), &literal);
+          Pattern pat(literal, wildcard);
+          auto match = secondary_rule->outputs.empty()
+                           ? ImplicitMatchTarget(n->lexical_output, pattern)
+                           : std::string_view(output);
+          if (pat.Match(match))
+            secondary_stem = std::string(pat.Stem(match));
+        }
+      }
       ScopedVar automatic[] = {
           bind("@", output.substr(0, open)),
           bind("%", std::move(member)),
@@ -8904,14 +8957,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           bind("+", std::move(all)),
           bind("|", std::move(order)),
           bind("?", ""),
-          bind("*", secondary_rule->output_patterns.empty() ? ""
-                    : secondary_rule == pattern_rule
-                        ? n->Stem()
-                        : std::string(
-                              Pattern(secondary_rule->output_patterns[0].str())
-                                  .Stem(ImplicitMatchTarget(
-                                      n->lexical_output,
-                                      secondary_rule->output_patterns[0]))))};
+          bind("*", std::move(secondary_stem))};
       Rule expanded;
       // Planning precedes execution. Emit Direct's secondary $(info)
       // when visiting the corresponding prerequisite, before its recipe.
@@ -9129,7 +9175,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         if (!earlier.insert(node).second || node->wait_barrier)
           continue;
         append(node);
-        if (node->cmds.empty() && node->deps.empty() && !node->is_phony)
+        if (g_flags.generate_ninja && node->cmds.empty() &&
+            node->deps.empty() && !node->is_phony)
           continue;
         node->after_wait = true;
         node->order_onlys.push_back({barrier->output, barrier});
@@ -9430,13 +9477,6 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           resolved_capture_->valid = false;
       } else {
         provider = ev_->ResolveVpath(n->output);
-      }
-      if (!g_flags.generate_ninja && provider.empty()) {
-        if (auto member = ArchiveMember::Parse(n->output.str())) {
-          auto path = ev_->ResolveVpath(Intern(member.archive));
-          if (!path.empty())
-            provider = path + "(" + std::string(member.member) + ")";
-        }
       }
       if (!provider.empty() && provider != n->output.str())
         n->vpath_provider = Intern(provider);
@@ -10123,6 +10163,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   uint64_t selection_vpath_revision_ = 0;
   std::string selection_vpath_context_;
   std::unordered_map<const Rule*, size_t> selection_rule_ids_;
+  ArchiveIndex archive_index_;
   std::unique_ptr<Rule> archive_rule_;
   std::unique_ptr<RuleTrie> implicit_rules_;
   std::unordered_map<const Rule*, size_t> implicit_rule_order_;

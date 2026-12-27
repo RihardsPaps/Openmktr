@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Require the visibility prefix argument before dispatch through call.
 // Preserve shell-assignment output and report Make function errors.
 // Match Make argument handling, integer comparisons and indirect exports.
 // Read simple automatic values in the active recipe or expansion scope.
@@ -1720,7 +1721,7 @@ static const std::unordered_map<std::string_view, FuncInfo> g_func_info_map = {
     ENTRY("KATI_shell_no_rerun", &ShellFunc<false>, 1, 1),
     ENTRY("KATI_foreach_sep", &ForeachFunc, 4, 4),
     ENTRY("KATI_file_no_rerun", &FileFuncNoRerun, 2, 1),
-    ENTRY("KATI_visibility_prefix", &VarVisibilityFunc, 2, 1),
+    ENTRY("KATI_visibility_prefix", &VarVisibilityFunc, 2, 2),
 };
 
 }  // namespace

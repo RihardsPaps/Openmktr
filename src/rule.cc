@@ -36,11 +36,9 @@
 #include <algorithm>
 #include <cctype>
 
-#include "archive.h"
 #include "eval.h"
 #include "expr.h"
 #include "fileutil.h"
-#include "flags.h"
 #include "log.h"
 #include "parser.h"
 #include "stringprintf.h"
@@ -116,6 +114,42 @@ std::vector<std::string> Rule::QuotedPaths(std::string_view text,
           isspace(static_cast<unsigned char>(word[i]));
       path.append((i - start) / (quotes_separator ? 2 : 1), '\\');
     }
+  }
+  return result;
+}
+
+// Preserve quoted spaces before splitting archive(member1 member2).
+// Only a final ')' ends a group. Embedded or unmatched parentheses can
+// be part of an ordinary filename.
+std::vector<std::string> Rule::ArchivePaths(std::string_view text) {
+  auto words = QuotedPaths(text);
+  std::vector<std::string> result;
+  for (size_t i = 0; i < words.size(); ++i) {
+    std::string_view first = words[i];
+    size_t open = first.find('(');
+    if (!open || open == first.npos || first.find(')') != first.npos) {
+      result.push_back(std::move(words[i]));
+      continue;
+    }
+    size_t end = i + 1;
+    while (end < words.size() && words[end].find_first_of("()") == first.npos)
+      ++end;
+    if (end == words.size() || !HasSuffix(words[end], ")") ||
+        words[end].find('(') != first.npos) {
+      result.push_back(std::move(words[i]));
+      continue;
+    }
+    auto prefix = words[i].substr(0, open + 1);
+    for (size_t j = i; j <= end; ++j) {
+      std::string_view member = words[j];
+      if (i == j)
+        member.remove_prefix(open + 1);
+      if (j == end)
+        member.remove_suffix(1);
+      if (!member.empty())
+        result.push_back(prefix + std::string(member) + ")");
+    }
+    i = end;
   }
   return result;
 }
@@ -204,15 +238,6 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
                     [](char c) { return c == '*' || c == '?' || c == '['; });
 
     if (has_wildcard) {
-      if (!g_flags.generate_ninja) {
-        if (auto member = ArchiveMember::Parse(trimmed)) {
-          const auto matches = ArchiveIndex().Glob(member);
-          for (const auto& match : matches)
-            add_input(Intern(match));
-          if (!matches.empty())
-            return;
-        }
-      }
       const auto& files = Glob(trimmed);
 
       if (!files.empty()) {
@@ -262,39 +287,9 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
     unquoted.append(word);
     parse_path(unquoted);
   };
-  // Only split a list closed by a later word. A suffix following ')'
-  // belongs to a literal filename, as does an unmatched parenthesis.
-  if (!secondary_expansion && inputs_str.find('(') != inputs_str.npos &&
-      inputs_str.find('\\') == inputs_str.npos) {
-    std::string prefix;
-    for (auto word : WordScanner(inputs_str)) {
-      const auto pos = word.find('(');
-      if (prefix.empty() && pos != word.npos && pos && word[pos - 1] != '$' &&
-          word.find(')') == word.npos) {
-        auto rest =
-            inputs_str.substr(word.data() - inputs_str.data() + word.size());
-        auto end = rest.find(')');
-        if (end != rest.npos &&
-            (end + 1 == rest.size() ||
-             isspace(static_cast<unsigned char>(rest[end + 1])))) {
-          prefix.assign(word.substr(0, pos + 1));
-          word.remove_prefix(pos + 1);
-        }
-      }
-      if (prefix.empty()) {
-        parse(word);
-        continue;
-      }
-      const bool last = !word.empty() && word.back() == ')';
-      if (last)
-        word.remove_suffix(1);
-      if (!word.empty())
-        parse(prefix + std::string(word) + ")");
-      if (last)
-        prefix.clear();
-    }
-    if (!prefix.empty())
-      ERROR_LOC(loc, "*** unterminated archive member list.");
+  if (!secondary_expansion && inputs_str.find('(') != inputs_str.npos) {
+    for (const auto& word : ArchivePaths(inputs_str))
+      parse(word);
   } else if (inputs_str.find('\\') != inputs_str.npos) {
     for (const auto& word : QuotedPaths(inputs_str, secondary_expansion))
       parse(word);

@@ -1,5 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
-// Observe member timestamps and serialize updates to the same archive.
+// Coordinate archive writers and stop query recipes at the first pending
+// command. Observe member timestamps and serialize updates to the same archive.
 // Visit double-colon entries independently and report recipe and peer outcomes.
 // Recheck grouped outputs, preserve intermediates and respect wait boundaries.
 // Preserve named output ages, preview semantics and per-output ownership.
@@ -823,13 +824,11 @@ class Executor {
     // the entire file. Coordinate writers using the archive's physical name.
     const auto member = ArchiveMember::Parse(n.output.str());
     std::unique_lock<std::mutex> writer;
-    if (member && parallel_ && !n.cmds.empty()) {
-      {
-        std::lock_guard<std::mutex> lock(index_mu_);
-        writer = std::unique_lock<std::mutex>(
-            archive_locks_[std::string(member.archive)], std::defer_lock);
-      }
-      writer.lock();
+    if (parallel_ && !archive_locks_.empty() && !n.cmds.empty()) {
+      auto lock = archive_locks_.find(
+          member ? member.archive : std::string_view(n.output.str()));
+      if (lock != archive_locks_.end())
+        writer = std::unique_lock<std::mutex>(lock->second);
     }
     Symbol owner = n.output;
     if (shared_output && n.grouped)
@@ -1027,6 +1026,8 @@ class Executor {
       bool pending = g_flags.explain && n.is_phony;
       if (n.DoubleColon().inputs.empty() || any_group_needs_build) {
         for (const auto& command : commands) {
+          if (pending && !g_flags.explain)
+            break;
           if (!g_flags.explain && !g_flags.print_database &&
               !remaking_includes_ &&
               IsRecursiveKatiCommand(command.display_cmd)) {
@@ -1041,8 +1042,21 @@ class Executor {
             if (command.echo)
               printf("%s\n", command.display_cmd.c_str());
             saw_command_.store(true, std::memory_order_relaxed);
-            if (RunRecipe(command, true, admitted) && !command.ignore_error)
+            const int status =
+                CommandExitStatus(RunRecipe(command, true, admitted));
+            if (status && !command.ignore_error) {
+              if (status != 1) {
+                if (n.loc.filename)
+                  fprintf(stderr, "omktr: *** [%s:%d: %s] Error %d\n",
+                          LOCF(n.loc), command.output.c_str(), status);
+                else
+                  fprintf(stderr, "omktr: *** [%s] Error %d\n",
+                          command.output.c_str(), status);
+                failed_.store(true, std::memory_order_relaxed);
+                return Complete(visit, NodeOutcome::Failed, output_ts);
+              }
               pending = true;
+            }
           } else {
             pending = true;
           }
@@ -1533,8 +1547,13 @@ class Executor {
             !node->is_phony && ObserveFile(node->output.c_str(), &metadata);
         FileStamp timestamp =
             present ? FileStamp::FromStat(metadata) : kNotExist;
-        if (!node->is_phony && ArchiveMember::Parse(node->output.str()))
-          timestamp = TargetTime(node->output);
+        if (auto member = ArchiveMember::Parse(node->output.str())) {
+          // Register before starting workers, so a whole-archive recipe
+          // also joins the lock even if it was visited before the member.
+          archive_locks_.try_emplace(std::string(member.archive));
+          if (!node->is_phony)
+            timestamp = TargetTime(node->output);
+        }
         // The ready graph is assembled before any command runs. For a regular
         // file whose only inputs are already proved terminal we can complete
         // the ordinary timestamp decision here. Never bypass recursive
@@ -1727,7 +1746,7 @@ class Executor {
   std::unordered_set<Symbol> built_intermediate_;
   ArchiveIndex archives_;
   std::mutex index_mu_;
-  std::map<std::string, std::mutex> archive_locks_;
+  std::map<std::string, std::mutex, std::less<>> archive_locks_;
   std::mutex state_mu_;
   std::mutex eval_mu_;
   std::mutex output_mu_;

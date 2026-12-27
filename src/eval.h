@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain ordered contributions to pattern variables and immediate effects.
 // Track interleaved pattern bindings and secondary-expansion messages.
 // Separate active shell environment expansion from variable cycles.
 // Remember required includes even when they already exist.
@@ -270,12 +271,22 @@ class Evaluator {
   const std::unordered_map<Symbol, Vars*>& rule_vars() const {
     return rule_vars_;
   }
-  size_t PatternAssignmentOrder(Symbol target, Symbol name) const {
-    const auto scope = pattern_assignment_order_.find(target);
-    if (scope == pattern_assignment_order_.end())
-      return 0;
-    const auto it = scope->second.find(name);
-    return it == scope->second.end() ? 0 : it->second;
+  using PatternHistory = std::vector<std::pair<size_t, Var*>>;
+  Symbol LiteralScope(Symbol target) const {
+    if (literal_scopes_.empty())
+      return target;
+    auto found = literal_scopes_.find(target);
+    return found == literal_scopes_.end() ? target : found->second;
+  }
+  bool IsVariablePattern(Symbol target) const {
+    return pattern_assignments_.count(target);
+  }
+  const PatternHistory* PatternAssignments(Symbol target, Symbol name) const {
+    auto scope = pattern_assignments_.find(target);
+    if (scope == pattern_assignments_.end())
+      return nullptr;
+    auto binding = scope->second.find(name);
+    return binding == scope->second.end() ? nullptr : &binding->second;
   }
   const std::vector<Symbol>& rule_vars_order() const {
     return rule_vars_order_;
@@ -406,7 +417,9 @@ class Evaluator {
 
   void MarkVarsReadonly(Value* var_list);
 
+  void EvalSkippedAssignment(AssignOp op, Value* rhs);
   void EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
+                              const SymbolSet& literals,
                               const RuleStmt* stmt,
                               const std::string_view& lhs_string,
                               size_t separator_pos);
@@ -414,8 +427,9 @@ class Evaluator {
 
   std::unordered_map<Symbol, Vars*> rule_vars_;
   std::vector<Symbol> rule_vars_order_;
-  std::unordered_map<Symbol, std::unordered_map<Symbol, size_t>>
-      pattern_assignment_order_;
+  std::unordered_map<Symbol, Symbol> literal_scopes_;
+  std::unordered_map<Symbol, std::unordered_map<Symbol, PatternHistory>>
+      pattern_assignments_;
   size_t pattern_assignment_count_ = 0;
   std::vector<const Rule*> rules_;
   std::unordered_map<Symbol, bool> exports_;

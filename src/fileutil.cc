@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expand archive path and member patterns together for Direct queries.
 // Treat an overlong lookup as an unsuccessful filesystem probe.
 // Track writes through symbolic links during failed recipe cleanup.
 // Retain negative resolver probes for Direct graph reuse.
@@ -82,6 +83,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "archive.h"
 #include "fact_stats.h"
 #include "flags.h"
 #include "graph_capsule.h"
@@ -927,16 +929,28 @@ class GlobCache {
       // Only a fresh probe needs a NUL-terminated copy of the bounded word.
       std::string key(pat);
       GlobMap::mapped_type files;
-      if (!LiteralGlob(key)) {
+      auto member =
+          g_flags.generate_ninja ? ArchiveMember{} : ArchiveMember::Parse(key);
+      if (member && LiteralGlob(std::string(member.archive))) {
+        files = ArchiveIndex().Glob(member);
+      } else if (member || !LiteralGlob(key)) {
         glob_t gl = {};
-        int result = glob(key.c_str(), 0, NULL, &gl);
+        std::string archive(member.archive);
+        int result = glob(member ? archive.c_str() : key.c_str(), 0, NULL, &gl);
         // glob() may fail with GLOB_NOMATCH, GLOB_ABORTED, or GLOB_NOSPACE.
         // Its output is not valid on failure, so never inspect gl_pathc or
         // gl_pathv unless the call succeeded.  A failed wildcard expands to
         // no files, matching the behavior expected by make wildcard users.
         if (result == 0) {
-          for (size_t i = 0; i < gl.gl_pathc; i++)
-            files.push_back(gl.gl_pathv[i]);
+          ArchiveIndex index;
+          for (size_t i = 0; i < gl.gl_pathc; i++) {
+            if (member) {
+              for (auto& name : index.Glob({gl.gl_pathv[i], member.member}))
+                files.push_back(std::move(name));
+            } else {
+              files.push_back(gl.gl_pathv[i]);
+            }
+          }
         }
         globfree(&gl);
       } else {

@@ -838,6 +838,126 @@ class Workflows(unittest.TestCase):
                 for feature in ("archives", "jobserver", "jobserver-fifo"):
                     self.assertEqual(feature in features["make_features"], mode == DIRECT)
 
+    def test_archive_lists_quoted_neighbors_and_provider_lookup(self):
+        self.tree("VPATH = dest\nlib.a(one.o two.o): ; @echo '$@ $%'\n"
+                  "use: some\\ file data.a(x.o y.o) | data.a(z.o)\n\t@echo '$^ | $|'\n"
+                  "find: other.a(x.o) ; @echo '$<'\n%.probe: data.a(%.o) ; @echo '$<'\n"
+                  "%.wild: data.a(%.o*) ; @echo '$<'\nglob: *.a(y.o) ; @echo '$<'\n",
+                  **{"some file": "", "x.o": "x", "y.o": "y", "z.o": "z"})
+        self.invoke("ar", "rcU", "data.a", "z.o", "y.o", "x.o")
+        (self.cwd / "dest").mkdir()
+        shutil.copy2(self.cwd / "data.a", self.cwd / "dest/other.a")
+        for name in ("x.o", "y.o", "z.o"):
+            (self.cwd / name).unlink()
+        for target, expected in (("lib.a(one.o)", "lib.a one.o"),
+                                 ("lib.a(two.o)", "lib.a two.o"),
+                                 ("use", "some file x.o y.o | z.o"),
+                                 ("find", "dest/other.a(x.o)"),
+                                 ("x.probe", "data.a(x.o)"),
+                                 ("x.wild", "data.a(x.o)"),
+                                 ("glob", "data.a(y.o)")):
+            with self.subTest(target=target):
+                self.assertEqual(self.build(DIRECT, target).stdout.strip(), expected)
+
+    def test_archive_rule_precedence_and_explicit_stems(self):
+        self.tree("lib.a(s%.zz): ; @echo '$*'\nlib.a(n.unknown): ; @echo 'stem=$*'\n"
+                  "(%): ; @echo member\n%: ; @echo ordinary\n")
+        for goal, expected in (("lib.a(sx.zz)", "x"), ("lib.a(n.unknown)", "stem="),
+                               ("lib.a(x)", "ordinary")):
+            self.assertEqual(self.build(DIRECT, goal).stdout.strip(), expected)
+
+    def test_aggregate_and_member_writers_share_archive_lock(self):
+        for rule in ("lib.a: lib.a(x.o)", "lib.a: x.o ; @$(AR) $(ARFLAGS) $@ $<"):
+            with self.subTest(rule=rule):
+                self.tree("AR=./writer\nARFLAGS=rcU\nall: lib.a lib.a(y.o)\n" + rule + "\n",
+                          **{"x.o": "x", "y.o": "y", "writer":
+                             '#!/bin/sh\nset -e\nmkdir lock\nsleep .05\nar "$@"\nrmdir lock\n'})
+                (self.cwd / "writer").chmod(0o755)
+                self.build(DIRECT)
+                self.assertCountEqual(self.invoke("ar", "t", "lib.a").stdout.splitlines(),
+                                      ["x.o", "y.o"])
+
+    def test_question_stops_and_reports_forced_errors(self):
+        for first, rc in (("@echo ordinary", 1), ("+false", 1), ("+exit 42", 2)):
+            with self.subTest(first=first):
+                self.tree("all:\n\t" + first + "\n\t+touch unexpected\n")
+                p = self.build(DIRECT, "-q", "all", status=rc)
+                self.assertFalse((self.cwd / "unexpected").exists())
+                if rc == 2:
+                    self.assertIn("Error 42", p.stderr)
+        self.tree("all:\n\t-+exit 42\n\t+touch expected\n")
+        self.build(DIRECT, "-q")
+        self.assertTrue((self.cwd / "expected").exists())
+
+    def test_wait_rechecks_terminal_source(self):
+        for state in ({"src": "old", "app": "old"}, {"app": "old"}):
+            with self.subTest(state=state):
+                self.tree("all: refresh .WAIT app\nrefresh: ; @echo new > src\n"
+                          "app: src\n\t@cp src app\n", **state)
+                self.build(DIRECT)
+                self.assertEqual((self.cwd / "app").read_text(), "new\n")
+        self.tree("all: refresh .WAIT app\nrefresh: ; @:\napp: missing ; @touch app\n")
+        self.build(DIRECT, status=2)
+        self.assertFalse((self.cwd / "app").exists())
+
+    def test_path_parent_after_symlink(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: PATH := link/..\nall: ; @generate.sh\n",
+                          **{"dir/sub/placeholder": "",
+                             "dir/generate.sh": "#!/bin/sh\necho yes > ran\n"})
+                (self.cwd / "link").symlink_to("dir/sub")
+                (self.cwd / "dir/generate.sh").chmod(0o755)
+                self.build(mode)
+                self.assertEqual((self.cwd / "ran").read_text(), "yes\n")
+
+    def test_compdb_automake_configuration_target_can_build_children(self):
+        self.tree("am__configure_deps = configure.ac\nall: config.h\n"
+                  "config.h: ; @$(MAKE) -C child\n",
+                  **{"child/Makefile": "all: a.o\na.o: a.c\n\tclang -c a.c -o a.o\n",
+                     "child/a.c": "int x;"})
+        p = self.build(DIRECT, "--strict-coverage", "--compdb=-", "--compdb-recursive", "all")
+        self.assertIn("a.c", p.stdout)
+        self.assertFalse((self.cwd / "child/a.o").exists())
+
+    def test_static_secondary_stem_keeps_directory(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree(".SECONDEXPANSION:\nsrc/a.o: %.o: generated/$$*.c\n"
+                          "\t@echo '$@ $* $^' > out\n",
+                          **{"generated/a.c": "wrong", "generated/src/a.c": "right"})
+                self.build(mode, "src/a.o")
+                self.assertEqual((self.cwd / "out").read_text(), "src/a.o src/a generated/src/a.c\n")
+
+    def test_overridden_immediate_effects_and_unexport_modifiers(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("unexport = literal\nunexport override V = local\n"
+                          "X := $(file >global,ok)\nall: X := $(file >target,ok)\n"
+                          "all: Y != echo ok > shell\n"
+                          "all: ; @echo '$(unexport) $(V) $(X) $(Y)' \"$$V\" > out\n")
+                self.build(mode, "V=caller", "X=x", "Y=y")
+                self.assertEqual((self.cwd / "out").read_text(), "literal local x y \n")
+                for name in ("global", "target", "shell"):
+                    self.assertEqual((self.cwd / name).read_text(), "ok\n")
+
+    def test_pattern_appends_in_declaration_order_and_literal_percent(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("a%: V += A\n%b: V += B\na%: V += C\n"
+                          "a%: X = first\n%b: X = second\na%: X += last\n"
+                          "a\\%: L = literal\nab a\\%: ; @echo '$@/$(V)/$(X)/$(L)' > '$@.txt'\n")
+                self.build(mode, "ab", "a%")
+                self.assertEqual((self.cwd / "ab.txt").read_text(), "ab/A B C/second last/\n")
+                self.assertIn("/literal", (self.cwd / "a%.txt").read_text())
+
+    def test_visibility_prefix_requires_two_arguments(self):
+        for call in ("$(call KATI_visibility_prefix,FOO)", "$(KATI_visibility_prefix FOO)"):
+            with self.subTest(call=call):
+                self.tree(call + "\nall: ; @echo ok\n")
+                p = self.build(DIRECT, status=2)
+                self.assertIn("insufficient", p.stderr)
+
     def test_cancelled_and_terminal_rules(self):
         for mode in ENGINES:
             for text, files in (

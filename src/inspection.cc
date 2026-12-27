@@ -1163,20 +1163,24 @@ void InspectNode(const DepNode& node,
     CompileAction action;
     if (!InspectCompile(node, command, &action)) {
       const bool recursive = IsRecursiveKatiCommand(command.display_cmd);
+      if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
+          ChildDatabase(command))
+        continue;
       if (recursive && ev->PeekVar(Intern("am__configure_deps"))->IsDefined()) {
         // Generated Automake repair rules may call Make to restore a
         // missing configuration file or directory stamp. Never launch
         // them as if they were unconditional compilation subtrees.
         const auto target = Basename(node.output.str());
         const auto line = TrimSpace(command.display_cmd);
-        if (target == "Makefile.in" || target == "Makefile" ||
-            target == "config.h" || target == "config.status" ||
+        const bool repair =
+            HasPrefix(line, "test ") || HasPrefix(line, "if ") ||
+            HasPrefix(line, "case ") || HasPrefix(line, "am__cd=") ||
+            HasPrefix(line, "am__q=");
+        if ((repair && (target == "Makefile.in" || target == "Makefile" ||
+                        target == "config.h" || target == "config.status")) ||
             (HasPrefix(line, "test -f ") && HasSuffix(line, "/.dirstamp")))
           continue;
       }
-      if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
-          ChildDatabase(command))
-        continue;
       // Retain an unresolved loop in the coverage count if any of its
       // branches cannot be inspected.
       if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
