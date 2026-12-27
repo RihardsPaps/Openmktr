@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track protected sibling outputs independently of the selected target.
 // Keep independent wait-list boundaries for double-colon entries.
 // Resolve directory edges only as declared and retain explicit chain targets.
 // Keep prerequisite ordering and stems local to each double-colon recipe.
@@ -43,6 +44,7 @@
 #ifndef DEP_H_
 #define DEP_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -144,6 +146,17 @@ struct DepPlan {
   bool export_all_variables;
   mutable bool execution_updated = false;
   std::vector<Symbol> implicit_outputs;
+  std::unique_ptr<std::vector<Symbol>> precious_peers;
+  bool PreciousPeer(Symbol peer) const {
+    return precious_peers &&
+           std::find(precious_peers->begin(), precious_peers->end(), peer) !=
+               precious_peers->end();
+  }
+  void ProtectPeer(Symbol peer) {
+    if (!precious_peers)
+      precious_peers = std::make_unique<std::vector<Symbol>>();
+    precious_peers->push_back(peer);
+  }
   // Prerequisites contributed by the selected implicit rule. These are
   // distinct from explicit prerequisites merged onto the target and are
   // needed to identify files introduced by an implicit-rule chain.

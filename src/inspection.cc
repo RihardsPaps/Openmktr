@@ -469,10 +469,27 @@ bool ChildDatabase(const Command& command) {
     return false;
   Command child = command;
   child.echo = false;
+  // Translate only the literal "cd path && make ..." idiom. The remaining
+  // argv still has to pass the executable, shell and argument allowlist.
+  std::string directory;
+  if (HasPrefix(child.display_cmd, "cd ")) {
+    const auto end = child.display_cmd.find(" && ");
+    if (end == std::string::npos || end <= 3)
+      return false;
+    directory = child.display_cmd.substr(3, end - 3);
+    if (directory.front() == '-' ||
+        directory.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") != std::string::npos)
+      return false;
+    child.display_cmd.erase(0, end + 4);
+  }
   Strings args;
   if (!ParseImportCommand(child, &args) || args.size() < 2 ||
       !ResolveImportedCommandEnvironment(&child))
     return false;
+  if (!directory.empty())
+    args.insert(args.begin() + 1, {"-C", directory});
   const auto key = GraphDigest(Array(args) + Path(".")) + ",";
   if (report.ancestors.find("," + key) != std::string::npos)
     return false;
@@ -940,6 +957,65 @@ void SetRegeneration(bool required) {
   Report().regenerate = required;
 }
 
+namespace {
+// Only compiler inspection strips these diagnostics and dependency moves.
+// Never run a shell or use an inferred fragment for actual recipe execution.
+bool InspectCompile(const DepNode& node,
+                    const Command& command,
+                    CompileAction* action) {
+  if (ParseCompileAction(command.cmd, action))
+    return true;
+  const std::string& output = node.output.str();
+  if (!HasSuffix(output, ".o") ||
+      output.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
+                               "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") !=
+          output.npos)
+    return false;
+  std::string_view text = TrimSpace(command.cmd);
+  // Git's QUIET_CC prefix prints the action and object on one line.
+  const auto separator = text.find(';');
+  if (HasPrefix(text, "echo ") && separator != text.npos &&
+      HasSuffix(text.substr(0, separator), " CC " + output) &&
+      text.substr(5, separator - 5)
+              .find_first_not_of(" '"
+                                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRS"
+                                 "TUVWXYZ0123456789_./+-") == text.npos) {
+    *action = {};
+    return ParseCompileAction(std::string(text.substr(separator + 1)),
+                              action) &&
+           action->Produces(output);
+  }
+  // Automake's dependency tracking recipe computes the private depfile
+  // basename, compiles, then renames the temporary file on success.
+  const std::string prefix =
+      "depbase=`echo " + output + R"( | sed 's|[^/]*$|.deps/&|;s|\.o$||'`;)";
+  if (!HasPrefix(text, prefix))
+    return false;
+  auto continuation = [](std::string_view line) {
+    return TrimSpace(TrimPrefix(TrimSpace(line), "\\\n"));
+  };
+  text = continuation(text.substr(prefix.size()));
+  const auto end = text.rfind("&&");
+  if (end == text.npos ||
+      continuation(text.substr(end + 2)) != "mv -f $depbase.Tpo $depbase.Po")
+    return false;
+  std::string compile(TrimSpace(text.substr(0, end)));
+  const std::string variable = "$depbase.Tpo";
+  const auto pos = compile.find(variable);
+  if (pos == compile.npos)
+    return false;
+  const auto base = std::string(Dirname(output)) + "/.deps/" +
+                    std::string(StripExt(Basename(output)));
+  compile.replace(pos, variable.size(), base + ".Tpo");
+  *action = {};
+  if (!ParseCompileAction(compile, action) || !action->Produces(output) ||
+      action->depfile != base + ".Tpo")
+    return false;
+  action->depfile = base + ".Po";
+  return true;
+}
+}  // namespace
+
 void InspectNode(const DepNode& node,
                  const char* reason,
                  const std::vector<Command>& commands,
@@ -1006,11 +1082,24 @@ void InspectNode(const DepNode& node,
   CompileAction explicit_action;
   for (const Command& command : commands) {
     CompileAction action;
-    if (!ParseCompileAction(command.cmd, &action)) {
+    if (!InspectCompile(node, command, &action)) {
       const bool recursive = IsRecursiveKatiCommand(command.display_cmd);
       if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
           ChildDatabase(command))
         continue;
+      // Automake's recursive loop also invokes the local all-am target.
+      // Inspect that literal target, retaining the unresolved loop in the
+      // coverage count because it can visit additional build directories.
+      if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
+          node.output.str() == "all-recursive" &&
+          ev->PeekVar(Intern("am__configure_deps"))->IsDefined() &&
+          command.display_cmd.find("echo all-recursive | sed s/-recursive//") !=
+              std::string::npos &&
+          command.display_cmd.find("\"$target-am\"") != std::string::npos) {
+        auto local = command;
+        local.display_cmd = local.cmd = g_flags.executable_path + " all-am";
+        ChildDatabase(local);
+      }
       ++report.skipped;
       auto text = std::string_view(command.display_cmd);
       if (text.empty())
@@ -1079,6 +1168,12 @@ int FinishInspection() {
         verified, candidates, percent, report.suspicious,
         incomplete ? " — incomplete" : "");
   if (g_flags.compdb) {
+    if (g_flags.recursive_compdb && !verified && report.probable) {
+      fprintf(stderr,
+              "No compile actions resolved. Run --compdb in the "
+              "build subdirectory with its compile goals.\n");
+      return 2;
+    }
     if (incomplete)
       return 2;
     std::sort(report.records.begin(), report.records.end());

@@ -17,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -333,6 +334,42 @@ std::string_view PortageNinjaPhase() {
              : "";
 }
 
+// Only the workspace restorer knows which bytes were verified before and
+// after extraction. Both mapping keys include inode and ctime, so a later
+// replacement (even with preserved mtime) cannot reuse an archived proof.
+std::string_view BeforeRestore(std::string_view identity) {
+  static const auto restored = [] {
+    std::unordered_map<std::string, std::string> result;
+    const char* build = getenv("OMKTR_WORKSPACE_BUILD");
+    if (!build || !*build)
+      return result;
+    const std::string path = std::string(build) + "/../../restore-identities";
+    ScopedFd fd(
+        open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    struct stat st;
+    if (fd.get() < 0 || fstat(fd.get(), &st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) ||
+        st.st_size > 64 * 1024 * 1024)
+      return result;
+    std::string data(st.st_size, '\0');
+    size_t pos = 0;
+    while (pos < data.size()) {
+      const auto n =
+          HANDLE_EINTR(read(fd.get(), data.data() + pos, data.size() - pos));
+      if (n <= 0)
+        return result;
+      pos += n;
+    }
+    std::istringstream stream(data);
+    std::string current, prior;
+    while (stream >> current >> prior)
+      result.emplace(std::move(current), std::move(prior));
+    return result;
+  }();
+  auto it = restored.find(std::string(identity));
+  return it == restored.end() ? identity : std::string_view(it->second);
+}
+
 constexpr std::string_view kDriverTag = "OMKTR_DRIVER2=";
 
 std::string PortageCommand(const Command& command) {
@@ -468,7 +505,7 @@ void CompilerRecord::AppendNinjaCommand(const std::vector<Command>& commands,
   if (PortageNinjaPhase() == "compile" && commands.size() == 1 &&
       commands.front().runtime_sidecar.empty()) {
     CompileAction action;
-    ParseCompileAction(commands.front().cmd, &action);
+    ParseCompileAction(commands.front(), &action);
     if (action.driver && action.staging_independent) {
       *recipe += '\0';
       *recipe += depfile;
@@ -543,17 +580,24 @@ void CompilerRecord::SaveNinjaCompile(const std::string& owner,
 }
 
 bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
-                            std::string* digest) const {
-  std::string identities;
+                            std::string* digest,
+                            std::string* prior_digest) const {
+  std::string identities, prior;
+  auto append = [&](std::string_view input, std::string_view identity) {
+    AppendGraphString(input, &identities);
+    AppendGraphString(identity, &identities);
+    if (prior_digest) {
+      AppendGraphString(input, &prior);
+      AppendGraphString(BeforeRestore(identity), &prior);
+    }
+  };
   auto observe = [&](const auto& inputs) {
     for (const auto& input : inputs) {
       struct stat st;
       if (!ObserveFile(input, &st))
         return false;
-      AppendGraphString(input, &identities);
       char buffer[256];
-      AppendGraphString(FormatStatIdentity(st, buffer, sizeof(buffer)),
-                        &identities);
+      append(input, FormatStatIdentity(st, buffer, sizeof(buffer)));
     }
     return true;
   };
@@ -567,8 +611,7 @@ bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
       const auto identity = GetFileIdentity(depfile.path);
       if (identity == "unreadable" || discovered.empty())
         return false;
-      AppendGraphString(depfile.path, &identities);
-      AppendGraphString(identity, &identities);
+      append(depfile.path, identity);
       continue;
     }
     std::vector<std::string> inputs;
@@ -576,6 +619,8 @@ bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
         !observe(inputs))
       return false;
   }
+  if (prior_digest)
+    *prior_digest = GraphDigest(prior);
   *digest = GraphDigest(identities);
   return true;
 }
@@ -588,7 +633,7 @@ const char* CompilerRecord::Check(std::string_view target,
   for (size_t i = 0; i < commands.size(); ++i) {
     const auto& command = commands[i];
     CompileAction action;
-    const bool compile = ParseCompileAction(command.cmd, &action);
+    const bool compile = ParseCompileAction(command, &action);
     tracked_ |= action.driver;
     staging_independent &= action.staging_independent;
     if (!compile)
@@ -652,15 +697,20 @@ const char* CompilerRecord::Check(std::string_view target,
     return "outdated: compiler command or environment changed";
   if (!output)
     return "outdated: compiler output missing";
-  const auto prefix =
-      expected_command + GetFileIdentityFromStat(*output) + "\n";
-  if (!HasPrefix(previous, prefix))
+  const auto current = GetFileIdentityFromStat(*output);
+  const auto prefix = expected_command + current + "\n";
+  const bool restored = !direct_record && !HasPrefix(previous, prefix);
+  const auto saved =
+      restored ? expected_command + std::string(BeforeRestore(current)) + "\n"
+               : prefix;
+  if (!HasPrefix(previous, saved))
     return "outdated: compiler output changed";
   std::string_view remaining(previous);
-  remaining.remove_prefix(prefix.size());
+  remaining.remove_prefix(saved.size());
   std::string_view expected;
   if (!Get(&remaining, &expected))
     return "outdated: compiler dependency data unavailable";
+  const auto recorded_paths = remaining;
   std::vector<std::string> discovered;
   while (!remaining.empty()) {
     std::string_view path;
@@ -674,9 +724,22 @@ const char* CompilerRecord::Check(std::string_view target,
   // reads the original below, so count that set of inputs only once.
   if (!direct_record && !explicit_deps_.empty())
     discovered.clear();
-  if ((needs_discovery && discovered.empty()) || !Inputs(discovered, &inputs))
+  std::string prior;
+  if ((needs_discovery && discovered.empty()) ||
+      !Inputs(discovered, &inputs, restored ? &prior : nullptr))
     return "outdated: compiler dependency data unavailable";
-  return expected == inputs ? nullptr : "outdated: compiler inputs changed";
+  if (expected != (restored ? prior : inputs))
+    return "outdated: compiler inputs changed";
+  if (restored && !g_flags.is_question && !g_flags.is_dry_run &&
+      !g_flags.is_touch) {
+    const auto owner = graph_capsule::ExpectedRetainedEmissionOwner(
+        target, ".openmktr/ninja/.recipes", {});
+    std::string rebound = prefix;
+    Put(&rebound, inputs);
+    rebound.append(recorded_paths);
+    WriteNinjaRecipeState(owner + ".compiler", rebound);
+  }
+  return nullptr;
 }
 
 void CompilerRecord::Prepare(std::vector<Command>* commands) {

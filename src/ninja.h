@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Check the effective tool search path before omitting staging exports.
 // Keep the dependency rule target separate from the compiler output.
 // Capture missing user-header dependencies during literal compilation.
 // Share literal driver recognition with opt-in Direct command tracking.
@@ -46,6 +47,7 @@
 #include "dep.h"
 
 class Evaluator;
+struct Command;
 struct EmissionRecord;
 namespace capsule_arena {
 class NodeView;
@@ -105,6 +107,9 @@ struct CompileAction {
   static std::string DependencyFlags(const std::string& file);
 };
 bool ParseCompileAction(const std::string& command, CompileAction* action);
+// Include the recipe environment when deciding staging independence.
+bool ParseCompileAction(const Command& command, CompileAction* action);
+bool UsesSystemTool(const Command& command, std::string_view tool);
 
 bool GetDepfileFromCommand(std::string_view cmd,
                            std::string* out,

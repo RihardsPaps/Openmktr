@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose the unexpanded literal prefix for touch-mode recipe selection.
+// Identify explicit recursive recipe references before expansion.
 // Follow live global bindings in target appends and reject stale identities.
 // Check parsed recipe functions without evaluating their arguments.
 // Preserve carriage returns and backslash-newline pairs in argv values.
@@ -163,6 +165,18 @@ bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text) {
 class ValueList : public Value {
  public:
   bool IsEmptyDefinition() const override { return vals_.empty(); }
+  std::string_view LeadingLiteral() const override {
+    std::string_view prefix;
+    VisitLeaves([&](const Value* child) {
+      prefix = child->LeadingLiteral();
+      return false;
+    });
+    return prefix;
+  }
+  bool ReferencesMake() const override {
+    return !VisitLeaves(
+        [](const Value* child) { return !child->ReferencesMake(); });
+  }
   bool ContainsEval() const override {
     return !VisitLeaves(
         [](const Value* child) { return !child->ContainsEval(); });
@@ -303,6 +317,7 @@ class SymRef : public Value {
   virtual std::string DebugString_() const override {
     return StringPrintf("SymRef(%s)", name_.c_str());
   }
+  bool ReferencesMake() const override { return name_.str() == "MAKE"; }
 
  private:
   Symbol name_;
@@ -482,6 +497,11 @@ class Func : public Value {
   }
 
   void AddArg(Value* v) { args_.push_back(v); }
+  bool ReferencesMake() const override {
+    return std::any_of(args_.begin(), args_.end(), [](const Value* arg) {
+      return arg && arg->ReferencesMake();
+    });
+  }
 
   bool ContainsEval() const override {
     return !strcmp(name(), "eval") ||
@@ -587,6 +607,10 @@ class LazyRuntimeExpression : public Value {
   }
   std::string DebugString_() const override {
     return Value::DebugString(Decode());
+  }
+  bool ReferencesMake() const override { return Decode()->ReferencesMake(); }
+  std::string_view LeadingLiteral() const override {
+    return Decode()->LeadingLiteral();
   }
 
  private:

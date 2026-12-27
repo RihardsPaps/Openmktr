@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose the unexpanded literal prefix for touch-mode recipe selection.
+// Identify explicit recursive recipe references before expansion.
 // Follow live global bindings in target appends and reject stale identities.
 // Expose literal eval calls for non-executing compatibility inspection.
 // Return a mutation token for borrowed simple-variable text.
@@ -120,6 +122,10 @@ class Value : public Evaluable, public SessionAllocated<Value> {
   // Recursive += joins unexpanded definitions without evaluating either side.
   virtual bool IsEmptyDefinition() const { return false; }
   // A structural check only. Do not expand user variables during inspection.
+  virtual bool ReferencesMake() const { return false; }
+  virtual std::string_view LeadingLiteral() const {
+    return IsLiteral() ? GetLiteralValueUnsafe() : std::string_view{};
+  }
   virtual bool ContainsEval() const { return false; }
   virtual bool IsLiteral() const { return false; }
   // Only safe after IsLiteral() returns true.

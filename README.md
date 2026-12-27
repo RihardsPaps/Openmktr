@@ -220,6 +220,19 @@ The launcher restores the recorded environment. A graph exported to `.`
 can replace a project’s existing `build.ninja`. Use the managed command
 when no separate graph is needed.
 
+For a staging preview, `omktr --ninja -n DESTDIR="$PWD/stage" install` uses
+Make timestamps and skips recursive and forced commands. The standalone
+launcher with `-n` lists the full command plan, including current targets.
+Both approaches avoid Ninja creating missing output directories during a
+dry run. Makefile evaluation can still run functions. See
+[Make option behavior](docs/make-semantics.md#ordering-and-status).
+
+On Automake release trees, managed builds can reuse current distributed
+inputs such as `aclocal.m4`, `Makefile.in` and headers generated from
+`.gperf` files. Changing their prerequisites can require maintainer tools.
+Ordinary generated outputs still use the first-build checks. Use Direct
+when a release expects other prebuilt inputs to be trusted by timestamp.
+
 ### Persistent workspaces
 
 `omktr --workspace run --name app --source /path/to/prepared-tree` keeps

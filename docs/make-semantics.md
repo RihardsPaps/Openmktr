@@ -28,6 +28,24 @@ scripts. For repeatable coverage see `tests/semantics_compat.py` and the
 - A selected `.RECIPEPREFIX` change affects included files and subsequent
   statements in the caller. Reset it to an empty value to restore a tab.
 
+## Remaking inputs and choosing implicit rules
+
+A failed required include stops the build before ordinary goals, even under
+`-k`. An unavailable `-include` or `sinclude` can be skipped. Requesting the same
+file as a goal still requires a successful build. A query reports pending
+work when remaking an include could change the graph. A preview that needs
+new rules names the file and stops. For always-checked files such as
+`VERSION: FORCE`, an inspection or preview can use an existing copy with a
+warning. Run a normal build to evaluate the generator.
+
+An explicit goal can start implicit rule search without a Makefile. For
+example, `omktr hello` can link `hello.c`. The C and C++ suffix recipes
+honor `COMPILE.c`, `COMPILE.cc`, `COMPILE.cpp`, `COMPILE.C` and `OUTPUT_OPTION`.
+For a recipe-less rule such as `lib.a: lib.a(one.o) lib.a(two.o)`, Openmktr
+updates the archive in one invocation of `$(AR) $(ARFLAGS)`. This form uses
+the archive timestamp. Use explicit rules for per-member timestamps, mixed
+prerequisite lists or custom member recipes.
+
 ## Variables and paths
 
 Pass a multiline value as a single quoted argument. For example, in a POSIX
@@ -102,7 +120,16 @@ alias with only current prerequisites does not. Literal submakes can propagate
 a child's status. Compound recursive shell commands count as pending without
 running them. Managed Ninja rejects `-q` and `-t` with status 2.
 
-- `-t` touches outputs in place of ordinary recipes. `-B` forces a rebuild.
+- Direct `-n` previews the chain of actions. A literal `$(MAKE)` or `${MAKE}`
+  reference or a `+` prefix can still cause execution. Direct `-t` runs those
+  lines and touches real targets in place of ordinary commands. Combining
+  `-n` and `-t` previews the touch. `-B` forces a rebuild.
+- `.WAIT` and target-specific `.NOTPARALLEL` order work without adding a
+  timestamp dependency. A consumer of a grouped rule compares the named
+  file's age. Failure cleanup respects `.PRECIOUS` separately for each file.
+- Cleanup retains an explicitly requested intermediate and any intermediate
+  present before the build. Normal cleanup still removes temporary outputs
+  created for another goal.
 - `-W FILE` makes consumers see a new input. `-o FILE` suppresses its producer
   and ignores its timestamp. In Ninja this also permits first-use timestamp
   checks for existing direct consumers. Other inputs can still force a rebuild.

@@ -120,7 +120,10 @@ class Reliability(unittest.TestCase):
         self.assertFalse(reused())
         self.assertTrue(reused())
         self.put("missing.d.c", "make can now remake the include")
-        self.assertFalse(reused(2))
+        result = self.run_tool(BIN, "--profile")
+        self.assertNotIn("Validated graph reused", result.stderr)
+        self.assertIn("missing.d.c", result.stdout)
+        self.assertIn("[missing.d] Error", result.stderr)
 
     def test_parallel_cache_rechecks_last_input_and_missing_outputs(self):
         names = [f"out{i}" for i in range(2050)]

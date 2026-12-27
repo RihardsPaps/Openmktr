@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Remember required includes even when they already exist.
 // Resolve inherited target appends against the live parent binding.
 // Remember which missing Makefiles require a diagnostic after remaking.
 // Retain directory eligibility when inferring the goal from a ./ rule.
@@ -1209,6 +1210,8 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
       // -include.  The latter suppresses an error only when no rule can
       // produce the file; it must not suppress the remake itself.  This is
       // required for generated metadata such as FFmpeg's *.version files.
+      if (stmt->should_exist)
+        required_includes_.insert(Intern(TrimLeadingCurdir(pat)));
       missing_includes_.push_back(
           {std::string(pat), stmt->loc(), stmt->should_exist});
       return;
@@ -1220,6 +1223,8 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
         continue;
       }
 
+      if (stmt->should_exist)
+        required_includes_.insert(Intern(TrimLeadingCurdir(fname)));
       if (std::find(included_makefiles_.begin(), included_makefiles_.end(),
                     fname) == included_makefiles_.end()) {
         included_makefiles_.push_back(fname);

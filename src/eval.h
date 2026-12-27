@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Remember required includes even when they already exist.
 // Keep required and optional includes separate through the remake pass.
 // Preserve the position of a directory spelling during goal selection.
 // Expose the active rule when resuming a partially evaluated makefile.
@@ -220,6 +221,9 @@ class Evaluator {
   const std::vector<MissingInclude>& missing_includes() const {
     return missing_includes_;
   }
+  bool RequiredInclude(Symbol name) const {
+    return required_includes_.count(name);
+  }
   const std::vector<std::string>& included_makefiles() const {
     return included_makefiles_;
   }
@@ -437,6 +441,7 @@ class Evaluator {
   std::vector<std::string> active_include_files_;
   std::vector<MissingInclude> missing_includes_;
   std::vector<std::string> included_makefiles_;
+  std::unordered_set<Symbol> required_includes_;
   std::vector<Vpath> vpaths_;
   uint64_t vpath_revision_ = 0;
   mutable uint64_t vpath_catalogue_revision_ = 0;

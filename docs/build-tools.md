@@ -208,6 +208,14 @@ while retaining the original `@file` argument. Use only on trusted inputs.
 under their working directories without running the recipes. Dynamic child
 commands are reported as skipped. Child evaluation can run Make functions.
 
+The exporter recognizes literal `cd src && $(MAKE) all` calls, simple quiet
+`echo` prefixes and Automake's temporary dependency file convention. It can
+inspect the local `all-am` branch of a recognized Automake loop. Other branches
+remain in the skipped count. Consult the coverage summary before relying on
+the result. Recursive export exits 2 when it encounters probable actions
+but cannot resolve any of them. Inspect the build subdirectory or provide
+the specific compile goals to narrow the request.
+
 `--min-coverage=90` requires at least 90 percent coverage of probable
 compiles. `--strict-coverage` requires complete evidence and a nonempty
 set. A failed gate leaves the destination intact. If no action is recognized
