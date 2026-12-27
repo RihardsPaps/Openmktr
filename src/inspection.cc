@@ -1180,9 +1180,20 @@ void InspectNode(const DepNode& node,
         const bool configuration_refresh =
             (target == "Makefile" || target == "config.status") && refresh &&
             (HasPrefix(line, "case ") || HasPrefix(line, "cd "));
-        const bool header_refresh = target == "config.h" &&
-                                    HasPrefix(line, "test -f ") &&
-                                    line.find(" stamp-h") != line.npos;
+        bool header_refresh = false;
+        if (target == "config.h" && node.actual_inputs.size() == 1) {
+          // Automake can place both files under a subdirectory. Match
+          // the entire invocation so an extra child goal stays visible.
+          const auto& stamp = node.actual_inputs.front().str();
+          const auto name = Basename(stamp);
+          const auto guard = "test -f " + node.output.str() + " || " +
+                             g_flags.executable_path + " ";
+          header_refresh =
+              HasPrefix(name, "stamp-h") && name.size() > 7 &&
+              name.find_first_not_of("0123456789", 7) == name.npos &&
+              HasPrefix(line, guard) &&
+              TrimSpace(line.substr(guard.size())) == stamp;
+        }
         if (template_refresh || configuration_refresh || header_refresh ||
             (HasPrefix(line, "test -f ") && HasSuffix(line, "/.dirstamp")))
           continue;

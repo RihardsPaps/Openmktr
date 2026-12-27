@@ -920,6 +920,23 @@ class Workflows(unittest.TestCase):
         self.assertIn("a.c", p.stdout)
         self.assertFalse((self.cwd / "child/a.o").exists())
 
+    def test_automake_header_guard_requires_the_declared_stamp(self):
+        for directory in ("", "src/"):
+            for goal, expected in (("stamp-h1", 0), ("stamp-h2", 2),
+                                   ("stamp-h1 build-child", 2)):
+                with self.subTest(directory=directory, goal=goal):
+                    header, stamp = directory + "config.h", directory + "stamp-h1"
+                    self.tree("am__configure_deps = configure.ac\n"
+                              f"all: {header} app.o\n{header}: {stamp}\n"
+                              f"\t@test -f $@ || $(MAKE)  {directory}{goal}\n"
+                              "app.o: app.c\n\tclang -c app.c -o app.o\n",
+                              **{"app.c": "int x;", stamp: ""})
+                    p = self.build(DIRECT, "--strict-coverage", "--compdb=-",
+                                   "--compdb-recursive", "all", status=expected)
+                    self.assertIn("unresolved submake" if expected else "coverage 1/1",
+                                  p.stderr)
+                    self.assertFalse((self.cwd / "app.o").exists())
+
     def test_automake_template_guard_is_distinct_from_unknown_submake(self):
         for goal, expected in (("am--refresh", 0), ("build-child", 2)):
             with self.subTest(goal=goal):
