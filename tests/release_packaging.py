@@ -177,7 +177,7 @@ class ReleasePackagingTest(unittest.TestCase):
         self.package()
         self.assertEqual(archive.read_bytes(), first)
 
-    def release(self, version):
+    def release(self, version, legacy=False):
         archive = self.output / f'{version}.tar.gz'
         package = Path(__file__).resolve().parents[1] / "packaging"
         files = {'install.sh': (package / 'install.sh').read_bytes(),
@@ -185,12 +185,34 @@ class ReleasePackagingTest(unittest.TestCase):
                  'LICENSE': b'test', 'NOTICE': b'test',
                  'README.txt': f'Openmktr {version} for Linux\n'.encode()}
         files['bin/omktr'] = f'{version}-omktr'.encode()
-        for helper in ('workspace.py', 'compare.py'):
-            files['libexec/openmktr/' + helper] = version.encode()
+        for helper in ('workspace', 'compare'):
+            name = 'bin/omktr-' + helper if legacy else 'libexec/openmktr/' + helper + '.py'
+            files[name] = version.encode()
         RELEASE.write_archive(archive, version, files)
         with tarfile.open(archive) as bundle:
             bundle.extractall(self.output, filter='data')
         return self.output / version
+
+    def test_upgrade_from_legacy_commands_and_rollback(self):
+        old = self.release('v0.15.0', legacy=True)
+        new = self.release('v0.16.0')
+        prefix = self.root / 'prefix'
+        helpers = [prefix / 'bin' / ('omktr-' + name) for name in ('compare', 'workspace')]
+
+        def run(action, *args):
+            subprocess.run(['sh', new / 'install.sh', action, prefix, *args],
+                           check=True, capture_output=True)
+
+        subprocess.run(['sh', old / 'install.sh', '--versioned', prefix], check=True)
+        self.assertTrue(all(p.is_file() for p in helpers))
+        run('--versioned')
+        self.assertFalse(any(os.path.lexists(p) for p in helpers))
+        run('--switch', 'v0.15.0')
+        self.assertTrue(all(p.read_text() == 'v0.15.0' for p in helpers))
+        run('--switch', 'v0.16.0')
+        self.assertFalse(any(os.path.lexists(p) for p in helpers))
+        run('--remove', 'v0.15.0')
+        self.assertFalse((prefix / 'lib/openmktr/v0.15.0').exists())
 
     def test_versioned_install_switch_and_safe_removal(self):
         old = self.release('v1.0.0')

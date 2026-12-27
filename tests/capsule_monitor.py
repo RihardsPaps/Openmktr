@@ -145,7 +145,7 @@ class MonitorProtocol(unittest.TestCase):
 
         def generate(label):
             stats = self.root / (label + ".jsonl")
-            run([str(BINARY), "--emit-ninja=.", "-r", "-j1", "--internal-graph-capsules=reuse",
+            run([str(BINARY), "--emit-ninja=.", "--no-cache", "-r", "-j1", "--internal-graph-capsules=reuse",
                  "--internal-capsule-engine=arena", "--internal-capsule-validation=journal",
                  f"--stats-json={stats}", "all"])
             run(["ninja", "-j1", "all"])

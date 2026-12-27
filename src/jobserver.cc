@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep FIFO credentials a single word in recursive Make flags.
 // Take ready tokens directly and poll only while the jobserver is empty.
 // Join validated GNU pipe and FIFO budgets and return borrowed token bytes.
 // Start a direct build's shared FIFO only when its first process needs it.
@@ -322,6 +323,10 @@ bool JobserverOwner::Start() {
       return false;
     base = std::string(cwd) + "/" + base;
   }
+  // Both explicit and deferred startup export this name in MAKEFLAGS.
+  // Recursive makes split flags into words and expand dollar references.
+  if (base.find_first_of(" \t\r\n\f\v\\$") != std::string::npos)
+    base = "/tmp";
   base += "/kati-jobserver-" + std::to_string(getpid());
   for (size_t i = 0; i < 1024; ++i) {
     const std::string path = base + (i ? "-" + std::to_string(i) : "");

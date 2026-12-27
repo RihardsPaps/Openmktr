@@ -157,8 +157,10 @@ managed cache must not overlap. Cache metadata belongs to its build user.
 Cache roots must not be writable by other users. Package and profile metadata
 directories are private, including when build commands use a permissive umask.
 
-If source synchronization fails or is interrupted, builds and packing stop until
-you retry with `--source`. `status` shows the pending synchronization. Retrying
+When switching contexts, the new profile becomes active only after its source
+has synchronized. If synchronization fails or is interrupted, builds and
+packing for the affected profile stop until you retry with `--source`.
+For the active profile, `status` shows the pending synchronization. Retrying
 can use another prepared release: partially introduced inputs are tracked and
 removed when absent there. Copying uses private staging outside the build tree,
 so interrupted temporary files cannot become accidental build inputs.

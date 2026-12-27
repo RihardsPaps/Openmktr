@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep independent wait-list boundaries for double-colon entries.
 // Resolve directory edges only as declared and retain explicit chain targets.
 // Keep prerequisite ordering and stems local to each double-colon recipe.
 // Share directory-aware pattern stems between recipes and second expansion.
@@ -161,6 +162,7 @@ struct DepPlan {
     std::vector<std::string> stems;
     std::vector<bool> has_prerequisites;
     std::vector<size_t> for_cmd;
+    std::vector<size_t> wait_boundaries;
   };
   const DoubleColonGroups& DoubleColon() const {
     return double_colon ? *double_colon : empty_double_colon;

@@ -121,8 +121,11 @@ sh install.sh --remove "$prefix" v1.0.1
 ```
 
 The installer verifies file inventory, payload digests and executable
-permissions before switching one symlink for the binary, both helpers
-and documentation.
+permissions before switching the active release. The current installer
+also recognizes v0.15.0 archives. It restores the `omktr-compare` and
+`omktr-workspace` command links when switching back to that layout and
+removes those installer-owned links when activating a newer layout.
+
 An interrupted upgrade can leave an inactive staged version. Retry
 `--switch` after verifying that directory. Commands already owned by
 another install are refused. A modified release directory or

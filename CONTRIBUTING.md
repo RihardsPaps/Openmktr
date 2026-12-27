@@ -67,6 +67,7 @@ python tests/version_generator.py
 python tests/correctness.py
 python tests/build_tools.py
 python tests/build_reliability.py
+python tests/incremental_builds.py
 python tests/semantics_compat.py
 python tests/timeline.py
 python tests/workspace_lab.py
@@ -108,6 +109,7 @@ sh testcase/dump/run.sh
 | C++ unit binaries | Find emulation, Ninja helpers, string utilities, and load admission. |
 | `version_generator.py` | Build revision generation, including archives without Git. |
 | `correctness.py` | Incremental builds, failures, exports, regeneration, and job limits. |
+| `incremental_builds.py` | Compiler inputs, mode switches, retained workspaces, recursive builds and parallel ordering. |
 | `make_compat_regressions.py` | Dependency, rule, variable, restart, and OpenWrt image-refresh regressions. |
 | `portage.py` and `load_limits.py` | Portable adapter behavior, load scheduling, recursive overrides, cancellation, and FIFO token return. |
 | `portage_validation.py` | Evidence isolation, failure status, and timeout accounting without requiring Portage. |

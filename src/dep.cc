@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve each double-colon entry's independent .WAIT barriers.
 // Follow live global bindings in target appends and reject stale identities.
 // Resolve directory edges only as declared and retain explicit chain targets.
 // Use the automatic depfile policy in dependency proofs.
@@ -8613,8 +8614,11 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       append(n->actual_inputs, entry.actual_inputs);
       append(n->actual_order_only_inputs, entry.actual_order_only_inputs);
       append(n->implicit_inputs, entry.implicit_inputs);
-      if (!entry.wait_groups.empty())
-        n->wait_groups = std::move(entry.wait_groups);
+      if (!entry.wait_groups.empty()) {
+        if (!n->wait_groups.empty())
+          groups.wait_boundaries.push_back(n->wait_groups.size());
+        append(n->wait_groups, entry.wait_groups);
+      }
       append(n->cmds, entry.cmds);
       groups.for_cmd.insert(groups.for_cmd.end(), entry.cmds.size(),
                             groups.inputs.size());
@@ -8681,7 +8685,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     };
 
     std::vector<NamedDepNode> previous;
+    const auto& boundaries = n->DoubleColon().wait_boundaries;
     for (size_t group = 0; group + 1 < n->wait_groups.size(); ++group) {
+      // A new :: entry starts a fresh list, not another .WAIT boundary.
+      if (std::binary_search(boundaries.begin(), boundaries.end(), group + 1)) {
+        previous.clear();
+        continue;
+      }
       for (Symbol input : n->wait_groups[group]) {
         const auto* dep = find_original(input);
         if (dep != nullptr)

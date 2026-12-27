@@ -603,8 +603,8 @@ def select_profile(base, index, context, out_of_tree, source):
         index.update(selection)
         if new_profile:
             index["profiles"].append(key)
-        atomic_json(base / "index.json", index)
-    return workspace, state
+        return workspace, state, True
+    return workspace, state, False
 
 
 def read_profile(base, key, *, readonly=False):
@@ -1389,7 +1389,8 @@ def main():
                 args.out_of_tree = index.get("out_of_tree", False)
             context = configuration(base, dict(user=args.context, dependencies=dependencies), args.out_of_tree)
             previous = index.get("current")
-            workspace, state = select_profile(base, index, context, args.out_of_tree, args.source)
+            workspace, state, changed = select_profile(
+                base, index, context, args.out_of_tree, args.source)
             check_owner(state, owner)
             unpack(workspace, state)
             if args.source:
@@ -1405,6 +1406,9 @@ def main():
                 state.pop("sync_pending", None)
             state.update(owner=owner, last_used=time.time())
             atomic_json(workspace / "state.json", state)
+            # Keep the previous selection until the candidate is usable.
+            if changed:
+                atomic_json(base / "index.json", index)
             source, build = paths(workspace, state)
             if owner:
                 print(str(source) + "\n" + str(build))
