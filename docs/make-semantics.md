@@ -1,8 +1,8 @@
 # Makefile evaluation and option compatibility
 
 Run `omktr --features-json` for a machine-readable list of supported probes,
-mode differences and jobserver styles. Makefiles can use `$(.FEATURES)` for the
-common feature names. The compatibility banner remains available for configure
+mode differences and jobserver styles. Makefiles can use `$(.FEATURES)` to check the
+active mode. Run `omktr --ninja --features-json` to inspect the Ninja probes. The compatibility banner remains available for configure
 scripts. For repeatable coverage see `tests/semantics_compat.py` and the
 [external comparison matrix](tested-features.md).
 
@@ -50,7 +50,16 @@ For a recipe-less rule such as `lib.a: lib.a(one.o) lib.a(two.o)`, Openmktr
 updates the archive in one invocation of `$(AR) $(ARFLAGS)`. The shorthand
 `lib.a: lib.a(one.o two.o)` works too. This form uses the archive timestamp.
 In a custom member recipe, `$@` names the archive and `$%` the member.
-Avoid parallel writers to the same archive.
+Direct also supports standalone member prerequisites such as
+`all: lib.a(one.o *.obj)`. It matches the wildcard against existing members
+of the archive and reads timestamps from portable ar headers, including
+System V and BSD long names. The built-in `(%): %` recipe runs
+`$(AR) $(ARFLAGS) $@ $<`. With an archiver that writes deterministic zero
+dates, set `ARFLAGS=rcU` to retain input timestamps when available. Archive
+dates have whole-second resolution. For a custom rule, an empty `(%): % ;`
+can defer the write to an archive recipe that uses `$?`. Direct serializes
+member writers for each archive in one build. Ninja supports the aggregate
+form above and explicit recipes. Use a single writer in a Ninja graph.
 
 With `.SECONDEXPANSION`, implicit search checks the expanded inputs before
 accepting a candidate. An unavailable prerequisite can leave another recipe
@@ -203,7 +212,10 @@ For other build tools, mark the recursive recipe with `+`, as in
 `+gmake -C child`. Only recursive recipes receive the pipe
 descriptors. On Linux the pipe client needs `/proc/self/fd`. Unavailable
 inherited endpoints trigger a warning and serial fallback. Omit explicit
-job counts on submakes to share the parent's budget.
+job counts on submakes to share the parent's budget. A submake run by
+`$(shell ...)` sees the incremented `MAKELEVEL` and can reopen a FIFO.
+Pipe descriptors stay closed in this context, so the submake reports the
+missing jobserver and runs serially.
 
 Ninja can share an inherited FIFO when there is no explicit job option.
 Use the generated launcher for standalone graphs. It restores the recorded

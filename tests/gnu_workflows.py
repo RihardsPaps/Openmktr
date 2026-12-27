@@ -617,7 +617,8 @@ class Workflows(unittest.TestCase):
                                  "dir/foo/bar.c dir/bar/bar.c foo.h\n")
                 self.tree("all: $$(PRE)\n.DEFAULT:\n\techo '$@' > result\n")
                 self.build(mode, "all")
-                self.assertEqual((self.cwd / "result").read_text(), "$(PRE)\n")
+                self.assertEqual((self.cwd / "result").read_text(),
+                                 "$\n" if mode == DIRECT else "$(PRE)\n")
 
     def test_release_config_templates_respect_freshness(self):
         for name in ("config.hin", "config_h.in"):
@@ -728,6 +729,114 @@ class Workflows(unittest.TestCase):
                     self.invoke("sh", "graph/ninja.sh", "-j1")
                 self.assertEqual(self.invoke("ar", "t", "lib.a").stdout.splitlines(),
                                  ["a.o", "b.o"])
+
+    def test_archive_wildcards_member_timestamps_and_long_names(self):
+        long = "member-beyond-the-short-name-field.o"
+        self.tree(f"all: lib( a.o  {long} )\n", **{"a.o": "first", long: "second"})
+        first = self.invoke(BINARY, "-j1", "ARFLAGS=rcU")
+        self.assertEqual(first.stdout.splitlines(), ["ar rcU lib a.o", f"ar rcU lib {long}"])
+        (self.cwd / "Makefile").write_text("all: lib( *.o )\n\t@echo '$^' > inputs\n")
+        self.invoke(BINARY, "-j4", "-q", "lib(a.o)", status=0)
+        os.utime(self.cwd / "a.o", (1700000002,) * 2)
+        self.invoke(BINARY, "-q", "lib(a.o)", status=1)
+        result = self.build(DIRECT, "ARFLAGS=rcU")
+        self.assertEqual(result.stdout.splitlines(), ["ar rcU lib a.o"])
+        self.assertEqual((self.cwd / "inputs").read_text(), f"a.o {long}\n")
+        self.invoke(BINARY, "-q", "lib(a.o)")
+        self.invoke(BINARY, "-q", f"lib({long})")
+        # -t must change the date field in the archive, never a pseudo-path.
+        os.utime(self.cwd / "a.o", (1700000003,) * 2)
+        self.invoke(BINARY, "-t", "lib(a.o)")
+        self.assertFalse((self.cwd / "lib(a.o)").exists())
+        self.invoke(BINARY, "-q", "lib(a.o)")
+        self.assertEqual(self.invoke("ar", "p", "lib", long).stdout, "second")
+
+    def test_archive_aggregation_and_user_rule_precedence(self):
+        names = [f"member{i}.o" for i in range(16)]
+        rule = "lib.a: lib.a(" + " ".join(names) + ")\n"
+        self.tree(rule, **{name: name for name in names})
+        first = self.build(DIRECT, "--werror-implicit-rules", "ARFLAGS=rc")
+        self.assertEqual(first.stdout.splitlines(), ["ar rc lib.a " + " ".join(names)])
+        stamp = (self.cwd / "lib.a").stat().st_mtime_ns
+        self.build(DIRECT, "ARFLAGS=rc")
+        self.assertEqual((self.cwd / "lib.a").stat().st_mtime_ns, stamp)
+        self.tree("lib.a: lib.a(one.o)\n(%): % ; @echo '$%' > member\n",
+                  **{"one.o": "one"})
+        self.build(DIRECT)
+        self.assertEqual((self.cwd / "member").read_text(), "one.o\n")
+        self.assertFalse((self.cwd / "lib.a").exists())
+
+    def test_parallel_archive_member_writers(self):
+        names = [f"item{i}.o" for i in range(16)]
+        self.tree("all: obj.a(" + " ".join(names) + ")\n"
+                  "(%): %\n\t@mkdir lock && ar rcU $@ $< && rmdir lock\n",
+                  **{name: name for name in names})
+        self.build(DIRECT)
+        self.assertCountEqual(self.invoke("ar", "t", "obj.a").stdout.splitlines(), names)
+        self.build(DIRECT, "-q", *[f"obj.a({name})" for name in names])
+
+    def test_deferred_archive_update_with_missing_intermediates(self):
+        for jobs in ("-j1", "-j4"):
+            with self.subTest(jobs=jobs):
+                self.tree("lib.a: lib.a(a.o b.o)\n"
+                          "(%): % ;\n"
+                          "%.a: ; @echo '$?' >> updates && ar rcU $@ $?\n"
+                          "%.o: %.c ; @cp -p $< $@\n",
+                          **{"a.c": "one", "b.c": "two"})
+                self.invoke(BINARY, jobs)
+                self.assertFalse((self.cwd / "a.o").exists())
+                self.assertFalse((self.cwd / "b.o").exists())
+                self.invoke(BINARY, jobs, "-q")
+                # Change the source in a different whole second from the member.
+                stamp = 1700000010
+                (self.cwd / "b.c").write_text("new")
+                os.utime(self.cwd / "b.c", (stamp,) * 2)
+                self.invoke(BINARY, jobs)
+                self.assertEqual((self.cwd / "updates").read_text(), "a.o b.o\nb.o\n")
+                self.assertEqual(self.invoke("ar", "p", "lib.a", "b.o").stdout, "new")
+
+    def test_archive_vpath_and_member_pattern_stem(self):
+        self.tree("vpath % dest\nall: library(name.o)\n"
+                  "(%.o): %.source\n"
+                  "\t@echo '$@/$%/$*/$<' >> seen\n"
+                  "\t@cd dest && touch $% && ar rcU $@ $% && rm $%\n",
+                  **{"name.source": "ok", "dest/empty": ""})
+        for _ in range(2):
+            self.build(DIRECT)
+        self.assertEqual((self.cwd / "seen").read_text(), "library/name.o/name/name.source\n")
+
+    def test_invalid_archive_and_literal_parentheses(self):
+        self.tree("all: sample.a(data).txt\nsample.a(data).txt: ; @echo '$@'\n",
+                  **{"bad.a": "!<arch>\ntruncated"})
+        self.assertEqual(self.build(DIRECT).stdout, "sample.a(data).txt\n")
+        self.invoke(BINARY, "-r", "bad.a(part)", status=2)
+        self.assertEqual((self.cwd / "bad.a").read_text(), "!<arch>\ntruncated")
+
+    def test_shell_submake_jobserver_and_recursion_level(self):
+        for transport in ("pipe", "fifo"):
+            with self.subTest(transport=transport):
+                self.tree("ifeq ($(MAKELEVEL),0)\nall: ; @$(MAKE) child\n"
+                          "else ifeq ($(MAKELEVEL),1)\n"
+                          "result := $(shell $(MAKE) leaf)\n"
+                          "child: ; @echo 'child $(MAKELEVEL) $(result)'\n"
+                          "else\nleaf: ; @echo 'leaf $(MAKELEVEL)'\nendif\n")
+                p = self.invoke(BINARY, "--no-print-directory", "-j2",
+                                "--jobserver-style=" + transport)
+                self.assertEqual(p.stdout, "child 1 leaf 2\n")
+                self.assertEqual(p.stderr, "" if transport == "fifo" else
+                                 "omktr[2]: warning: jobserver unavailable: using -j1."
+                                 "  Add '+' to parent make rule.\n")
+
+    def test_features_match_execution_mode(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: ; @echo '$(.FEATURES)' > features\n")
+                features = json.loads(self.invoke(BINARY, *mode, "--features-json").stdout)
+                self.build(mode)
+                self.assertEqual((self.cwd / "features").read_text().split(),
+                                 features["make_features"])
+                for feature in ("archives", "jobserver", "jobserver-fifo"):
+                    self.assertEqual(feature in features["make_features"], mode == DIRECT)
 
     def test_cancelled_and_terminal_rules(self):
         for mode in ENGINES:

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use mode-specific features for command-line inspection.
 // Distinguish explicit MAKEFLAGS from synthesized jobserver options.
 // Reject query and touch requests during standalone graph export.
 // Unify command parsing, automatic jobs and cache policy.
@@ -965,7 +966,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     if (!strcmp(arg, "--features-json")) {
       printf("{\"schema\":1,\"make_features\":[");
       bool first = true;
-      for (auto feature : WordScanner(kMakeFeatures)) {
+      for (auto feature : WordScanner(MakeFeatures(generate_ninja))) {
         printf("%s\"%.*s\"", first ? "" : ",", SPF(feature));
         first = false;
       }

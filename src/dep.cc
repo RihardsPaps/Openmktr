@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Match implicit member rules and resolve archive providers in Direct mode.
 // Check deferred candidates, directory aliases and grouped entries.
 // Order prerequisite branches and resolve grouped, implicit and VPATH inputs.
 // Retain requested intermediates and honor protected peer outputs.
@@ -157,6 +158,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "archive.h"
 #include "eval.h"
 #include "expr.h"
 #include "fact_stats.h"
@@ -288,6 +290,9 @@ static Symbol ReplaceSuffix(Symbol s, Symbol newsuf) {
 // component. GNU make puts the target's directory in front of prerequisites
 // whose stems were substituted by the rule.
 static std::string_view ImplicitMatchTarget(Symbol output, Symbol pattern) {
+  if (!pattern.str().empty() && pattern.str().front() == '(')
+    if (auto ref = ArchiveMember::Parse(output.str()))
+      return std::string_view(output.str()).substr(ref.archive.size());
   if (pattern.str().find('/') == std::string_view::npos)
     return Basename(output.str());
   return output.str();
@@ -300,6 +305,9 @@ static std::string SubstituteImplicitPrerequisite(Symbol output,
   std::string result;
   std::string_view match_target = ImplicitMatchTarget(output, pattern);
   pat.AppendSubst(match_target, input, &result);
+  if (!match_target.empty() && match_target.front() == '(' &&
+      pattern.str().front() == '(')
+    return result;
   if (input.find('%') != std::string_view::npos &&
       pattern.str().find('/') == std::string_view::npos) {
     std::string_view dir = Dirname(output.str());
@@ -450,7 +458,10 @@ class RuleTrie {
 
   // Existence checks need neither a candidate list nor its definition order.
   bool Get(Symbol output, Matches* matches = nullptr) const {
-    const bool found = GetMatches(output.str(), matches);
+    bool found = GetMatches(output.str(), matches);
+    if (auto ref = ArchiveMember::Parse(output.str()))
+      found |= GetMatches(
+          std::string_view(output.str()).substr(ref.archive.size()), matches);
     if (found && !matches)
       return true;
     const auto base = Basename(output.str());
@@ -824,12 +835,12 @@ bool IsSuffixRule(Symbol output) {
 
 size_t DepPlan::ArchiveOpen() const {
   const auto& name = lexical_output.str();
-  const auto open = name.find('(');
-  // A literal Make reference can be the name of a prerequisite.
-  if (!open || open == name.npos || name[open - 1] == '$' ||
-      name.back() != ')' || open + 2 >= name.size())
+  auto member = ArchiveMember::Parse(name);
+  // A literal Make reference is a member of the archive named '$'
+  // only when the execution mode advertises archive support.
+  if (!member || (g_flags.generate_ninja && member.archive.back() == '$'))
     return name.npos;
-  return open;
+  return member.archive.size();
 }
 
 void WarnRecipeAlias(Symbol alias, Symbol provider, const Loc& loc) {
@@ -844,9 +855,15 @@ void WarnRecipeAlias(Symbol alias, Symbol provider, const Loc& loc) {
 std::string DepPlan::Stem() const {
   const auto& name = lexical_output.str();
   const size_t member = ArchiveOpen();
-  if (member != name.npos)
-    return std::string(StripExt(
-        std::string_view(name).substr(member + 1, name.size() - member - 2)));
+  if (member != name.npos) {
+    auto value =
+        std::string_view(name).substr(member + 1, name.size() - member - 2);
+    if (output_pattern.IsValid() && HasPrefix(output_pattern.str(), "(")) {
+      return std::string(Pattern(output_pattern.str())
+                             .Stem(std::string_view(name).substr(member)));
+    }
+    return std::string(StripExt(value));
+  }
   if (!output_pattern.IsValid() || output_pattern.empty())
     return {};
   const std::string_view target = lexical_output.str();
@@ -3827,6 +3844,21 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
               .first;
       implicit_rules_->Add(rule->output_patterns.front().str(), rule.get(),
                            order->second, false);
+    }
+    // Add the built-in only after user rules, respecting a cancellation.
+    // It must not appear in the user's rule list: that would disable
+    // recursive graph reuse and trigger --werror-implicit-rules.
+    if (!g_flags.generate_ninja && !g_flags.no_builtin_rules) {
+      archive_rule_ = std::make_unique<Rule>();
+      archive_rule_->loc = Loc("*bootstrap*", 0);
+      archive_rule_->output_patterns.push_back(Intern("(%)"));
+      archive_rule_->inputs.push_back(Intern("%"));
+      archive_rule_->cmds.push_back(ParseExpr(&archive_rule_->loc,
+                                              "$(AR) $(ARFLAGS) $@ $<",
+                                              ParseExprOpt::COMMAND));
+      const auto order = implicit_rule_order_.size();
+      implicit_rule_order_.emplace(archive_rule_.get(), order);
+      implicit_rules_->Add("(%)", archive_rule_.get(), order, false);
     }
     // Most builds have neither attribute. Otherwise preserve lexical
     // evaluation order, including bindings added by an earlier expansion
@@ -8765,7 +8797,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     n->is_notparallel = notparallel_;
     n->delete_on_error = delete_on_error_;
     n->precious = precious_.exists(special_output);
-    n->low_resolution = low_resolution_.exists(special_output);
+    n->low_resolution = low_resolution_.exists(special_output) ||
+                        ArchiveMember::Parse(output.str());
     n->intermediate = intermediate_.exists(special_output) && !secondary_all_ &&
                       !secondary_.exists(special_output) && !n->precious;
     n->oneshell = oneshell_;
@@ -9369,6 +9402,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         if (!HasPrefix(name, prefix) || !HasSuffix(name, ")") ||
             name.size() <= prefix.size() + 1 || rules_.count(input))
           break;
+        if (!g_flags.generate_ninja) {
+          auto candidates =
+              GetImplicitRuleCandidates(implicit_rules_.get(), input);
+          if (candidates.size() != 1 || candidates[0] != archive_rule_.get())
+            break;
+        }
         members.push_back(Intern(
             name.substr(prefix.size(), name.size() - prefix.size() - 1)));
       }
@@ -9391,6 +9430,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           resolved_capture_->valid = false;
       } else {
         provider = ev_->ResolveVpath(n->output);
+      }
+      if (!g_flags.generate_ninja && provider.empty()) {
+        if (auto member = ArchiveMember::Parse(n->output.str())) {
+          auto path = ev_->ResolveVpath(Intern(member.archive));
+          if (!path.empty())
+            provider = path + "(" + std::string(member.member) + ")";
+        }
       }
       if (!provider.empty() && provider != n->output.str())
         n->vpath_provider = Intern(provider);
@@ -10077,6 +10123,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   uint64_t selection_vpath_revision_ = 0;
   std::string selection_vpath_context_;
   std::unordered_map<const Rule*, size_t> selection_rule_ids_;
+  std::unique_ptr<Rule> archive_rule_;
   std::unique_ptr<RuleTrie> implicit_rules_;
   std::unordered_map<const Rule*, size_t> implicit_rule_order_;
   typedef std::unordered_map<std::string_view,

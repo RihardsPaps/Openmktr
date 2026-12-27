@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use member names in automatic prerequisite lists and compare member dates.
 // Use group timestamps and archive names, and reuse literal staged recipes.
 // Check archive tools on the effective PATH before reusing staging results.
 // Skip ordinary recipe expansion in touch mode and retain wrapper exports.
@@ -177,6 +178,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "archive.h"
 #include "dep.h"
 #include "emission_cache.h"
 #include "eval.h"
@@ -4361,6 +4363,12 @@ void AutoLessVar::Eval(Evaluator* ev, std::string* s) const {
     *s += n->lexical_output.str();
 }
 
+static std::string_view PrerequisiteName(Symbol input) {
+  if (auto member = ArchiveMember::Parse(input.str()))
+    return member.member;
+  return input.str();
+}
+
 static void AppendUniquePrerequisites(CommandEvaluator* ce,
                                       Evaluator* ev,
                                       std::string* s) {
@@ -4373,7 +4381,7 @@ static void AppendUniquePrerequisites(CommandEvaluator* ce,
     ai = EffectivePrerequisite(ev, n, ai);
     if (!seen.exists(ai)) {
       seen.insert(ai);
-      ww.Write(ai.str());
+      ww.Write(PrerequisiteName(ai));
     }
   }
 }
@@ -4389,7 +4397,7 @@ void AutoPlusVar::Eval(Evaluator* ev, std::string* s) const {
   WordWriter ww(s);
   for (Symbol ai : ce_->actual_inputs()) {
     ai = EffectivePrerequisite(ev, n, ai);
-    ww.Write(ai.str());
+    ww.Write(PrerequisiteName(ai));
   }
 }
 
@@ -4481,6 +4489,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
         n->runtime_inputs ? n->runtime_inputs->old_files : g_flags.old_files;
     const bool probe_once = !g_flags.generate_ninja && !n->runtime_inputs &&
                             !ObservationLog::Active() && !FactCensusEnabled();
+    ArchiveIndex archives;
     for (Symbol ai : ce_->first_mentions()) {
       if (!ignored.empty() && Flags::MatchesFile(ai, ignored))
         continue;
@@ -4490,6 +4499,8 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
         ai = EffectivePrerequisite(ev, n, ai);
         input_age = RuntimeInputTimestamp(*n, ai);
       }
+      if (auto member = ArchiveMember::Parse(ai.str()))
+        input_age = archives.Timestamp(member);
       if (updated.exists(ai) || ForcedInput(ai) ||
           (n->runtime_inputs && std::find(n->runtime_inputs->phony.begin(),
                                           n->runtime_inputs->phony.end(), ai) !=
@@ -4505,7 +4516,7 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       if (!seen.exists(ai)) {
         seen.insert(ai);
         if (InputIsNewer(input_age, target_age))
-          ww.Write(ai.str());
+          ww.Write(PrerequisiteName(ai));
       }
     }
   }
@@ -4690,6 +4701,9 @@ void Evaluator::ShellEnvironment(std::vector<std::string>* values,
   auto previous = std::move(shell_inputs_);
   shell_inputs_ = symbols_for_eval_;
   GetMakeEnvironment(this, false, values, unsets);
+  // Capture the same child level for the first expansion and for
+  // regeneration, including the case where the parent had no MAKELEVEL.
+  values->push_back("MAKELEVEL=" + std::to_string(g_flags.make_level + 1));
   shell_inputs_ = std::move(previous);
 }
 

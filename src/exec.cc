@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Observe member timestamps and serialize updates to the same archive.
 // Visit double-colon entries independently and report recipe and peer outcomes.
 // Recheck grouped outputs, preserve intermediates and respect wait boundaries.
 // Preserve named output ages, preview semantics and per-output ownership.
@@ -88,6 +89,7 @@
 #include <utility>
 #include <vector>
 
+#include "archive.h"
 #include "command.h"
 #include "dep.h"
 #include "eval.h"
@@ -298,6 +300,14 @@ class Executor {
     return reason;
   }
 
+  FileStamp TargetTime(Symbol target) {
+    if (auto member = ArchiveMember::Parse(target.str())) {
+      std::lock_guard<std::mutex> lock(index_mu_);
+      return archives_.Timestamp(member);
+    }
+    return FileStamp::Read(target.c_str());
+  }
+
   bool DependenciesAreCurrent(const DepNode& root,
                               FileStamp target,
                               const DepNode& skipped) {
@@ -338,7 +348,7 @@ class Executor {
                .second;
       if (child.is_phony || IsWhatIf(child.output))
         return false;
-      FileStamp stamp = FileStamp::Read(child.output.c_str());
+      FileStamp stamp = TargetTime(child.output);
       if (stamp == kNotExist) {
         if (order || !child.intermediate ||
             (child.deps.empty() && child.cmds.empty()))
@@ -464,10 +474,9 @@ class Executor {
     FileStamp& output_ts = visit.output;
     // A phony target never takes its age (including for $?) from disk.
     if (!n.is_phony)
-      output_ts = initial_timestamp ? *initial_timestamp
-                                    : FileStamp::Read(n.output.c_str());
+      output_ts = initial_timestamp ? *initial_timestamp : TargetTime(n.output);
     if (!n.is_phony && output_ts == kNotExist && n.vpath_provider.IsValid())
-      output_ts = FileStamp::Read(n.vpath_provider.c_str());
+      output_ts = TargetTime(n.vpath_provider);
 
     if (remaking_includes_ && output_ts.exists() &&
         access(n.output.c_str(), R_OK) && errno == EACCES)
@@ -500,7 +509,9 @@ class Executor {
     // let the parent use its own timestamp without recreating the chain.
     if (!parallel_ && n.intermediate && output_ts == kNotExist && parent_node &&
         !parent_node->is_phony) {
-      const FileStamp parent_ts = FileStamp::Read(needed_by);
+      const FileStamp parent_ts = parent_node->vpath_provider.IsValid()
+                                      ? TargetTime(parent_node->vpath_provider)
+                                      : TargetTime(parent_node->output);
       if (parent_ts != kNotExist &&
           DependenciesAreCurrent(*parent_node,
                                  Resolution(*parent_node, parent_ts), n)) {
@@ -594,6 +605,8 @@ class Executor {
     if (runtime_bootstrap_ || g_flags.generate_ninja || g_flags.is_touch ||
         node.cmds.empty() || node.is_phony || node.grouped || node.oneshell ||
         node.vpath_provider.IsValid() || !node.DoubleColon().inputs.empty())
+      return false;
+    if (ArchiveMember::Parse(node.output.str()))
       return false;
     if (GetExt(node.output.str()) == ".o")
       return true;
@@ -806,17 +819,33 @@ class Executor {
     const bool shared_output = g_flags.make_level > 0 && !n.is_phony &&
                                !output_is_directory && !n.cmds.empty() &&
                                latest.exists() && !n.vpath_provider.IsValid();
+    // A member target has a distinct logical timestamp, but ar replaces
+    // the entire file. Coordinate writers using the archive's physical name.
+    const auto member = ArchiveMember::Parse(n.output.str());
+    std::unique_lock<std::mutex> writer;
+    if (member && parallel_ && !n.cmds.empty()) {
+      {
+        std::lock_guard<std::mutex> lock(index_mu_);
+        writer = std::unique_lock<std::mutex>(
+            archive_locks_[std::string(member.archive)], std::defer_lock);
+      }
+      writer.lock();
+    }
     Symbol owner = n.output;
     if (shared_output && n.grouped)
       for (Symbol peer : n.implicit_outputs)
         if (peer.str() < owner.str())
           owner = peer;
-    auto ownership = shared_output
-                         ? LockSiblingOutput(owner.str(), g_flags.make_level)
-                         : ScopedFd(-1);
+    auto ownership =
+        shared_output ? LockSiblingOutput(
+                            member ? std::string(member.archive) : owner.str(),
+                            g_flags.make_level)
+                      : ScopedFd(-1);
     if (ownership.get() >= 0) {
       have_output = stat(n.output.c_str(), &output_stat) == 0;
-      output_ts = have_output ? FileStamp::FromStat(output_stat) : kNotExist;
+      output_ts = member        ? TargetTime(n.output)
+                  : have_output ? FileStamp::FromStat(output_stat)
+                                : kNotExist;
       if (n.grouped)
         for (Symbol peer : n.implicit_outputs)
           output_ts = std::min(output_ts, FileStamp::Read(peer.str()));
@@ -945,9 +974,9 @@ class Executor {
     // the earlier up-to-date path for unchanged/order-only prerequisites.
     if (commands.empty() && !n.is_phony &&
         (!n.deps.empty() || !n.order_onlys.empty())) {
-      output_ts = FileStamp::Read(n.output.c_str());
+      output_ts = TargetTime(n.output);
       if (output_ts == kNotExist && n.vpath_provider.IsValid())
-        output_ts = FileStamp::Read(n.vpath_provider.c_str());
+        output_ts = TargetTime(n.vpath_provider);
     }
     // A directory is a normal timestamped target unless its recipe enters a
     // recursive make that may update files inside it without changing the
@@ -970,9 +999,15 @@ class Executor {
         n.has_rule && commands.empty() &&
         (output_ts == kNotExist ||
          (n.vpath_provider.IsValid() && !n.cmds.empty() &&
-          FileStamp::Read(n.output.c_str()) == kNotExist));
-    FileStamp logical_ts =
-        missing_empty_rule ? FileStamp::Updated() : output_ts;
+          TargetTime(n.output) == kNotExist));
+    // An empty (%) rule defers archiving to its parent. The rebuilding
+    // of this member still has to reach the parent's freshness test and $?.
+    const bool deferred_member = member && commands.empty() &&
+                                 !n.cmds.empty() &&
+                                 latest > Resolution(n, output_ts);
+    FileStamp logical_ts = missing_empty_rule || deferred_member
+                               ? FileStamp::Updated()
+                               : output_ts;
 
     if (n.vpath_provider.IsValid() && (n.is_phony || !n.cmds.empty())) {
       ScopedFilesystemEffect effect;
@@ -1171,10 +1206,16 @@ class Executor {
               unlink(n.output.c_str()) != 0)
             PERROR("unlink %s", n.output.c_str());
         }
-        const int fd = open(n.output.c_str(), O_WRONLY | O_CREAT, 0666);
-        if (fd < 0 || close(fd) != 0 ||
-            utimensat(AT_FDCWD, n.output.c_str(), nullptr, 0) < 0)
-          PERROR("touch %s", n.output.c_str());
+        if (member) {
+          std::lock_guard<std::mutex> lock(index_mu_);
+          if (!archives_.Touch(member))
+            ERROR("cannot touch archive member '%s'", n.output.c_str());
+        } else {
+          const int fd = open(n.output.c_str(), O_WRONLY | O_CREAT, 0666);
+          if (fd < 0 || close(fd) != 0 ||
+              utimensat(AT_FDCWD, n.output.c_str(), nullptr, 0) < 0)
+            PERROR("touch %s", n.output.c_str());
+        }
         ran_recipe = true;
       }
     }
@@ -1203,9 +1244,8 @@ class Executor {
                    "warning: pattern recipe did not update peer target '%s'.",
                    peer.c_str());
     }
-    FileStamp completed_ts = ran_recipe && !n.is_phony
-                                 ? FileStamp::Read(n.output.c_str())
-                                 : logical_ts;
+    FileStamp completed_ts =
+        ran_recipe && !n.is_phony ? TargetTime(n.output) : logical_ts;
     // A successful recipe counts as updating its target for this invocation,
     // even if it deliberately leaves no file behind (Automake's force rules
     // are a common example).  Dependents must observe that logical update.
@@ -1375,7 +1415,9 @@ class Executor {
             (!ce_.evaluator()->RequiredInclude(
                  Intern(TrimLeadingCurdir(name.str()))) &&
              std::none_of(g_flags.makefiles.begin(), g_flags.makefiles.end(),
-                          [&](const char* f) { return name.str() == f; }) &&
+                          [target = name](const char* f) {
+                            return target.str() == f;
+                          }) &&
              std::find(g_flags.targets.begin(), g_flags.targets.end(), name) ==
                  g_flags.targets.end()))
           continue;
@@ -1491,6 +1533,8 @@ class Executor {
             !node->is_phony && ObserveFile(node->output.c_str(), &metadata);
         FileStamp timestamp =
             present ? FileStamp::FromStat(metadata) : kNotExist;
+        if (!node->is_phony && ArchiveMember::Parse(node->output.str()))
+          timestamp = TargetTime(node->output);
         // The ready graph is assembled before any command runs. For a regular
         // file whose only inputs are already proved terminal we can complete
         // the ordinary timestamp decision here. Never bypass recursive
@@ -1539,7 +1583,7 @@ class Executor {
         tasks.emplace_back();
         colors.push_back(1);
         if (timestamp == kNotExist && node->vpath_provider.IsValid())
-          timestamp = FileStamp::Read(node->vpath_provider.c_str());
+          timestamp = TargetTime(node->vpath_provider);
         timestamps.push_back(timestamp);
         return id;
       };
@@ -1577,7 +1621,7 @@ class Executor {
           const FileStamp parent_time = timestamps[id];
           if (edge < inputs && child->intermediate && !node.is_phony &&
               parent_time != kNotExist &&
-              FileStamp::Read(child->output.c_str()) == kNotExist) {
+              TargetTime(child->output) == kNotExist) {
             if (DependenciesAreCurrent(node, Resolution(node, parent_time),
                                        *child)) {
               ignored_inputs_[node.output][child->output] = parent_time;
@@ -1681,6 +1725,9 @@ class Executor {
       ignored_inputs_;
   std::unordered_map<Symbol, std::vector<NamedDepNode>> inherited_orders_;
   std::unordered_set<Symbol> built_intermediate_;
+  ArchiveIndex archives_;
+  std::mutex index_mu_;
+  std::map<std::string, std::mutex> archive_locks_;
   std::mutex state_mu_;
   std::mutex eval_mu_;
   std::mutex output_mu_;
@@ -1733,6 +1780,8 @@ static bool PreferSerialWalk(const std::vector<NamedDepNode>& roots) {
       continue;
     if (seen.size() > 32 || node->deps.size() + node->order_onlys.size() > 32)
       return false;
+    if (automatic && ArchiveMember::Parse(node->output.str()))
+      return true;
     intermediate |= node->intermediate;
     reports |= node->expansion_messages != nullptr;
     if (node != root && !node->cmds.empty())
@@ -1758,6 +1807,38 @@ static bool PreferSerialWalk(const std::vector<NamedDepNode>& roots) {
   return (entries && children <= 1) ||
          (automatic &&
           ((reports && external <= 1) || (intermediate && external <= 2)));
+}
+
+// GNU Make prints removed intermediates in file table order. Use the
+// Jenkins lookup3 string bucket (the initial table has 1024 slots) to
+// avoid depending on libc++ iteration order or parallel completion order.
+static uint32_t CleanupBucket(std::string_view path) {
+  auto rotate = [](uint32_t word, unsigned bits) {
+    return (word << bits) | (word >> (32 - bits));
+  };
+  uint32_t state[3] = {0xdeadbeef, 0xdeadbeef, 0xdeadbeef};
+  size_t pos = 0;
+  for (unsigned char c : path) {
+    state[pos % 12 / 4] += uint32_t(c) << (8 * (pos % 4));
+    if (++pos % 12 == 0) {
+      unsigned i = 0;
+      for (unsigned bits : {4, 6, 8, 16, 19, 4}) {
+        auto& value = state[i % 3];
+        auto& previous = state[(i + 2) % 3];
+        value = (value - previous) ^ rotate(previous, bits);
+        previous += state[(i + 1) % 3];
+        ++i;
+      }
+    }
+  }
+  unsigned i = 2;
+  for (unsigned bits : {14, 11, 25, 16, 4, 14, 24}) {
+    auto& value = state[i % 3];
+    auto previous = state[(i + 2) % 3];
+    value = (value ^ previous) - rotate(previous, bits);
+    ++i;
+  }
+  return (state[2] + (pos / 4) * 4) % 1024;
 }
 
 ExecResult Exec(const std::vector<NamedDepNode>& roots,
@@ -1791,7 +1872,13 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
     executor.RunRoots(roots);
   }
   bool removing = false;
-  for (Symbol output : executor.BuiltIntermediates()) {
+  const auto& built = executor.BuiltIntermediates();
+  std::vector<Symbol> cleanup(built.begin(), built.end());
+  std::sort(cleanup.begin(), cleanup.end(), [](Symbol x, Symbol y) {
+    auto a = CleanupBucket(x.str()), b = CleanupBucket(y.str());
+    return a == b ? x.str() < y.str() : a < b;
+  });
+  for (Symbol output : cleanup) {
     ScopedFilesystemEffect effect;
     if (!unlink(output.c_str()) && !g_flags.is_silent_mode &&
         !g_flags.is_question) {

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose Direct archive and jobserver support.
 // Handle missing required includes, remake outcomes and fatal diagnostics.
 // Keep Make inputs literal and retain precise timestamps across rebuilds.
 // Classify include remakes per root and honor implicit compile commands.
@@ -922,7 +923,7 @@ static void ReadBootstrapMakefile(std::vector<Stmt*>* stmts) {
       // Pretend to be GNU make 4.2.1, for compatibility.
       "MAKE_VERSION?=4.2.1\n"
       ".FEATURES?=" +
-      std::string(kMakeFeatures) +
+      MakeFeatures(g_flags.generate_ninja) +
       "\n"
       "KATI?=omktr\n"
       // Overwrite $SHELL environment variable.
