@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Parse deferred input names and quoted static pattern wildcards.
+// Expand archive member lists and deferred stem-dependent inputs.
 // Split prerequisites at the first unquoted order-only separator.
 // Parse the complete second expansion in its original prerequisite order.
 // Handle escaped spaces and colons in ordinary and deferred path lists.
@@ -122,7 +124,40 @@ Rule::Rule()
       has_wait(false),
       cmd_lineno(0) {}
 
-void Rule::ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const {
+void Rule::ParseSecondaryInputs(Evaluator* ev,
+                                Rule* expanded,
+                                bool expand_stem) const {
+  // Only substitute a stem within a deferred variable name. Function
+  // arguments such as $$(addsuffix /%.c,foo bar) still produce patterns
+  // which must undergo the normal directory-aware input substitution.
+  if (expand_stem && secondary_prerequisites.find('%') != std::string::npos) {
+    if (!secondary_pattern_expr_) {
+      std::string expression(secondary_prerequisites);
+      if (!outputs.empty()) {
+        auto colon = RuleColon(expression);
+        if (colon != expression.npos)
+          expression.erase(0, colon + 1);
+      }
+      for (size_t i = 0; i + 1 < expression.size(); ++i) {
+        if (expression[i] != '$')
+          continue;
+        const auto open = expression[++i];
+        if (open != '(' && open != '{')
+          continue;
+        const auto end = expression.find_first_of(" \t,():{}$", i + 1);
+        if (end == expression.npos ||
+            expression[end] != (open == '(' ? ')' : '}'))
+          continue;
+        const auto percent = expression.find('%', i + 1);
+        if (percent < end)
+          expression.replace(percent, 1, "$*");
+      }
+      Loc where = outputs.empty() ? Loc{} : loc;
+      secondary_pattern_expr_ = ParseExpr(&where, Intern(expression).str());
+    }
+    expanded->ParseInputs(secondary_pattern_expr_->Eval(ev));
+    return;
+  }
   // A deferred list is one expression. Parsing its words independently
   // loses the positions of literal inputs, separators and .WAIT barriers.
   if (!secondary_expr_) {
@@ -132,8 +167,12 @@ void Rule::ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const {
       if (colon != prerequisites.npos)
         prerequisites.remove_prefix(colon + 1);
     }
-    Loc secondary_loc = loc;
-    secondary_expr_ = ParseExpr(&secondary_loc, Intern(prerequisites).str());
+    std::string unescaped(prerequisites);
+    for (size_t at = 0; (at = unescaped.find("\\:", at)) != unescaped.npos;
+         ++at)
+      unescaped.erase(at, 1);
+    Loc secondary_loc = outputs.empty() ? Loc{} : loc;
+    secondary_expr_ = ParseExpr(&secondary_loc, Intern(unescaped).str());
   }
   expanded->ParseInputs(secondary_expr_->Eval(ev));
 }
@@ -211,7 +250,31 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
     unquoted.append(word);
     parse_path(unquoted);
   };
-  if (inputs_str.find('\\') != inputs_str.npos) {
+  // Expand archive(member1 member2) before the ordinary member lowering.
+  if (!secondary_expansion && inputs_str.find(".a(") != inputs_str.npos &&
+      inputs_str.find('\\') == inputs_str.npos) {
+    std::string prefix;
+    for (auto word : WordScanner(inputs_str)) {
+      const auto pos = word.find(".a(");
+      if (prefix.empty() && pos != word.npos && word.back() != ')') {
+        prefix.assign(word.substr(0, pos + 3));
+        word.remove_prefix(pos + 3);
+      }
+      if (prefix.empty()) {
+        parse(word);
+        continue;
+      }
+      const bool last = !word.empty() && word.back() == ')';
+      if (last)
+        word.remove_suffix(1);
+      if (!word.empty())
+        parse(prefix + std::string(word) + ")");
+      if (last)
+        prefix.clear();
+    }
+    if (!prefix.empty())
+      ERROR_LOC(loc, "*** unterminated archive member list.");
+  } else if (inputs_str.find('\\') != inputs_str.npos) {
     for (const auto& word : QuotedPaths(inputs_str, secondary_expansion))
       parse(word);
   } else if (secondary_expansion) {
@@ -274,8 +337,12 @@ void Rule::ParsePrerequisites(const std::string_view& line,
   for (std::string_view target_pattern : WordScanner(target_prereq)) {
     std::string normalized_target_pattern(TrimLeadingCurdir(target_pattern));
     NormalizePath(&normalized_target_pattern);
+    std::string literal;
+    const size_t wildcard = UnquotePattern(normalized_target_pattern, &literal);
+    if (wildcard == literal.npos)
+      ERROR_LOC(loc, "*** target pattern contains no '%%'.");
     for (Symbol target : outputs) {
-      if (!Pattern(normalized_target_pattern).Match(target.str())) {
+      if (!Pattern(literal, wildcard).Match(target.str())) {
         WARN_LOC(loc, "target `%s' doesn't match the target pattern",
                  target.c_str());
       }

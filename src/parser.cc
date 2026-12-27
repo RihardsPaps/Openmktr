@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Distinguish assignment names from modifiers and parse unexport bindings.
+// Keep computed assignment names for evaluation in the target scope.
 // Parse each argv assignment separately from Makefile lines and directives.
 // Resume a selected branch's rule after switching to prefix-aware parsing.
 // Honor live recipe prefixes across includes and active conditional branches.
@@ -356,7 +358,10 @@ class Parser {
       line = orig_line_with_directives_;
     }
 
-    line = TrimLeftSpace(line);
+    const auto trimmed = TrimLeftSpace(line);
+    if (sep != std::string_view::npos)
+      sep -= line.size() - trimmed.size();
+    line = trimmed;
     if (line.empty())
       return;
 
@@ -375,8 +380,14 @@ class Parser {
     if (found != std::string::npos) {
       found += sep + 1;
 
-      rule_stmt->lhs =
-          ParseExpr(&mutable_loc, TrimSpace(line.substr(0, found)));
+      auto lhs = TrimSpace(line.substr(0, found));
+      if (line[found] == '=' && rule_stmt->has_literal_colon &&
+          sep < lhs.size() && lhs.substr(sep + 1).find('$') != lhs.npos) {
+        rule_stmt->assignment_name =
+            ParseExpr(&mutable_loc, lhs.substr(sep + 1));
+        lhs = lhs.substr(0, sep + 1);
+      }
+      rule_stmt->lhs = ParseExpr(&mutable_loc, lhs);
       if (line[found] == ';') {
         rule_stmt->sep = RuleStmt::SEP_SEMICOLON;
       } else if (line[found] == '=') {
@@ -716,7 +727,13 @@ class Parser {
   }
 
   void ParseUnexport(std::string_view line, std::string_view) {
-    CreateExport(line, false);
+    const auto sep = FindThreeOutsideParen(line, ':', '=', ';');
+    if (AssignmentEquals(line, sep) != std::string_view::npos) {
+      current_directive_ = AssignDirective::UNEXPORT;
+      ParseRuleOrAssign(line);
+    } else {
+      CreateExport(line, false);
+    }
   }
   bool CheckIfStack(const char* keyword) {
     if (if_stack_.empty()) {
@@ -758,7 +775,16 @@ class Parser {
         found->second != &Parser::ParseModifier &&
         found->second != &Parser::ParseDefine)
       return false;
-    (this->*found->second)(DirectiveBody(line, directive), directive);
+    const auto body = DirectiveBody(line, directive);
+    // A directive name is also a valid variable name.
+    if (found->second == &Parser::ParseModifier &&
+        (HasPrefix(body, "=") || HasPrefix(body, ":=") ||
+         HasPrefix(body, "+=") || HasPrefix(body, "?=") ||
+         HasPrefix(body, "!=") || HasPrefix(body, "::=") ||
+         HasPrefix(body, ":::=") ||
+         (current_directive_ != AssignDirective::NONE && body.empty())))
+      return false;
+    (this->*found->second)(body, directive);
     return true;
   }
 

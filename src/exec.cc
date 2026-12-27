@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Visit double-colon entries independently and report recipe and peer outcomes.
+// Recheck grouped outputs, preserve intermediates and respect wait boundaries.
 // Preserve named output ages, preview semantics and per-output ownership.
 // Check whether a relink needs its missing intermediate before skipping it.
 // Keep phony targets independent of same-named files during execution.
@@ -373,8 +375,14 @@ class Executor {
     NodeState* state = nullptr;
     std::optional<ScopedFrame> frame;
     FileStamp output = kNotExist;
+    std::vector<Symbol> missing_intermediates;
     FileStamp latest = kIgnoredEdge;
     FileStamp skipped_for = kNotExist;
+    // Serial :: entries share the original timestamp but each entry
+    // visits its own prerequisites before expanding its recipe.
+    size_t group = 0;
+    size_t peer_message = 0;
+    bool earlier_built = false;
     size_t scheduled = 0;
     size_t edge = 0;
     bool failed = false;
@@ -399,9 +407,9 @@ class Executor {
                                                                  : "current");
     std::lock_guard<std::mutex> lock(state_mu_);
     visit.node.execution_updated = timestamp == FileStamp::Updated();
-    if (outcome == NodeOutcome::Built && visit.node.intermediate &&
-        !visit.node.precious && !visit.output.exists())
-      built_intermediate_.insert(visit.node.output);
+    if (outcome == NodeOutcome::Built)
+      built_intermediate_.insert(visit.missing_intermediates.begin(),
+                                 visit.missing_intermediates.end());
     return *visit.state = {outcome, timestamp};
   }
 
@@ -424,7 +432,7 @@ class Executor {
         // Serial traversal has exactly its ancestors running. Parallel
         // traversal already dropped back edges before admitting ready nodes.
         CHECK(!parallel_);
-        WARN("Circular %s <- %s dependency dropped.",
+        WARN("omktr: Circular %s <- %s dependency dropped.",
              needed_by ? needed_by : "(null)", n.output.c_str());
         return NodeState{NodeOutcome::Succeeded, kIgnoredEdge};
       }
@@ -440,6 +448,19 @@ class Executor {
       visit.frame.emplace(
           ce_.evaluator()->Enter(FrameType::EXEC, n.output.c_str(), n.loc));
     }
+    if (n.expansion_messages) {
+      PrintExpansion(n.expansion_messages->before);
+      if (parallel_)
+        for (const auto& message : n.expansion_messages->peers)
+          PrintExpansion(message.second);
+    }
+    const auto& messages = n.DoubleColon().expansion_messages;
+    if (!messages.empty()) {
+      PrintExpansion(messages.front());
+      if (!SeparateGroups(n))
+        for (size_t i = 1; i < messages.size(); ++i)
+          PrintExpansion(messages[i]);
+    }
     FileStamp& output_ts = visit.output;
     // A phony target never takes its age (including for $?) from disk.
     if (!n.is_phony)
@@ -448,6 +469,11 @@ class Executor {
     if (!n.is_phony && output_ts == kNotExist && n.vpath_provider.IsValid())
       output_ts = FileStamp::Read(n.vpath_provider.c_str());
 
+    if (remaking_includes_ && output_ts.exists() &&
+        access(n.output.c_str(), R_OK) && errno == EACCES)
+      output_ts = kNotExist;
+    if (!remaking_includes_ && ce_.evaluator()->RemadeInclude(n.output))
+      return Complete(visit, NodeOutcome::Succeeded, output_ts);
     if ((!g_flags.old_files.empty() &&
          MatchesFile(n.output, g_flags.old_files)) ||
         (IsWhatIf(n.output) && n.deps.empty() && n.order_onlys.empty())) {
@@ -456,6 +482,14 @@ class Executor {
           IsWhatIf(n.output) ? "assumed new by -W" : "kept unchanged by -o");
       return Complete(visit, NodeOutcome::Succeeded, output_ts);
     }
+    // Cleanup ownership is a property of each path before the recipe,
+    // independent of the oldest timestamp used to schedule the group.
+    if (n.intermediate && !n.precious && !output_ts.exists())
+      visit.missing_intermediates.push_back(n.output);
+    if (n.intermediate_peers)
+      for (Symbol peer : *n.intermediate_peers)
+        if (!FileStamp::Read(peer.str()).exists())
+          visit.missing_intermediates.push_back(peer);
     if (n.grouped)
       for (Symbol peer : n.implicit_outputs)
         output_ts = std::min(output_ts, FileStamp::Read(peer.c_str()));
@@ -488,15 +522,16 @@ class Executor {
       const bool report_missing_target =
           g_flags.keep_going ||
           !cancel_requested_.exchange(true, std::memory_order_relaxed);
-      if (report_missing_target) {
-        std::lock_guard<std::mutex> lock(output_mu_);
-        if (needed_by) {
-          fprintf(stderr, "*** No rule to make target '%s', needed by '%s'.\n",
-                  n.output.c_str(), needed_by);
-        } else {
-          fprintf(stderr, "*** No rule to make target '%s'.\n",
-                  n.output.c_str());
-        }
+      if (report_missing_target && ReportFailure(n)) {
+        const char* stop =
+            g_flags.keep_going && !remaking_includes_ ? "" : "  Stop.";
+        if (needed_by)
+          fprintf(stderr,
+                  "omktr: *** No rule to make target '%s', needed by '%s'.%s\n",
+                  n.output.c_str(), needed_by, stop);
+        else
+          fprintf(stderr, "omktr: *** No rule to make target '%s'.%s\n",
+                  n.output.c_str(), stop);
       }
       failed_.store(true, std::memory_order_relaxed);
       return Complete(visit, NodeOutcome::Failed, kNotExist);
@@ -511,7 +546,8 @@ class Executor {
                     bool ignored = false) {
     auto& latest = visit.latest;
     FileStamp ts = child.timestamp;
-    visit.failed |= child.outcome == NodeOutcome::Failed;
+    if (!visit.node.wait_barrier || !g_flags.keep_going)
+      visit.failed |= child.outcome == NodeOutcome::Failed;
     if (!ignored) {
       // Multi-output pattern rules share one producer node, but each
       // prerequisite still names its own file. A sibling output can change
@@ -573,7 +609,8 @@ class Executor {
   size_t ScheduleEdge(const DepNode& n, size_t edge) {
     const size_t count = n.deps.size() + n.order_onlys.size();
     if (count < 2 || n.is_notparallel || !n.wait_groups.empty() ||
-        !g_flags.ShuffleEnabled()) {
+        (!g_flags.ShuffleEnabled() &&
+         (parallel_ || n.implicit_inputs.empty()))) {
       return edge < n.deps.size() ? edge + n.order_onlys.size()
                                   : edge - n.deps.size();
     }
@@ -583,7 +620,16 @@ class Executor {
       std::iota(order.begin(), order.end(), 0);
       std::rotate(order.begin(), order.begin() + n.order_onlys.size(),
                   order.end());
-      Shuffle(&order);
+      if (g_flags.ShuffleEnabled()) {
+        Shuffle(&order);
+      } else {
+        // Consider ordinary prerequisites first. A missing intermediate
+        // is needed only if those checks require updating its parent.
+        std::stable_partition(order.begin(), order.begin() + n.deps.size(),
+                              [&](size_t index) {
+                                return !Input(n, index).second->intermediate;
+                              });
+      }
     }
     return order[edge];
   }
@@ -591,6 +637,34 @@ class Executor {
   static const NamedDepNode& Input(const DepNode& n, size_t index) {
     return index < n.order_onlys.size() ? n.order_onlys[index]
                                         : n.deps[index - n.order_onlys.size()];
+  }
+
+  static void PrintExpansion(const std::string& message) {
+    if (!message.empty()) {
+      fputs(message.c_str(), stdout);
+      fflush(stdout);
+    }
+  }
+
+  bool SeparateGroups(const DepNode& n) const {
+    return !parallel_ && !g_flags.explain && n.double_colon &&
+           n.double_colon->inputs.size() > 1 && n.wait_groups.empty();
+  }
+
+  static bool GroupEdge(const DepNode& n, size_t group, size_t edge) {
+    const auto& lists = edge < n.order_onlys.size()
+                            ? n.DoubleColon().order_only_inputs
+                            : n.DoubleColon().inputs;
+    const Symbol name = Input(n, edge).first;
+    if (std::find(lists[group].begin(), lists[group].end(), name) !=
+        lists[group].end())
+      return true;
+    // Extra prerequisites and synthetic scheduling edges have no entry.
+    return group == 0 &&
+           std::none_of(lists.begin(), lists.end(), [&](const auto& members) {
+             return std::find(members.begin(), members.end(), name) !=
+                    members.end();
+           });
   }
 
   void RunSerial(const DepNode& root) {
@@ -602,8 +676,19 @@ class Executor {
         Visit& visit = stack.top();
         const DepNode& n = visit.node;
         const bool skipped = visit.skipped_for != kNotExist;
+        if (n.expansion_messages) {
+          auto& messages = n.expansion_messages->peers;
+          while (visit.peer_message < messages.size() &&
+                 messages[visit.peer_message].first <= visit.edge)
+            PrintExpansion(messages[visit.peer_message++].second);
+        }
         if (visit.edge < n.order_onlys.size() + (skipped ? 0 : n.deps.size())) {
           visit.scheduled = skipped ? visit.edge : ScheduleEdge(n, visit.edge);
+          if (SeparateGroups(n) &&
+              !GroupEdge(n, visit.group, visit.scheduled)) {
+            ++visit.edge;
+            continue;
+          }
           stack.emplace(*Input(n, visit.scheduled).second);
           result = StartNode(stack.top(), n.output.c_str(), &n, nullptr);
           continue;
@@ -616,6 +701,23 @@ class Executor {
               visit.skipped_for};
         } else {
           result = FinishNode(visit, {});
+          if (SeparateGroups(n) && result->outcome != NodeOutcome::Failed) {
+            visit.earlier_built |= result->outcome == NodeOutcome::Built;
+            if (++visit.group < n.DoubleColon().inputs.size()) {
+              visit.edge = 0;
+              visit.latest = kIgnoredEdge;
+              visit.state->outcome = NodeOutcome::Running;
+              const auto& messages = n.DoubleColon().expansion_messages;
+              if (visit.group < messages.size())
+                PrintExpansion(messages[visit.group]);
+              result.reset();
+              continue;
+            }
+            if (visit.earlier_built) {
+              result->outcome = NodeOutcome::Built;
+              *visit.state = *result;
+            }
+          }
         }
       }
       stack.pop();
@@ -634,7 +736,8 @@ class Executor {
                     const FileStamp& timestamp,
                     const std::function<void()>& admitted) {
     Visit visit(n);
-    if (StartNode(visit, needed_by, nullptr, &timestamp))
+    if (StartNode(visit, needed_by, nullptr,
+                  n.after_wait ? nullptr : &timestamp))
       return;
     const auto ignored_parent = ignored_inputs_.find(n.output);
     auto visit_child = [&](const auto& d, bool order_only) {
@@ -678,6 +781,14 @@ class Executor {
       return Complete(visit, NodeOutcome::Failed, output_ts);
     }
 
+    if (n.library_provider.IsValid() && !output_ts.exists()) {
+      auto library_ts = FileStamp::Read(n.library_provider.str());
+      if (library_ts.exists()) {
+        WarnRecipeAlias(n.output, n.library_provider, n.loc);
+        return Complete(visit, NodeOutcome::Succeeded, library_ts);
+      }
+    }
+
     // Recursive Kati recipes are different: their visible output is often an
     // already-existing directory, while the recipe creates an aggregate file
     // below it. Ordinary targets can take the timestamp fast path without
@@ -695,12 +806,20 @@ class Executor {
     const bool shared_output = g_flags.make_level > 0 && !n.is_phony &&
                                !output_is_directory && !n.cmds.empty() &&
                                latest.exists() && !n.vpath_provider.IsValid();
+    Symbol owner = n.output;
+    if (shared_output && n.grouped)
+      for (Symbol peer : n.implicit_outputs)
+        if (peer.str() < owner.str())
+          owner = peer;
     auto ownership = shared_output
-                         ? LockSiblingOutput(n.output.str(), g_flags.make_level)
+                         ? LockSiblingOutput(owner.str(), g_flags.make_level)
                          : ScopedFd(-1);
     if (ownership.get() >= 0) {
       have_output = stat(n.output.c_str(), &output_stat) == 0;
       output_ts = have_output ? FileStamp::FromStat(output_stat) : kNotExist;
+      if (n.grouped)
+        for (Symbol peer : n.implicit_outputs)
+          output_ts = std::min(output_ts, FileStamp::Read(peer.str()));
     }
     if (Cancelled())
       return Complete(visit, NodeOutcome::Failed, output_ts);
@@ -770,6 +889,7 @@ class Executor {
     std::vector<bool> group_needs_build;
     for (size_t group = 0; group < n.DoubleColon().inputs.size(); ++group)
       group_needs_build.push_back(
+          (!SeparateGroups(n) || group == visit.group) &&
           double_colon_group_needs_build(group, output_ts));
 
     // Expand only the recipes of groups that were dirty before any recipe
@@ -881,6 +1001,13 @@ class Executor {
               return Complete(visit, NodeOutcome::Failed, output_ts);
             }
             pending |= status == 1;
+          } else if (command.force_run && !remaking_includes_ &&
+                     !g_flags.explain && !g_flags.print_database) {
+            if (command.echo)
+              printf("%s\n", command.display_cmd.c_str());
+            saw_command_.store(true, std::memory_order_relaxed);
+            if (RunRecipe(command, true, admitted) && !command.ignore_error)
+              pending = true;
           } else {
             pending = true;
           }
@@ -1013,10 +1140,16 @@ class Executor {
         for (const auto& peer : peers)
           DeleteChangedOutput(peer.first.str(), peer.second);
       }
-      if (!dry_run) {
-        fprintf(stderr, "*** [%s] Error %d\n", command.output.c_str(),
-                CommandExitStatus(result));
-        fprintf(stderr, "    command: %s\n", command.cmd.c_str());
+      std::lock_guard<std::mutex> failure_lock(output_mu_);
+      if (!dry_run && ReportFailure(n)) {
+        if (n.loc.filename)
+          fprintf(stderr, "omktr: *** [%s:%d: %s] Error %d\n", LOCF(n.loc),
+                  command.output.c_str(), CommandExitStatus(result));
+        else
+          fprintf(stderr, "omktr: *** [%s] Error %d\n", command.output.c_str(),
+                  CommandExitStatus(result));
+        if (g_flags.trace_commands)
+          fprintf(stderr, "    command: %s\n", command.cmd.c_str());
       }
       node_failed = true;
       failed_.store(true, std::memory_order_relaxed);
@@ -1059,6 +1192,16 @@ class Executor {
         CommitRuntimeRecipeReads(bootstrap_owner, bootstrap_identity);
         WriteNinjaRecipeState(bootstrap_owner + ".success", bootstrap_identity);
       }
+    }
+    if (ran_recipe && !node_failed && !dry_run && !n.grouped &&
+        !visit.output.exists() && n.output_pattern.IsValid() &&
+        n.loc.filename && !n.implicit_outputs.empty() &&
+        FileStamp::Read(n.output.str()).exists()) {
+      for (Symbol peer : n.implicit_outputs)
+        if (!FileStamp::Read(peer.str()).exists())
+          WARN_LOC(n.loc,
+                   "warning: pattern recipe did not update peer target '%s'.",
+                   peer.c_str());
     }
     FileStamp completed_ts = ran_recipe && !n.is_phony
                                  ? FileStamp::Read(n.output.c_str())
@@ -1202,7 +1345,51 @@ class Executor {
     return !files.empty() && Flags::MatchesFile(output, files);
   }
 
+  // A failed optional include must not emit a fatal diagnosis. Associate
+  // prerequisite failures with their required root before starting workers.
+  bool ReportFailure(const DepNode& node) {
+    if (!remaking_includes_)
+      return true;
+    std::lock_guard<std::mutex> lock(include_mu_);
+    auto found = required_by_.find(&node);
+    if (found == required_by_.end()) {
+      if (g_flags.profile)
+        fprintf(stderr, "omktr: optional include [%s] Error ignored\n",
+                node.output.c_str());
+      return false;
+    }
+    auto root = found->second;
+    if (reported_includes_.insert(root).second) {
+      for (const auto& inc : ce_.evaluator()->missing_includes())
+        if (inc.required && inc.filename == root.str())
+          fprintf(stderr, "%s:%d: %s: %s\n", LOCF(inc.loc), root.c_str(),
+                  strerror(inc.error));
+    }
+    return true;
+  }
+
   void RunRoots(const std::vector<NamedDepNode>& original) {
+    if (remaking_includes_) {
+      for (const auto& [name, root] : original) {
+        if (!(name == root->output) ||
+            (!ce_.evaluator()->RequiredInclude(
+                 Intern(TrimLeadingCurdir(name.str()))) &&
+             std::none_of(g_flags.makefiles.begin(), g_flags.makefiles.end(),
+                          [&](const char* f) { return name.str() == f; }) &&
+             std::find(g_flags.targets.begin(), g_flags.targets.end(), name) ==
+                 g_flags.targets.end()))
+          continue;
+        std::vector<const DepNode*> stack{root};
+        while (!stack.empty()) {
+          const auto* node = stack.back();
+          stack.pop_back();
+          if (required_by_.emplace(node, name).second)
+            for (auto* edges : {&node->deps, &node->order_onlys})
+              for (const auto& edge : *edges)
+                stack.push_back(edge.second);
+        }
+      }
+    }
     std::vector<NamedDepNode> reordered;
     if (g_flags.ShuffleEnabled() && original.size() > 1 &&
         !original.front().second->is_notparallel) {
@@ -1411,8 +1598,8 @@ class Executor {
           if (child_id == completed)
             continue;
           if (!discovered && colors[child_id] == 1) {
-            WARN("Circular %s <- %s dependency dropped.", node.output.c_str(),
-                 child->output.c_str());
+            WARN("omktr: Circular %s <- %s dependency dropped.",
+                 node.output.c_str(), child->output.c_str());
             ignored_inputs_[node.output][child->output] = kIgnoredEdge;
             continue;
           }
@@ -1511,6 +1698,9 @@ class Executor {
   bool parallel_;
   bool runtime_bootstrap_;
   bool remaking_includes_;
+  std::unordered_map<const DepNode*, Symbol> required_by_;
+  std::mutex include_mu_;
+  std::unordered_set<Symbol> reported_includes_;
 };
 
 }  // namespace
@@ -1518,7 +1708,56 @@ class Executor {
 void AnnounceNoWork(std::string_view target) {
   const char* verbose = getenv("KATI_VERBOSE");
   if (!g_flags.is_silent_mode && (!verbose || std::string_view(verbose) != "1"))
-    printf("omktr: Nothing to be done for `%.*s'.\n", SPF(target));
+    printf("omktr: Nothing to be done for '%.*s'.\n", SPF(target));
+}
+
+// A small graph of messages and shell builtins has little work to
+// overlap. The serial walk also preserves declaration order and can defer
+// implicit intermediates until ordinary prerequisites have been visited.
+static bool PreferSerialWalk(const std::vector<NamedDepNode>& roots) {
+  if (roots.size() != 1 || g_flags.ShuffleEnabled())
+    return false;
+  const auto* root = roots.front().second;
+  const bool automatic = g_flags.automatic_jobs && !g_flags.num_jobs_specified;
+  const bool entries = root->DoubleColon().inputs.size() > 1;
+  if (!automatic && !entries)
+    return false;
+  std::vector<const DepNode*> todo{root};
+  std::unordered_set<const DepNode*> seen;
+  size_t external = 0, children = 0;
+  bool reports = false, intermediate = false;
+  while (!todo.empty()) {
+    auto* node = todo.back();
+    todo.pop_back();
+    if (!seen.insert(node).second)
+      continue;
+    if (seen.size() > 32 || node->deps.size() + node->order_onlys.size() > 32)
+      return false;
+    intermediate |= node->intermediate;
+    reports |= node->expansion_messages != nullptr;
+    if (node != root && !node->cmds.empty())
+      ++children;
+    for (const auto* cmd : node->cmds) {
+      if (cmd->ReferencesMake())
+        return false;
+      auto prefix = TrimLeftSpace(cmd->LeadingLiteral());
+      if (HasPrefix(prefix, "@"))
+        prefix.remove_prefix(1);
+      if (cmd->IsInfo() || HasPrefix(prefix, "echo ") ||
+          HasPrefix(prefix, ": ") || prefix == ":" || cmd->IsEmptyDefinition())
+        reports = true;
+      else if (!node->intermediate)
+        ++external;
+    }
+    for (auto* edges : {&node->deps, &node->order_onlys})
+      for (const auto& edge : *edges)
+        todo.push_back(edge.second);
+  }
+  // A single prerequisite job cannot run concurrently with the other
+  // entries of a double-colon recipe, even with an explicit job limit.
+  return (entries && children <= 1) ||
+         (automatic &&
+          ((reports && external <= 1) || (intermediate && external <= 2)));
 }
 
 ExecResult Exec(const std::vector<NamedDepNode>& roots,
@@ -1535,6 +1774,9 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
       break;
     }
   }
+  if (parallel && !runtime_bootstrap && !remaking_includes &&
+      PreferSerialWalk(roots))
+    parallel = false;
   Executor executor(ev, parallel, runtime_bootstrap, remaking_includes);
   if (runtime_bootstrap) {
     // PrepareBootstrapReads publishes immutable recipe objects under eval_mu_.
@@ -1548,14 +1790,30 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
   } else {
     executor.RunRoots(roots);
   }
+  bool removing = false;
   for (Symbol output : executor.BuiltIntermediates()) {
     ScopedFilesystemEffect effect;
-    unlink(output.c_str());
+    if (!unlink(output.c_str()) && !g_flags.is_silent_mode &&
+        !g_flags.is_question) {
+      printf("%s %s", removing ? "" : "rm", output.c_str());
+      removing = true;
+    }
   }
-  if (!remaking_includes && !executor.SawCommand() && !executor.Failed() &&
-      !g_flags.is_question && !g_flags.is_touch) {
-    for (const auto& root : roots)
-      AnnounceNoWork(root.first.str());
+  if (removing)
+    printf("\n");
+  if (!remaking_includes && !executor.Failed() && !g_flags.is_question &&
+      !g_flags.is_touch) {
+    for (const auto& root : roots) {
+      const auto& node = *root.second;
+      if (executor.SawCommand() && (root.first == node.output || !node.grouped))
+        continue;
+      if (!node.is_phony && !node.cmds.empty()) {
+        if (!g_flags.is_silent_mode)
+          printf("omktr: '%s' is up to date.\n", root.first.c_str());
+      } else {
+        AnnounceNoWork(root.first.str());
+      }
+    }
   }
   ExecResult result{executor.NeedsBuild(),
                     executor.Failed(),

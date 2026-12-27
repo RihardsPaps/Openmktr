@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Treat an overlong lookup as an unsuccessful filesystem probe.
 // Track writes through symbolic links during failed recipe cleanup.
 // Retain negative resolver probes for Direct graph reuse.
 // Read bounded recipe records without allocating a separate stdio stream.
@@ -493,17 +494,14 @@ ssize_t ObserveReadlink(const char* path, char* bytes, size_t capacity) {
 }
 
 bool Exists(std::string_view filename) {
-  CHECK(filename.size() < PATH_MAX);
   return Exists(std::string(filename));
 }
 
 bool Exists(const std::string& filename) {
-  CHECK(filename.size() < PATH_MAX);
   return ObserveExists(filename);
 }
 
 bool Exists(const char* filename) {
-  CHECK(strlen(filename) < PATH_MAX);
   return ObserveExists(filename);
 }
 
@@ -516,12 +514,10 @@ double GetTimestampFromStat(const struct stat& st) {
 }
 
 double GetTimestamp(std::string_view filename) {
-  CHECK(filename.size() < PATH_MAX);
   return GetTimestamp(std::string(filename));
 }
 
 double GetTimestamp(const std::string& filename) {
-  CHECK(filename.size() < PATH_MAX);
   struct stat st;
   if (!ObserveFile(filename, &st))
     return -2.0;
@@ -529,7 +525,6 @@ double GetTimestamp(const std::string& filename) {
 }
 
 double GetTimestamp(const char* filename) {
-  CHECK(strlen(filename) < PATH_MAX);
   struct stat st;
   if (!ObserveFile(filename, &st)) {
     return -2.0;

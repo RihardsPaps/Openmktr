@@ -119,6 +119,17 @@ def run_makefile(source: Path, target: str, ninja: bool) -> dict:
             ninja_status, ninja_output = invoke(["sh", "./ninja.sh", "-j1"], directory)
             status = ninja_status
             output += ninja_output
+        if ninja and source.name == "deprecated_export.mk" and target == "test":
+            # Shell diagnostics and empty echo lines arrive on separate
+            # streams. Check all three messages in order and every newline.
+            start = output.find("[1/1] build test\n")
+            if start != -1:
+                start += len("[1/1] build test\n")
+                lines = output[start:].splitlines(keepends=True)
+                messages = [f"/bin/sh: {name}: not found\n" for name in "ABC"]
+                if (lines.count("\n") == 3 and lines[-1:] == ["Done\n"] and
+                        [line for line in lines[:-1] if line != "\n"] == messages):
+                    output = output[:start] + "".join(m + "\n" for m in messages) + "Done\n"
         if not ninja and source.name in UNORDERED_OUTPUT_CASES:
             output = "".join(sorted(output.splitlines(keepends=True)))
         if source.name == "find_command.mk" and target == "test2":
@@ -162,7 +173,7 @@ def run_makefile(source: Path, target: str, ninja: bool) -> dict:
         if not ninja and (source.name, target) in RACING_MISSING_PREREQUISITES:
             lines = output.splitlines(keepends=True)
             allowed = RACING_MISSING_PREREQUISITES[(source.name, target)]
-            pattern = re.compile(r"\*\*\* No rule to make target '([^']+)', needed by '([^']+)'\.")
+            pattern = re.compile(r"omktr: \*\*\* No rule to make target '([^']+)', needed by '([^']+)'\.  Stop\.")
             matched = [line for line in lines if (match := pattern.fullmatch(line.rstrip("\n")))
                        and match.groups() in allowed]
             if matched:

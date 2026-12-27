@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share staging checks for literal tool commands with progress messages.
 // Reuse proven compiler recipe purity across equivalent live bindings.
 // Retain bounded export values alongside their checked literal bindings.
 // Share recipe metadata observations with compiler checks.
@@ -449,6 +450,8 @@ inline bool PreservesVpathLink(const std::vector<Command>& commands,
     flags = command.shellflag;
   return (shell == "/bin/sh" || shell == "/bin/bash") && flags == "-c";
 }
+
+bool StageIndependent(const Command& command, const std::string& output);
 
 class CommandEvaluator {
  public:

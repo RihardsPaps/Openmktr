@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Represent an explicit unexport assignment.
+// Keep computed target-specific names separate from the target list.
 // Represent private, escaped immediate and shell variable assignments.
 // Borrow session-owned expressions and drop unused statement text and logging.
 // Own invocation state and publish coherent generations with typed freshness.
@@ -51,6 +53,7 @@ enum struct AssignDirective {
   OVERRIDE = 1,
   EXPORT = 2,
   PRIVATE = 4,
+  UNEXPORT = 8,
 };
 
 enum struct CondOp {
@@ -84,6 +87,7 @@ struct Stmt : public SessionAllocated<Stmt> {
  */
 struct RuleStmt : public Stmt {
   Value* lhs;
+  Value* assignment_name = nullptr;
   bool has_literal_colon = false;
   enum { SEP_NULL, SEP_SEMICOLON, SEP_EQ, SEP_FINALEQ } sep;
   Value* rhs;

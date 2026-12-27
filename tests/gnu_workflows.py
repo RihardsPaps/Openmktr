@@ -458,6 +458,476 @@ class Workflows(unittest.TestCase):
         self.assertTrue((self.cwd / "app").is_file())
         self.assertEqual((self.cwd / "ran").read_text(), "first\nsecond\n")
 
+    def test_command_line_and_computed_target_variables(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("a%: FLAGS=foo\n%b: FLAGS ?=fallback\n%b: FLAGS += bar\n"
+                          "ab: DESTDIR=project\nab: CFLAGS += -DLOCAL\nab: ARCH=arm\n"
+                          "ab: BIN_$(ARCH)=cross\nab: override OPT=release\n"
+                          "ab:\n\t@echo '$(origin DESTDIR):$(DESTDIR):$(CFLAGS):"
+                          "$(BIN_arm):$(OPT):$(FLAGS)' > result\n")
+                self.build(mode, "CFLAGS=-g", "DESTDIR=stage", "OPT=debug", "ab")
+                self.assertEqual((self.cwd / "result").read_text(),
+                                 "command line:stage:-g:cross:release:foo bar\n")
+
+    def test_explicit_and_bootstrap_makeflags(self):
+        for flags, origin in (([], "file"), (["MAKEFLAGS=-s"], "command line")):
+            with self.subTest(flags=flags):
+                self.tree("all: MAKEFLAGS := -j2\nall:\n"
+                          "\t@echo '$(origin MAKEFLAGS)' > out\n")
+                self.build(DIRECT, *flags, "all")
+                self.assertEqual((self.cwd / "out").read_text(), origin + "\n")
+
+    def test_grouped_intermediate_ownership_by_path(self):
+        for mode in ENGINES:
+            for existing in ("a", "b", None):
+                with self.subTest(mode=mode, existing=existing):
+                    files = {existing: "old"} if existing else {}
+                    self.tree(".INTERMEDIATE: a b\nall: a\na b &: src\n"
+                              "\tcp src a; cp src b\n", **files, src="new")
+                    self.build(mode, "all")
+                    for name in ("a", "b"):
+                        path = self.cwd / name
+                        if name == existing:
+                            self.assertEqual(path.read_text(), "new")
+                        else:
+                            self.assertFalse(path.exists())
+
+    def test_recursive_group_rechecks_the_peer_after_locking(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all:\n\t$(MAKE) -f child a\n",
+                          child="a b &: src\n\tcp src a; cp src b; echo run >> log\n",
+                          b="old", src="new", a="new")
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "b").read_text(), "new")
+                (self.cwd / "b").unlink()
+                for _ in range(2):
+                    self.build(mode, "all")
+                self.assertEqual((self.cwd / "b").read_text(), "new")
+                self.assertEqual((self.cwd / "log").read_text(), "run\nrun\n")
+
+    def test_wait_subtree_duplicate_and_clean_rebuild(self):
+        for mode in ENGINES:
+            for header in ("all: prep .WAIT app prep", ".NOTPARALLEL: all\nall: prep app"):
+                with self.subTest(mode=mode, header=header):
+                    self.tree(header + "\n.PHONY: prep\nprep:\n"
+                              "\trm -f obj app; sleep .05; echo new > ready\n"
+                              "app: obj\n\tcp obj app\nobj: src\n\tcp ready obj\n",
+                              src="src", obj="old", app="old")
+                    for _ in range(2):
+                        self.build(mode, "all")
+                        self.assertEqual((self.cwd / "app").read_text(), "new\n")
+                        (self.cwd / "ready").unlink()
+
+    def test_wait_keep_going_preserves_real_dependencies(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: a .WAIT b\n\ttouch wrong\na: fail\n\ttouch a\n"
+                          "fail:\n\tfalse\nb:\n\ttouch b\n")
+                if mode == EXPORT:
+                    self.invoke(BINARY, *mode, "-k", "all")
+                    self.invoke("sh", "graph/ninja.sh", "-j4", status=1)
+                else:
+                    self.build(mode, "-k", "all", status=2)
+                self.assertTrue((self.cwd / "b").exists())
+                for name in ("a", "wrong"):
+                    self.assertFalse((self.cwd / name).exists())
+
+    def test_newer_inputs_group_age_and_ignored_input(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: a b\na b &: src\n"
+                          "\tfor i in $?; do cp $$i a; cp $$i b; done\n",
+                          b="old", src="new", a="new")
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "b").read_text(), "new")
+                self.tree("all: out\nout: src extra\n\techo $? > out\n",
+                          out="old", src="src", extra="extra")
+                self.build(mode, "-o", "src", "all")
+                self.assertEqual((self.cwd / "out").read_text(), "extra\n")
+
+    def test_restart_one_nanosecond_and_optional_phony(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("include cfg.mk\ncfg.mk: input\n\tcp -p input cfg.mk\n"
+                          "all:\n\techo $(X) > result\n", input="X=new\n",
+                          **{"cfg.mk": "X=old\n"})
+                t = 1700000000000000000
+                for i, name in enumerate(("cfg.mk", "input")):
+                    os.utime(self.cwd / name, ns=(t+i, t+i))
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "result").read_text(), "new\n")
+                for optional in (False, True):
+                    self.tree(("-" if optional else "") + "include cfg.mk\n.PHONY: cfg.mk\n"
+                              "cfg.mk:\n\techo NAME=ok > cfg.mk\nall:\n\ttouch result\n")
+                    self.build(mode, "all", status=0 if optional else (1 if mode == EXPORT else 2))
+                    self.assertEqual((self.cwd / "result").exists(), optional)
+                    self.assertFalse((self.cwd / "cfg.mk").exists())
+
+    def test_implicit_link_and_pattern_peer_dependencies(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("app: extra.o\n", **{
+                    "app.c": "extern int other(void); int main(void){return other();}\n",
+                    "extra.c": "int other(void){return 0;}\n"})
+                self.build(mode, "CC=clang", "app")
+                self.invoke("./app")
+                self.tree("all: data.c data.h\ndata.h: meta\nmeta:\n\techo ok > meta\n"
+                          "%.c %.h: %.spec\n\tcp meta data.c; cp data.c data.h\n",
+                          **{"data.spec": "input"})
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "data.c").read_text(), "ok\n")
+
+    def test_literal_checkout_and_goals(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree(None)
+                self.cwd = self.cwd / "repo #cost$x"
+                self.cwd.mkdir()
+                (self.cwd / "Makefile").write_text(
+                    "all:\n\tprintf '%s' '$(CURDIR):$(MAKECMDGOALS)' > out\nfoo$$x: ;\n")
+                self.build(mode, "all", "foo$x")
+                self.assertEqual((self.cwd / "out").read_text(), str(self.cwd) + ":all foo$x")
+
+    def test_secondary_stem_and_generated_vpath(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree(".SECONDEXPANSION:\nall: image.bin\n"
+                          "image.%: $$(%_DATA) $$(%_CODE) fixed\n\techo $^ > result\n"
+                          "image.bin: bin_DATA := data\n%.bin: bin_CODE := code\n"
+                          "fixed data code:\n\techo made > $@\n")
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "result").read_text(), "data code fixed\n")
+                self.tree("VPATH=generated\nall: config.inc\n\tcat $< > result\n"
+                          "%.inc:\n\techo wrong > $@\ngenerated/config.inc:\n\techo ok > $@\n",
+                          **{"generated/marker": ""})
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "result").read_text(), "ok\n")
+                self.assertFalse((self.cwd / "config.inc").exists())
+
+    def test_deferred_pattern_functions_and_literal_dollars(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree(".SECONDEXPANSION:\nall: dir/bar.o\n"
+                          "%.o: $$(addsuffix /%.c,foo bar) foo.h\n\techo $^ > result\n",
+                          **{"dir/foo/bar.c": "", "dir/bar/bar.c": "", "foo.h": ""})
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "result").read_text(),
+                                 "dir/foo/bar.c dir/bar/bar.c foo.h\n")
+                self.tree("all: $$(PRE)\n.DEFAULT:\n\techo '$@' > result\n")
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "result").read_text(), "$(PRE)\n")
+
+    def test_release_config_templates_respect_freshness(self):
+        for name in ("config.hin", "config_h.in"):
+            with self.subTest(name=name):
+                self.tree("am__configure_deps = configure.ac\n"
+                          f"all: {name}\n{name}: configure.ac\n\techo refreshed > $@\n",
+                          **{"configure.ac": "src", name: "shipped"})
+                self.build(MANAGED, "all")
+                self.assertEqual((self.cwd / name).read_text(), "shipped")
+                (self.cwd / "configure.ac").touch()
+                self.build(MANAGED, "all")
+                self.assertEqual((self.cwd / name).read_text(), "refreshed\n")
+
+    def test_staging_generated_source_and_quiet_archive(self):
+        self.tree("all: lib.a\nlib.a: src.o\n\trm -f $@\n"
+                  '\t@printf "AR\\t%s\\n" $@; ar rcD $@ $^\n\tranlib $@\n'
+                  "src.o: src.c\n"
+                  '\t@printf "CC\\t%s\\n" $@; clang $(CFLAGS) -c -o $@ $<\n'
+                  'src.c: spec\n\tprintf "int x = %s;\\n" "$$(cat spec)" > src.c\n',
+                  spec="1")
+        def stamps():
+            return [(self.cwd / name).stat().st_mtime_ns
+                    for name in ("src.c", "src.o", "lib.a")]
+        self.build(MANAGED, "all")
+        first = stamps()
+        self.build(MANAGED, "DESTDIR=stage", "all")
+        self.assertEqual(stamps(), first)
+        self.build(MANAGED, "DESTDIR=stage", "CFLAGS=-g", "all")
+        self.assertNotEqual(stamps()[1:], first[1:])
+        (self.cwd / "spec").write_text("2")
+        self.build(MANAGED, "DESTDIR=stage", "CFLAGS=-g", "all")
+        self.assertIn("2", (self.cwd / "src.c").read_text())
+
+    def test_why_and_preview_are_read_only(self):
+        self.tree("all: stage/bin/out\nstage/bin/out: input\n"
+                  "\tmkdir -p stage/bin; cp $< $@\n", input="ok")
+        self.build(MANAGED, "all")
+        shutil.rmtree(self.cwd / "stage")
+        self.build(MANAGED, "--why", "--json", "all")
+        self.assertFalse((self.cwd / "stage").exists())
+        self.tree("all: main.o\nmain.o: main.c\n\tclang $(CFLAGS) -c main.c -o main.o\n",
+                  **{"main.c": '#include "header.h"\nint x;\n', "header.h": ""})
+        self.build(MANAGED, "all")
+        self.assertNotIn("-c main.c", self.build(MANAGED, "-n", "all").stdout)
+        self.assertIn("clang -O2", self.build(MANAGED, "-n", "CFLAGS=-O2", "all").stdout)
+        (self.cwd / "header.h").touch()
+        self.assertIn("-c main.c", self.build(MANAGED, "-n", "all").stdout)
+        (self.cwd / "main.c").touch()
+        self.assertIn("-c main.c", self.build(MANAGED, "-n", "all").stdout)
+
+    def test_make_functions_and_indirect_export(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("REV = $(shell echo abc)\nexport VERSION = $(REV)\nX=file\n"
+                          "all:\n\techo $(REV):$$VERSION > result\n"
+                          "\tprintf '%s\\n' '$(call notdir,dir/foo.c dir/bar.c)' "
+                          "'$(call origin,X)' '$(foreach item ,apple pear,[$(item)])' "
+                          "'$(word 1  ,hello world)/$(word 4294967297,one two)' "
+                          "'$(suffix obj.v1/app src/test.c)' "
+                          "'$(filter foo\\%bar,foo%bar fooXbar)' "
+                          "'$(intcmp 3,3):$(intcmp 4,3,lt,ge)' "
+                          "'$(let x y,foo bar    baz  ,[$(y)])' >> result\n")
+                self.build(mode, "all")
+                self.assertEqual((self.cwd / "result").read_text().splitlines(),
+                                 ["abc:abc", "foo.c bar.c", "file", "[apple] [pear]",
+                                  "hello/", ".c", "foo%bar", "3:ge", "[bar    baz  ]"])
+
+    def test_signed_and_out_of_range_word_indices(self):
+        self.tree("all:\n\t@echo '$(word $(N),one two)' > word\n")
+        for index, value in (("+1", "one"), ("9223372036854775807", "")):
+            self.build(DIRECT, "N=" + index, "all")
+            self.assertEqual((self.cwd / "word").read_text(), value + "\n")
+        self.build(DIRECT, "N=9223372036854775808", "all", status=2)
+
+    def test_wildcard_target_default_and_late_rule(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: a.one a.two copy\n.PHONY: a.one a.two\na.*:\n"
+                          "\techo built > $@\n.DEFAULT:\n\tcp originals/$< $@\n",
+                          **{"a.one": "old", "a.two": "old", "originals/copy": "new"})
+                self.build(mode, "all")
+                for name in ("a.one", "a.two"):
+                    self.assertEqual((self.cwd / name).read_text(), "built\n")
+                self.assertEqual((self.cwd / "copy").read_text(), "new")
+                self.tree("all:\n\t$(eval all: extra)\n\ttouch wrong\nextra:\n\ttouch extra\n")
+                if mode == EXPORT:
+                    # Either conversion or deferred recipe expansion can reject the rule.
+                    p = subprocess.run([BINARY, *mode, "all"], cwd=self.cwd,
+                                       capture_output=True, text=True, timeout=45)
+                    if not p.returncode:
+                        p = self.invoke("sh", "graph/ninja.sh", status=1)
+                    self.assertIn("prerequisites", p.stdout + p.stderr)
+                else:
+                    self.build(mode, "all", status=2)
+                self.assertFalse((self.cwd / "wrong").exists())
+
+    def test_archives_automatic_variables_and_member_list(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree('lib.a(a.o): a.o\n\t@echo "$@/$%/$</$*" > out\n\tar rcs "$@" $<\n',
+                          **{"a.o": "one"})
+                self.build(mode, "lib.a(a.o)")
+                self.assertEqual((self.cwd / "out").read_text(), "lib.a/a.o/a.o/a\n")
+                self.assertTrue((self.cwd / "lib.a").is_file())
+                self.tree("lib.a: lib.a(a.o b.o)\n", **{"a.o": "one", "b.o": "two"})
+                self.invoke(BINARY, *mode, "-j1", "lib.a")
+                if mode == EXPORT:
+                    self.invoke("sh", "graph/ninja.sh", "-j1")
+                self.assertEqual(self.invoke("ar", "t", "lib.a").stdout.splitlines(),
+                                 ["a.o", "b.o"])
+
+    def test_cancelled_and_terminal_rules(self):
+        for mode in ENGINES:
+            for text, files in (
+                ("%.o: %.c\nall: x.o\n", {"x.c": "int a;\n"}),
+                ("all: config.z\n%.z:: %.x\n\techo ran > $@\n%.x: ;\nother: config.x\n",
+                 {"config.z": "old"}),
+            ):
+                with self.subTest(mode=mode, text=text):
+                    self.tree(text, **files)
+                    if mode == EXPORT and "x.c" in files:
+                        self.invoke(BINARY, *mode, "all")
+                        self.invoke("sh", "graph/ninja.sh", status=1)
+                    else:
+                        self.build(mode, "all", status=1 if mode == EXPORT else 2)
+                    for name, data in files.items():
+                        self.assertEqual((self.cwd / name).read_text(), data)
+                    self.assertFalse((self.cwd / "x.o").exists())
+
+    def test_builtin_assembly_and_library_search(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: src.o -lwidget\n\techo $^ > out\n",
+                          **{"src.S": ".text\n", "libwidget.a": ""})
+                self.build(mode, "CC=clang", "all")
+                self.assertTrue((self.cwd / "src.o").is_file())
+                self.assertEqual((self.cwd / "out").read_text(), "src.o libwidget.a\n")
+
+    def test_serial_declarations_and_forced_query(self):
+        self.tree("app: | setup\napp: source\nsetup:\n\techo ready > ready\n"
+                  "source:\n\tcp ready result\n")
+        self.invoke(BINARY, "-j1", "app")
+        self.assertEqual((self.cwd / "result").read_text(), "ready\n")
+        self.tree("all:\n\t+echo ran > result\n")
+        self.invoke(BINARY, "-q", "all")
+        self.assertEqual((self.cwd / "result").read_text(), "ran\n")
+
+    def test_recursive_automake_quiet_compilation_database(self):
+        self.tree("am__configure_deps = configure.ac\nall: all-recursive\n"
+                  "all-recursive:\n\t@target=`echo all-recursive | sed s/-recursive//`; "
+                  "case all-recursive in *) list='lib' ;; esac; for subdir in $$list; do "
+                  "(cd $$subdir && $(MAKE)  $$local_target); done; "
+                  "$(MAKE) \"$$target-am\"; touch unsafe\n"
+                  "all-am: foo.o\nfoo.o:\n"
+                  '\t@printf "CC\\t%s\\n" $@; clang -c -o $@ foo.c\n',
+                  **{"lib/Makefile":
+                     'all: bar.o\nbar.o:\n\t@echo "  CC      " bar.o;clang -c -o bar.o '
+                     "`test -f 'bar.c' || echo './'`bar.c\n"
+                     "\tmv -f .deps/bar.Tpo .deps/bar.Po\n",
+                     "lib/bar.c": "int bar;\n", "foo.c": "int foo;\n"})
+        p = self.build(DIRECT, "--compdb=-", "--compdb-recursive", "all")
+        self.assertCountEqual([row["file"] for row in json.loads(p.stdout)], ["foo.c", "bar.c"])
+        self.assertFalse((self.cwd / "unsafe").exists())
+        self.assertFalse((self.cwd / "foo.o").exists())
+
+    def test_guarded_generator_inspection(self):
+        for guard, expected in (
+            ("{ test -f parser.c && test ! parser.c -ot grammar.y; }", 0),
+            ("{ test -f parser.c && test ! other.c -ot grammar.y; }", 2),
+            ("{ test -f parser.c && touch unsafe; }", 2),
+            ("{ test -f $$FILE && test ! $$FILE -ot grammar.y; }", 2),
+        ):
+            with self.subTest(guard=guard):
+                self.tree("all: parser.c\nparser.c:\n\t@" + guard +
+                          " || $(MAKE) generate-parser\n"
+                          "generate-parser: helper.o\n\ttouch unsafe\n"
+                          "helper.o:\n\tclang -c helper.c -o helper.o\n",
+                          **{"helper.c": "int helper;\n", "grammar.y": ""})
+                p = self.build(DIRECT, "--compdb=-", "--compdb-recursive",
+                               "--strict-coverage", "all", status=expected)
+                if expected:
+                    self.assertIn("unresolved submake", p.stderr)
+                else:
+                    self.assertIn("coverage 1/1", p.stderr)
+                    self.assertEqual([r["file"] for r in json.loads(p.stdout)], ["helper.c"])
+                for file in ("helper.o", "unsafe", "parser.c"):
+                    self.assertFalse((self.cwd / file).exists())
+
+    def test_interleaved_pattern_bindings(self):
+        for mode in ENGINES:
+            self.tree("li%: A = core\n%.o: B = release\nli%: B += debug\n"
+                      "%.o: A += module\nlibx.o:\n\t@echo '$(A)/$(B)' > result\n")
+            self.build(mode, "libx.o")
+            self.assertEqual((self.cwd / "result").read_text(), "core module/release debug\n")
+
+    def test_static_pattern_directory_and_literal_percent(self):
+        for mode in ENGINES:
+            self.tree("all: src/obj%name.o\n"
+                      "src/obj\\%name.o: %.o: generated/%.c hash\\%/%.h\n"
+                      "\t@echo '$@ $^' > result\n",
+                      **{"generated/src/obj%name.c": "", "hash%/src/obj%name.h": ""})
+            self.build(mode, "all")
+            self.assertEqual((self.cwd / "result").read_text().strip(),
+                             "src/obj%name.o generated/src/obj%name.c hash%/src/obj%name.h")
+
+    def test_reject_unbuildable_deferred_pattern(self):
+        for mode in ENGINES:
+            for fallback in (True, False):
+                with self.subTest(mode=mode, fallback=fallback):
+                    self.tree(".SECONDEXPANSION:\nx_INPUT = absent\n"
+                              "unit%: $$($$*_INPUT)\n\t@echo bad > result\n" +
+                              ("%x: source\n\t@echo $< > result\n" if fallback else ""),
+                              source="ok")
+                    if fallback:
+                        self.build(mode, "-r", "unitx")
+                        self.assertEqual((self.cwd / "result").read_text(), "source\n")
+                    else:
+                        if mode == EXPORT:
+                            self.invoke(BINARY, *mode, "-r", "unitx")
+                            p = self.invoke("sh", "graph/ninja.sh", status=1)
+                        else:
+                            p = self.build(mode, "-r", "unitx", status=2)
+                        self.assertIn("unitx", p.stderr)
+                        self.assertNotIn("absent", p.stderr)
+                        self.assertFalse((self.cwd / "result").exists())
+
+    def test_secondary_expansion_on_grouped_peer(self):
+        for mode in ENGINES:
+            self.tree(".SECONDEXPANSION:\nall: left right\n"
+                      "right: extra\nright_INPUT = prerequisite\n"
+                      "left right &: $$($$@_INPUT)\n\tcat extra prerequisite > left; cp left right\n"
+                      "extra prerequisite:\n\t@echo $@ > $@\n")
+            self.build(mode, "all")
+            for path in ("left", "right"):
+                self.assertEqual((self.cwd / path).read_text(), "extra\nprerequisite\n")
+
+    def test_grouped_double_colon_entries_share_only_their_own_recipe(self):
+        for goal, expected in (("first", ["one"]), ("center", ["one", "two"]),
+                               ("last", ["two"]), ("all", ["one", "two"])):
+            self.tree(".PHONY: all first center last\nall: first center last\n"
+                      "first center &:: ; @echo one >> log\n"
+                      "center last &:: ; @echo two >> log\n")
+            self.build(DIRECT, goal)
+            self.assertCountEqual((self.cwd / "log").read_text().splitlines(), expected)
+
+    def test_double_colon_visits_and_deferred_output(self):
+        self.tree(".SECONDEXPANSION:\n"
+                  "out:: a $$(info expand-a) ; @echo recipe-a\n"
+                  "out:: b $$(info expand-b) ; @echo recipe-b\n"
+                  "a b: ; @echo input-$@\n")
+        p = self.invoke(BINARY, "-j1", "out")
+        self.assertEqual(p.stdout.splitlines(),
+                         ["expand-a", "input-a", "recipe-a",
+                          "expand-b", "input-b", "recipe-b"])
+
+    def test_vpath_collision_prefers_declared_provider(self):
+        self.tree(".SECONDEXPANSION:\nvpath %.c src\nall: hello.c\n\t@echo $^ >> log\n"
+                  "hello.c: $$(info local) ; @echo bad >> log\n"
+                  "src/hello.c: $$(info provider) ; @echo $@ >> log\n")
+        p = self.build(DIRECT, "all")
+        self.assertIn("Makefile:5: Recipe was specified", p.stderr)
+        self.assertEqual(p.stdout.splitlines(), ["provider", "local"])
+        self.assertEqual((self.cwd / "log").read_text(), "src/hello.c\nsrc/hello.c\n")
+
+    def test_inputless_pattern_keeps_existing_leaf_and_restores_missing_file(self):
+        for mode in ENGINES:
+            self.tree(".SUFFIXES:\n%.generated: .WAIT\n%.generated:\n"
+                      "\t@printf built > $@\nall: item.generated\n",
+                      **{"item.generated": "seed"})
+            self.build(mode, "all")
+            path = self.cwd / "item.generated"
+            self.assertEqual(path.read_text(), "seed")
+            path.unlink()
+            self.build(mode, "all")
+            self.assertEqual(path.read_text(), "built")
+
+    def test_declared_and_temporary_pattern_peers(self):
+        self.tree("all: output.c output.o\n"
+                  "%.c %.h: %.in ; @touch $*.c $*.h\n"
+                  "%.o: %.c %.h ; @cat $^ > $@\n", **{"output.in": ""})
+        p = self.build(DIRECT, "all")
+        self.assertIn("rm output.h", p.stdout)
+        self.assertTrue((self.cwd / "output.c").exists())
+        self.assertFalse((self.cwd / "output.h").exists())
+
+    def test_make_diagnostic_context(self):
+        cases = [
+            ("all: unknown\n", "omktr: *** No rule to make target 'unknown', needed by 'all'.  Stop."),
+            ("all:\n\t@exit 7\n", "omktr: *** [Makefile:2: all] Error 7"),
+            ("all: PATH := .\nall: ; @missing.sh\n",
+             "omktr: missing.sh: No such file or directory\nomktr: *** [Makefile:2: all] Error 127"),
+            ("all: ; @echo $(word 0,a)\n",
+             "Makefile:1: *** first argument to 'word' function must be greater than 0.  Stop."),
+            (".SECONDEXPANSION:\nall: $$(eval $$(RULE))\nRULE = injected: input\n",
+             "prerequisites cannot be defined in recipes"),
+        ]
+        for source, message in cases:
+            with self.subTest(source=source):
+                self.tree(source)
+                p = self.build(DIRECT, "all", status=2)
+                self.assertIn(message, p.stderr)
+
+    def test_shell_assignment_and_unexport(self):
+        for mode in ENGINES:
+            self.tree("export\nLOCAL != printf 'one\\ntwo\\n\\n'\n"
+                      "unexport SECRET = file\nexport = named\n"
+                      "all:\n\t@echo '$(LOCAL):$(SECRET):$(export)'/$$SECRET > result\n")
+            self.build(mode, "all")
+            self.assertEqual((self.cwd / "result").read_text(), "one two :file:named/\n")
+
 
 if __name__ == "__main__":
     unittest.main()

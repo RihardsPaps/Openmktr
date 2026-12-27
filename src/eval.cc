@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain assignment order, export modifiers and include remake decisions.
+// Observe target binding precedence, wildcard targets and export recursion.
 // Remember required includes even when they already exist.
 // Resolve inherited target appends against the live parent binding.
 // Remember which missing Makefiles require a diagnostic after remaking.
@@ -423,10 +425,21 @@ Var* Evaluator::EvalRHS(Symbol lhs,
       origin == VarOrigin::FILE && lhs == Intern("MAKEFLAGS");
   if (origin == VarOrigin::FILE && !extend_makeflags) {
     prev = PeekVarInCurrentScope(lhs);
+    if (g_flags.environment_overrides &&
+        prev->Origin() == VarOrigin::ENVIRONMENT && lhs.str() != "SHELL" &&
+        lhs.str() != "MAKELEVEL" && lhs.str() != "MAKEOVERRIDES" &&
+        lhs.str() != "MFLAGS")
+      prev->SetOrigin(VarOrigin::ENVIRONMENT_OVERRIDE);
     if (prev->IsDefined() &&
         (prev->Origin() == VarOrigin::OVERRIDE ||
          prev->Origin() == VarOrigin::COMMAND_LINE ||
          prev->Origin() == VarOrigin::ENVIRONMENT_OVERRIDE)) {
+      // Immediate assignment effects occur even when precedence retains
+      // the caller's value.
+      if (op == AssignOp::SHELL_EQ) {
+        std::string ignored;
+        EvalShellAssignment(rhs_v, this, &ignored);
+      }
       prev->Used(this, lhs);
       *needs_assign = false;
       return prev;
@@ -455,7 +468,7 @@ Var* Evaluator::EvalRHS(Symbol lhs,
       // dollars, so its already-expanded value is a literal on future reads.
       std::string value;
       if (op == AssignOp::SHELL_EQ) {
-        GetFuncInfo("shell")->func({rhs_v}, this, &value);
+        EvalShellAssignment(rhs_v, this, &value);
         orig_rhs = Intern(value).str();
         Loc loc = loc_;
         rhs_v = ParseExpr(&loc, orig_rhs, ParseExprOpt::ARGV);
@@ -553,6 +566,8 @@ void Evaluator::EvalAssign(const AssignStmt* stmt) {
       directives & static_cast<int>(AssignDirective::OVERRIDE);
   if (directives & static_cast<int>(AssignDirective::EXPORT)) {
     SetExport(lhs, true);
+  } else if (directives & static_cast<int>(AssignDirective::UNEXPORT)) {
+    SetExport(lhs, false);
   }
 
   if (lhs == kKatiReadonlySym) {
@@ -635,7 +650,7 @@ static std::string_view ParseRuleTargets(const Loc& loc,
   // Replay needs the original ordered Intern observations.
   const bool reuse = previous && !previous->secondary_expansion &&
                      !g_flags.generate_ninja && !ObservationLog::Active();
-  auto add_target = [&](std::string_view word) {
+  auto add_path = [&](std::string_view word) {
     const size_t i = targets->size();
     if (reuse && i < previous->inputs.size() &&
         word == previous->inputs[i].str()) {
@@ -648,9 +663,27 @@ static std::string_view ParseRuleTargets(const Loc& loc,
     if (targets->back().str() == "." && word.size() > 1 &&
         *current_dir_index == std::string_view::npos)
       *current_dir_index = i;
+    if (word.find("\\%") != word.npos) {
+      std::string literal;
+      if (UnquotePattern(targets->back().str(), &literal) == word.npos) {
+        targets->back() = Intern(literal);
+        return;
+      }
+    }
     if (Rule::IsPatternRule(targets->back().str())) {
       ++pattern_rule_count;
     }
+  };
+  auto add_target = [&](std::string_view word) {
+    if (word.find_first_of("*?[") != word.npos) {
+      const auto& paths = Glob(word);
+      if (!paths.empty()) {
+        for (const auto& path : paths)
+          add_path(path);
+        return;
+      }
+    }
+    add_path(word);
   };
   if (targets_string.find('\\') != targets_string.npos) {
     for (const std::string& word : Rule::QuotedPaths(targets_string))
@@ -757,6 +790,8 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
       rhs = Value::NewLiteral(Intern(rhs_string).str());
 
     Vars* target_scope = p.first->second;
+    if (Rule::IsPatternRule(target.str()))
+      pattern_assignment_order_[target][var_sym] = ++pattern_assignment_count_;
     Vars* enclosing_scope = current_scope_;
     const bool active_target =
         IsEvaluatingCommand() && target.str() == EvalVar(Intern("@"));
@@ -767,6 +802,29 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
     //   target: CPPFLAGS += -DLOCAL
     //   target: CPPFLAGS := -I$(dir) $(CPPFLAGS)
     current_scope_ = target_scope;
+    // Check inherited priority before materializing += or expanding :=.
+    if (!is_override && !target_scope->count(var_sym)) {
+      auto* inherited_var = PeekVar(var_sym);
+      if (g_flags.environment_overrides &&
+          inherited_var->Origin() == VarOrigin::ENVIRONMENT)
+        inherited_var->SetOrigin(VarOrigin::ENVIRONMENT_OVERRIDE);
+      const auto inherited = inherited_var->Origin();
+      // Bootstrap MAKEFLAGS carries transport and job settings. Only an
+      // explicit assignment should mask local recursive-build options.
+      const bool bootstrap_flags =
+          var_name == "MAKEFLAGS" &&
+          std::none_of(g_flags.cl_vars.begin(), g_flags.cl_vars.end(),
+                       [](auto arg) {
+                         return CommandLineVariableName(arg) == "MAKEFLAGS";
+                       });
+      if ((inherited == VarOrigin::COMMAND_LINE && !bootstrap_flags) ||
+          inherited == VarOrigin::ENVIRONMENT_OVERRIDE) {
+        if (is_export || is_unexport)
+          target_scope->SetExported(var_sym, is_export && !is_unexport);
+        current_scope_ = enclosing_scope;
+        continue;
+      }
+    }
     // A target-specific "+=" must not append directly to an inherited
     // global variable.  LookupVarInCurrentScope() deliberately falls back
     // to the global scope, but EvalRHS() mutates the returned Var for +=.
@@ -805,6 +863,13 @@ void Evaluator::EvalRuleSpecificAssign(const std::vector<Symbol>& targets,
           Error(StringPrintf("*** cannot assign to readonly variable: %s",
                              var_name));
       }
+    }
+    if (assign_op == AssignOp::PLUS_EQ) {
+      auto* conditional = target_scope->Peek(var_sym);
+      if (conditional->IsDefined() &&
+          conditional->op() == AssignOp::QUESTION_EQ &&
+          !conditional->TargetAppend())
+        conditional->SetTargetAppend(Value::NewLiteral(""));
     }
     if (assign_op == AssignOp::COLON_EQ) {
       std::string expanded_rhs;
@@ -879,9 +944,7 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   const Rule* previous = last_rule_;
   last_rule_ = NULL;
 
-  const std::string&& before_term = EvalOperand(stmt->lhs);
-
-  // See semicolon.mk.
+  const auto before_term = EvalOperand(stmt->lhs);
   if (before_term.find_first_not_of(" \t\n;") == std::string::npos) {
     if (stmt->sep == RuleStmt::SEP_SEMICOLON)
       Error("*** missing rule before commands.");
@@ -908,6 +971,22 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
   bool is_double_colon = !after_targets.empty() && after_targets[0] == ':';
   if (is_double_colon) {
     after_targets = after_targets.substr(1);
+  }
+
+  if (stmt->assignment_name) {
+    // A rule can name several targets with different earlier bindings.
+    for (auto target : targets) {
+      Vars* outer = current_scope_;
+      auto scope = rule_vars_.find(target);
+      if (scope != rule_vars_.end())
+        current_scope_ = scope->second;
+      auto name = EvalOperand(stmt->assignment_name);
+      current_scope_ = outer;
+      if (TrimSpace(name).empty())
+        Error("*** empty variable name.");
+      EvalRuleSpecificAssign({target}, stmt, name, name.size());
+    }
+    return;
   }
 
   // Figure out if this is a rule-specific variable assignment.
@@ -946,10 +1025,12 @@ void Evaluator::EvalRule(const RuleStmt* stmt) {
     Error("*** empty variable name.");
   }
 
+  if (resolving_prerequisites_)
+    ERROR("*** prerequisites cannot be defined in recipes.");
+  if (IsEvaluatingCommand())
+    Error("*** prerequisites cannot be defined in recipes.");
   Rule* rule = new Rule();
   rule->loc = loc_;
-  if (grouped && is_double_colon)
-    Error("*** grouped double-colon rules (&::) are unsupported");
   rule->is_grouped = grouped;
   rule->is_double_colon = is_double_colon;
   if (is_pattern_rule) {
@@ -1225,6 +1306,11 @@ void Evaluator::EvalInclude(const IncludeStmt* stmt) {
 
       if (stmt->should_exist)
         required_includes_.insert(Intern(TrimLeadingCurdir(fname)));
+      if (access(fname.c_str(), R_OK) && errno == EACCES) {
+        missing_includes_.push_back(
+            {fname, stmt->loc(), stmt->should_exist, EACCES});
+        continue;
+      }
       if (std::find(included_makefiles_.begin(), included_makefiles_.end(),
                     fname) == included_makefiles_.end()) {
         included_makefiles_.push_back(fname);
@@ -1540,6 +1626,8 @@ void Evaluator::EvalExport(const ExportStmt* stmt) {
   last_rule_ = NULL;
 
   const std::string&& exports = EvalOperand(stmt->expr);
+  if (TrimSpace(exports).empty() && stmt->expr->IsEmptyDefinition())
+    export_all_variables_ = stmt->is_export;
   for (std::string_view tok : WordScanner(exports)) {
     size_t equal_index = tok.find('=');
     std::string_view lhs;
@@ -1686,6 +1774,16 @@ std::string_view Evaluator::EvalReference(Symbol name,
   const size_t index = name.val();
   if (index >= symbols_for_eval_.size())
     symbols_for_eval_.resize(index + 1);
+  if (symbols_for_eval_[index] && index < shell_inputs_.size() &&
+      shell_inputs_[index]) {
+    // An indirect export can reach the variable whose shell is being
+    // prepared. Only fall back across that environment boundary.
+    if (borrowed_revision)
+      *borrowed_revision = 0;
+    if (const auto* original = InvocationEnvironmentValue(name.str()))
+      *out += *original;
+    return *out;
+  }
   if (symbols_for_eval_[index])
     var->SetSelfReferential();
   symbols_for_eval_[index] = true;

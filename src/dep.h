@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track aliases and ordered diagnostics for deferred and grouped prerequisites.
+// Track per-member cleanup, wait ordering and deferred recipe inputs.
 // Track protected sibling outputs independently of the selected target.
 // Keep independent wait-list boundaries for double-colon entries.
 // Resolve directory edges only as declared and retain explicit chain targets.
@@ -113,6 +115,8 @@ struct CapsuleDemandSafety {
 CapsuleDemandSafety& CurrentCapsuleDemandSafety();
 
 // Ordinary resolution can replace the plan of an already published node.
+void WarnRecipeAlias(Symbol alias, Symbol provider, const Loc& loc);
+
 struct DepPlan {
   DepPlan(Symbol output, bool is_phony, bool is_restat);
   Symbol output;
@@ -125,6 +129,7 @@ struct DepPlan {
   // its prerequisites remain in the graph until execution decides freshness.
   Symbol vpath_provider;
   Symbol output_pattern;
+  size_t ArchiveOpen() const;
   std::string Stem() const;
   std::vector<Value*> cmds;
   std::vector<NamedDepNode> deps;
@@ -133,6 +138,11 @@ struct DepPlan {
   bool has_rule;
   bool is_default_target;
   bool grouped = false;
+  bool default_recipe = false;
+  bool after_wait = false;
+  bool defer_wait_failure = false;
+  bool wait_barrier = false;
+  std::unique_ptr<std::vector<Symbol>> intermediate_peers;
   bool is_notparallel;
   bool is_phony;
   bool is_restat;
@@ -173,6 +183,7 @@ struct DepPlan {
     std::vector<std::vector<Symbol>> order_only_inputs;
     std::vector<std::vector<Symbol>> first_mentions;
     std::vector<std::string> stems;
+    std::vector<std::string> expansion_messages;
     std::vector<bool> has_prerequisites;
     std::vector<size_t> for_cmd;
     std::vector<size_t> wait_boundaries;
@@ -193,6 +204,7 @@ struct DepPlan {
   struct RuntimeInputs {
     std::vector<Symbol> phony;
     std::vector<Symbol> logical;
+    std::vector<std::string> old_files;
     struct Resolution {
       Symbol path;
       bool substitute;
@@ -213,6 +225,14 @@ struct DepNode : DepPlan {
   using DepPlan::DepPlan;
   ~DepNode();
 
+  // Additional Direct state is only allocated for deferred messages.
+  struct ExpansionMessages {
+    std::string before;
+    std::vector<std::pair<size_t, std::string>> peers;
+  };
+  std::unique_ptr<ExpansionMessages> expansion_messages;
+  Symbol directory_alias;
+  Symbol library_provider;
   Vars* rule_vars = nullptr;
   std::shared_ptr<graph_capsule::Adopted> capsule;
 

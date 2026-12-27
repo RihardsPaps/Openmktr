@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Provide the implicit stem during secondary expansion.
 // Expand deferred prerequisite lists as one ordered expression per rule.
 // Share escaped path parsing across targets and prerequisites.
 // Preserve grouped output syntax through evaluation.
@@ -55,7 +56,9 @@ class Rule : public SessionAllocated<Rule> {
     return secondary_expansion &&
            secondary_prerequisites.find('$') != std::string::npos;
   }
-  void ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const;
+  void ParseSecondaryInputs(Evaluator* ev,
+                            Rule* expanded,
+                            bool expand_stem) const;
 
   void ParsePrerequisites(const std::string_view& line,
                           size_t pos,
@@ -90,6 +93,7 @@ class Rule : public SessionAllocated<Rule> {
   // Parsed expression trees are immutable; evaluation remains per target
   // because the variable scope and automatic variables differ per node.
   mutable Value* secondary_expr_ = nullptr;
+  mutable Value* secondary_pattern_expr_ = nullptr;
 };
 
 #endif  // RULE_H_

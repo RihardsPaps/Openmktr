@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep pre-existing leaves of inputless implicit rules current.
+// Order wait branches and share group, staging and toolchain checks.
 // Preserve the full environment for wrappers found through PATH.
 // Protect individual grouped files and retain existing intermediates.
 // Track compiler search paths, replaced binaries and ignored errors.
@@ -338,6 +340,37 @@ bool ParseCompileAction(const std::string& command, CompileAction* action) {
   return ParseCompiler(command, nullptr, true, action);
 }
 
+bool RestatGeneratedInput(std::string_view output) {
+  const auto base = Basename(output);
+  return HasSuffix(base, ".h") || HasSuffix(base, ".c") || base == "Makefile" ||
+         base == ".version";
+}
+
+std::string_view StripBuildProgress(std::string_view text,
+                                    const std::string& output) {
+  if (output.empty() ||
+      output.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
+                               "VWXYZ0123456789_./+-") != output.npos)
+    return text;
+  const auto end = text.find(';');
+  if (end == text.npos || !HasSuffix(text.substr(0, end), " " + output))
+    return text;
+  const auto prefix = TrimSpace(text.substr(0, end - output.size() - 1));
+  if (HasPrefix(prefix, "printf \"") && HasSuffix(prefix, "\\t%s\\n\"")) {
+    const auto label = prefix.substr(8, prefix.size() - 15);
+    if (label == "CC" || label == "CXX" || label == "AS" || label == "X86ASM" ||
+        label == "AR" || label == "STRIP")
+      return TrimSpace(text.substr(end + 1));
+  }
+  if (HasPrefix(prefix, "echo \"") && HasSuffix(prefix, "\"") &&
+      prefix.size() >= 7) {
+    const auto label = TrimSpace(prefix.substr(6, prefix.size() - 7));
+    if (label == "CC" || label == "CXX")
+      return TrimSpace(text.substr(end + 1));
+  }
+  return text;
+}
+
 // A program called clang or ar on the recipe PATH may be a project wrapper
 // reading DESTDIR. Only elide staging exports for the system tool.
 // Compare file identities so symlinked toolchain directories still work.
@@ -346,10 +379,39 @@ bool UsesSystemTool(const Command& command, std::string_view tool) {
     return false;
   const std::string system_path = "/usr/bin/" + std::string(Basename(tool));
   struct stat system;
-  if (stat(system_path.c_str(), &system) || !S_ISREG(system.st_mode))
-    return false;
-  if (tool.find('/') != tool.npos)
-    return tool == system_path;
+  const bool have_system =
+      !stat(system_path.c_str(), &system) && S_ISREG(system.st_mode);
+  auto trusted = [&](const std::string& path, const struct stat& found) {
+    if (have_system && found.st_dev == system.st_dev &&
+        found.st_ino == system.st_ino)
+      return true;
+    // LLVM profiles can install clang solely in a versioned system bin.
+    // Check the canonical path, never just a matching basename on PATH.
+    if (found.st_uid || (found.st_mode & 022) ||
+        (Basename(tool) != "clang" && Basename(tool) != "clang++"))
+      return false;
+    char resolved[PATH_MAX];
+    if (!realpath(path.c_str(), resolved))
+      return false;
+    std::string_view profile(resolved);
+    if (!HasPrefix(profile, "/usr/lib/llvm"))
+      return false;
+    profile.remove_prefix(strlen("/usr/lib/llvm"));
+    if (!profile.empty() && (profile.front() == '-' || profile.front() == '/'))
+      profile.remove_prefix(1);
+    auto end = profile.find_first_not_of("0123456789");
+    if (!end || end == profile.npos)
+      return false;
+    auto binary = profile.substr(end);
+    return binary == "/bin/clang" || binary == "/bin/clang++" ||
+           binary == "/bin/clang-" + std::string(profile.substr(0, end));
+  };
+  if (tool.find('/') != tool.npos) {
+    std::string path(tool);
+    struct stat found;
+    return !stat(path.c_str(), &found) && S_ISREG(found.st_mode) &&
+           !access(path.c_str(), X_OK) && trusted(path, found);
+  }
   const char* inherited = getenv("PATH");
   std::string_view path = inherited ? inherited : "";
   if (std::find(command.unset_environment.begin(),
@@ -368,7 +430,7 @@ bool UsesSystemTool(const Command& command, std::string_view tool) {
     struct stat found;
     if (!stat(candidate.c_str(), &found) && S_ISREG(found.st_mode) &&
         !access(candidate.c_str(), X_OK))
-      return found.st_dev == system.st_dev && found.st_ino == system.st_ino;
+      return trusted(candidate, found);
     if (end == path.npos)
       break;
     path.remove_prefix(end + 1);
@@ -519,6 +581,9 @@ static bool ParseCompiler(std::string_view cmd,
     const std::string_view word = words[i];
     if (word == "-c") {
       compile = true;
+    } else if (assembler && word == "-f") {
+      if (++i == words.size())
+        return false;
     } else if (assembler && word == "-MD") {
       dependencies = true;
       if (++i == words.size() || words[i].empty() || words[i].front() == '-')
@@ -614,7 +679,8 @@ static bool ParseCompiler(std::string_view cmd,
     }
   }
   if (action) {
-    if (!compile || assembler || source.empty() || output == "-")
+    if ((assembler ? output.empty() : !compile) || source.empty() ||
+        output == "-")
       return false;
     action->source = std::string(source);
     action->output = output.empty()
@@ -628,7 +694,7 @@ static bool ParseCompiler(std::string_view cmd,
     // alone. Only add flags for a literal, single C/C++ translation unit.
     const auto ext = GetExt(source);
     action->infer_dependencies =
-        compiler == 0 && !dependencies && depfile.empty() &&
+        compiler == 0 && !assembler && !dependencies && depfile.empty() &&
         (ext == ".c" || ext == ".C" || ext == ".cc" || ext == ".cpp" ||
          ext == ".cxx") &&
         std::none_of(words.begin() + 1, words.end(), [](std::string_view arg) {
@@ -1467,6 +1533,13 @@ class NinjaGenerator {
       }
     for (auto const& [symbol, depnode] : nodes) {
       PopulateNinjaNode(*depnode);
+      // A missing VPATH goal can resolve to a declared generator. Keep the
+      // requested name usable as a Ninja goal without creating a second file.
+      if (!(symbol == depnode->output) && !ev_->vpaths().empty() &&
+          std::find(depnode->implicit_outputs.begin(),
+                    depnode->implicit_outputs.end(),
+                    symbol) == depnode->implicit_outputs.end())
+        provider_goals_.emplace_back(symbol, depnode->output);
     }
     if (mixed_slot)
       FinalizeMixedSelection(*mixed_slot);
@@ -2774,6 +2847,42 @@ class NinjaGenerator {
     return !files.empty() && Flags::MatchesFile(path, files);
   }
 
+  // Ninja propagates failure through order-only edges. Under -k a .WAIT
+  // edge needs completion, while ordinary consumers still require success.
+  // Retain failures until the consuming recipes check their inputs. As with
+  // intermediate ownership, PPID scopes the record to this Ninja process.
+  std::string WaitFailure(const DepNode& node) const {
+    return EscapeNinja(ShellQuote(GetFilename(".kati-wait-failed-") +
+                                  GraphDigest(node.output.str()))) +
+           ".$$PPID";
+  }
+
+  std::string WaitChecks(const DepNode& node) const {
+    if (!g_flags.keep_going || node.wait_barrier)
+      return {};
+    std::string checks;
+    std::vector<const DepNode*> pending{&node};
+    std::unordered_set<const DepNode*> seen;
+    while (!pending.empty()) {
+      auto* current = pending.back();
+      pending.pop_back();
+      for (const auto* edges : {&current->deps, &current->order_onlys})
+        for (const auto& edge : *edges) {
+          const auto* dep = edge.second;
+          if (!dep->defer_wait_failure || !seen.insert(dep).second)
+            continue;
+          if (dep->cmds.empty()) {
+            pending.push_back(dep);
+          } else {
+            if (!checks.empty())
+              checks += " && ";
+            checks += "test ! -f " + WaitFailure(*dep);
+          }
+        }
+    }
+    return checks;
+  }
+
   static bool ForceInput(const DepNode* node) {
     return !g_flags.what_if_files.empty() &&
            std::any_of(node->deps.begin(), node->deps.end(),
@@ -2901,6 +3010,26 @@ class NinjaGenerator {
           << node->loc.lineno << "\n";
     }
     std::string required_success;
+    auto checks = WaitChecks(*node);
+    std::string wait_begin, wait_end;
+    if (!commands.empty() && node->defer_wait_failure) {
+      const auto failure = WaitFailure(*node);
+      wait_begin = "rm -f " + failure + " || exit 1; ";
+      if (!checks.empty())
+        wait_begin += checks + " && ";
+      wait_begin += "( ";
+      wait_end =
+          " ) || { echo " +
+          EscapeNinja(ShellQuote("Failed prerequisite " + node->output.str())) +
+          " >&2; : > " + failure + "; }";
+    } else if (!checks.empty() && !node->defer_wait_failure) {
+      if (commands.empty()) {
+        rule_name = "kati_wait_check_" + GraphDigest(node->output.str());
+        out << "rule " << rule_name << "\n command = " << checks << "\n";
+      } else {
+        wait_begin = checks + " || exit 1; ";
+      }
+    }
     if (!commands.empty()) {
       bool compiler = false;
       bool independent = true;
@@ -2917,6 +3046,13 @@ class NinjaGenerator {
                          command.shellflag == "-c";
         }
         independent &= compiler;
+        if (!compiler && (HasSuffix(node->output.str(), ".a") ||
+                          HasSuffix(node->output.str(), ".o")))
+          independent = std::all_of(
+              commands.begin(), commands.end(), [&](const Command& command) {
+                return command.runtime_sidecar.empty() &&
+                       StageIndependent(command, node->output.str());
+              });
       } else {
         independent = false;
       }
@@ -3100,15 +3236,26 @@ class NinjaGenerator {
             !node->deps.empty() &&
             (base == "aclocal.m4" || base == "configure" ||
              base == "Makefile.in" || base == "config.h.in" ||
-             base == "config.in" ||
+             base == "config.in" || base == "config_h.in" ||
+             base == "config.hin" ||
              (base == "config.status" &&
               Basename(node->deps.front().first.str()) == "configure") ||
              (base == "Makefile" &&
               Basename(node->deps.front().first.str()) == "Makefile.in") ||
              (HasSuffix(base, ".h") &&
               HasSuffix(node->deps.front().first.str(), ".gperf")));
+        // A pattern with no inputs can supply a missing file, including
+        // when a distinct .WAIT declaration matches the same target. On
+        // first use an existing leaf already satisfies that rule. Keep the
+        // recipe edge so deleting the leaf or changing its recipe still
+        // triggers a build. Compiler depfiles retain their own checks.
+        const bool implicit_leaf =
+            node->output_pattern.IsValid() && node->deps.empty() &&
+            node->order_onlys.empty() && node->validations.empty() &&
+            node->DoubleColon().inputs.empty() && !node->grouped &&
+            node->implicit_outputs.empty() && !compiler;
         bool adopt = g_flags.adopt_current || directory_output ||
-                     vpath_output || distributed;
+                     vpath_output || distributed || implicit_leaf;
         // -o explicitly trusts this consumer's timestamps with that input
         // omitted, even on first use. Keep an existing normal receipt in
         // its original format so -o alone cannot force a rebuild. The
@@ -3639,6 +3786,7 @@ class NinjaGenerator {
                        cmd_buf.size() + command_shell.size() +
                        command_shellflag.size() +
                        (has_depfile ? depfile.size() : 0) + 9);
+      rule_key += wait_begin + wait_end;
       rule_key += description;
       rule_key += startup_environment;
       rule_key += '\0';
@@ -3654,7 +3802,7 @@ class NinjaGenerator {
       const bool effective_restat =
           node->is_restat || preserve_link || directory_output ||
           (make_freshness_guard && !node->is_phony && !has_phony_input &&
-           HasSuffix(node->output.str(), ".h")) ||
+           RestatGeneratedInput(node->output.str())) ||
           (((!commands.front().runtime_sidecar.empty() &&
              !commands.front().runtime_freshness_only) ||
             !script_path.empty() || !proof_dependency.empty()) &&
@@ -3717,16 +3865,17 @@ class NinjaGenerator {
             rspfile = "./" + rspfile;
           const std::string source_rspfile = ". " + ShellQuote(rspfile);
           if (helper_recipe && recipe_in_rsp) {
-            out << " command = " << startup_environment << admission_prefix
-                << ninja_binary_ << recipe_helper << ShellQuote(command_shell)
-                << ' ' << ShellQuote(command_shellflag) << ' '
+            out << " command = " << wait_begin << startup_environment
+                << admission_prefix << ninja_binary_ << recipe_helper
+                << ShellQuote(command_shell) << ' '
+                << ShellQuote(command_shellflag) << ' '
                 << ShellQuote(source_rspfile) << EscapeNinja(cleanup_arg)
-                << "\n";
+                << wait_end << "\n";
           } else {
-            out << " command = " << startup_environment
+            out << " command = " << wait_begin << startup_environment
                 << (helper_recipe ? "/bin/sh" : command_shell) << ' '
                 << (helper_recipe ? "-c" : command_shellflag) << ' '
-                << ShellQuote(source_rspfile) << "\n";
+                << ShellQuote(source_rspfile) << wait_end << "\n";
           }
         } else if (compact || helper_recipe ||
                    (command_shell == "/bin/sh" && command_shellflag == "-c")) {
@@ -3734,15 +3883,17 @@ class NinjaGenerator {
           // A second identical shell adds a process launch to every recipe.
           // cmd_buf is already escaped for Ninja; let its shell parse the
           // complete recipe once, including assignments and nested shells.
-          out << " command = " << startup_environment << cmd_buf << "\n";
+          out << " command = " << wait_begin << startup_environment << cmd_buf
+              << wait_end << "\n";
         } else {
           // Keep the recipe opaque to the shell that Ninja uses to launch the
           // command. The recipe itself may contain another shell invocation
           // and shell variables assigned earlier in that recipe (for example,
           // r=...; export r; ...). ShellQuote preserves the command until the
           // requested shell parses it.
-          out << " command = " << startup_environment << command_shell << ' '
-              << command_shellflag << ' ' << ShellQuote(cmd_buf) << "\n";
+          out << " command = " << wait_begin << startup_environment
+              << command_shell << ' ' << command_shellflag << ' '
+              << ShellQuote(cmd_buf) << wait_end << "\n";
         }
         if (effective_restat)
           out << " restat = 1\n";
@@ -4755,8 +4906,13 @@ class NinjaGenerator {
     out << ": " << rule_name;
     // Private markers survive deletion of their real directories. Probe
     // the directory on every invocation and let the timestamp guard restat it.
-    if (directory_output || node->precious_peers || node->is_phony ||
-        ForceInput(node) || (g_flags.always_make && rule_name != "phony")) {
+    // A previous group may have removed a file after Ninja planned the
+    // edge. Let the runtime freshness guard sample the post-barrier tree.
+    if (((node->after_wait || node->defer_wait_failure) &&
+         !nn.commands.empty()) ||
+        HasPrefix(rule_name, "kati_wait_check_") || directory_output ||
+        node->precious_peers || node->is_phony || ForceInput(node) ||
+        (g_flags.always_make && rule_name != "phony")) {
       out << ' ' << EscapeBuildTarget(EmissionIntern("_kati_always_build_"));
     }
     // Normal phony prerequisites must continue to invalidate their consumers.
@@ -4816,12 +4972,17 @@ class NinjaGenerator {
       has_order_only = true;
       out << " " << EscapeBuildTarget(EmissionIntern(env_snapshot_));
     }
-    if (node->intermediate && !node->precious) {
+    auto check_ownership = [&](Symbol output) {
       if (!has_order_only)
         out << " ||";
       has_order_only = true;
-      out << " " << EscapeNinja(IntermediateCheck(node->output));
-    }
+      out << " " << EscapeNinja(IntermediateCheck(output));
+    };
+    if (node->intermediate && !node->precious)
+      check_ownership(node->output);
+    if (node->intermediate_peers)
+      for (Symbol peer : *node->intermediate_peers)
+        check_ownership(peer);
     if (g_flags.import_gate && rule_name != "phony") {
       if (!has_order_only)
         out << " ||";
@@ -5314,6 +5475,9 @@ class NinjaGenerator {
       for (Symbol source : source_goals_)
         out << "build .kati_source_goal_" << GraphDigest(source.str())
             << ": phony " << EscapeBuildTarget(source) << "\n";
+      for (const auto& [goal, provider] : provider_goals_)
+        out << "build " << EscapeBuildTarget(goal) << ": phony "
+            << EscapeBuildTarget(provider) << "\n";
       std::string default_targets;
       if (g_flags.targets.empty() || g_flags.gen_all_targets) {
         CHECK(default_target_);
@@ -5335,6 +5499,10 @@ class NinjaGenerator {
         if (node->intermediate && !node->precious &&
             seen_intermediates.insert(node->output).second)
           intermediate_outputs.push_back(node->output);
+        if (node->intermediate_peers)
+          for (Symbol peer : *node->intermediate_peers)
+            if (seen_intermediates.insert(peer).second)
+              intermediate_outputs.push_back(peer);
       }
       if (!intermediate_outputs.empty()) {
         // Sample ownership at build time, including standalone graph reuse.
@@ -5930,6 +6098,7 @@ class NinjaGenerator {
   std::mutex mu_;
   const DepNode* default_target_;
   std::vector<Symbol> source_goals_;
+  std::vector<std::pair<Symbol, Symbol>> provider_goals_;
 };
 
 std::string GetNinjaFilename() {

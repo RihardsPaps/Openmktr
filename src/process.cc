@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Honor target-local search paths and return Make-compatible launch errors.
 // Advertise a lazily created FIFO to GNU submakes at process launch.
 // Synthesize missing PWD only in the direct child's environment.
 // Launch literal compiler recipes, including quoted depfile paths, directly.
@@ -70,6 +71,7 @@ namespace {
 
 struct LiteralCommand {
   std::string storage;
+  bool missing_program = false;
   std::string corrected_pwd;
   std::string oldpwd;
   const char* directory = nullptr;
@@ -154,12 +156,14 @@ bool LiteralArguments(std::string_view cmd,
   // assignment like VAR=/path. Keep bare names on an explicit allowlist
   // to avoid dispatching builtins or reserved words.
   const bool explicit_path = program.find('/') < program.find('=');
+  if (!explicit_path && program.find('=') != program.npos)
+    return false;
   if (!explicit_path && program != "cmake" && program != "mkdir" &&
       program != "rmdir" && program != "touch" && program != "cp" &&
       program != "mv" && program != "ln" && program != "rm" &&
       program != "cat" && program != "find" && program != "getconf" &&
       program != "ls" && program != "uname" && program != "ar" &&
-      program != "pkg-config" &&
+      program != "pkg-config" && !HasSuffix(program, ".sh") &&
       !IsCompilerDriverName(UnversionedToolName(program)))
     return false;
   if (!recursive) {
@@ -228,10 +232,24 @@ bool LiteralArguments(std::string_view cmd,
     // posix_spawnp searches the parent's PATH, not the supplied envp.
     // Leave a replaced/unset PATH or shell-specific search syntax to sh.
     const char* search = getenv("PATH");
-    if (!path || !*path ||
-        (!explicit_path &&
-         (!search || strcmp(path, search) || strchr(path, '%'))))
+    if (!path || !*path || (!explicit_path && strchr(path, '%')))
       return false;
+    if (!explicit_path && (!search || strcmp(path, search))) {
+      // Never spawn through the parent's PATH for a target-local override.
+      // Let the shell handle executable files, permission errors and scripts.
+      std::string_view rest(path);
+      for (;;) {
+        auto end = rest.find(':');
+        auto dir = rest.substr(0, end);
+        const auto file = ConcatDir(dir, program);
+        if (!access(file.c_str(), F_OK) || errno != ENOENT)
+          return false;
+        if (end == rest.npos)
+          break;
+        rest.remove_prefix(end + 1);
+      }
+      result->missing_program = true;
+    }
   }
   char cwd[PATH_MAX];
   if (!getcwd(cwd, sizeof(cwd)) || (!directory.empty() && directory != cwd))
@@ -631,11 +649,19 @@ int RunCommandImpl(const std::string& shell,
       literal.environment.empty() ? environment : literal.environment.data();
   if (utility &&
       (!literal.directory || AddChildDirectory(&action, literal.directory)) &&
-      posix_spawnp(&pid, launch[0], &action, &attr, launch, launch_env) == 0) {
+      (err = literal.missing_program
+                 ? ENOENT
+                 : posix_spawnp(&pid, launch[0], &action, &attr, launch,
+                                launch_env)) == 0) {
     RecordStatCounter("process_direct_utilities");
   } else {
     // If the utility couldn't be launched, preserve shell diagnostics,
     // 126/127 status and interpreter fallback for scripts without a shebang.
+    if (utility && err == ENOENT && !fallback && !discard_stderr &&
+        redirect_stderr == RedirectStderr::NONE && !literal.directory) {
+      fprintf(stderr, "omktr: %s: %s\n", launch[0], strerror(err));
+      return 127 << 8;
+    }
     if (utility) {
       launch = const_cast<char**>(argv);
       launch_env = environment;

@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Handle missing required includes, remake outcomes and fatal diagnostics.
+// Keep Make inputs literal and retain precise timestamps across rebuilds.
 // Classify include remakes per root and honor implicit compile commands.
 // Commit compiler evidence only for successful Ninja recipes.
 // Fall back to a serial build when the shared jobserver cannot start.
@@ -585,12 +587,18 @@ int HandleNewerInputs(int argc,
     for (int i = 3; i < argc; i += 2) {
       std::string_view flags(argv[i]);
       if (flags.size() != 2 ||
-          (flags[0] != 'f' && flags[0] != 'l' && flags[0] != 'p') ||
+          (flags[0] != 'f' && flags[0] != 'l' && flags[0] != 'p' &&
+           flags[0] != 'g') ||
           (flags[1] != '0' && flags[1] != '1'))
         return 2;
     }
   }
   FileStamp output = LiveStamp(argv[2]);
+  int first_input = 3;
+  while (typed && first_input < argc && argv[first_input][0] == 'g') {
+    output = std::min(output, LiveStamp(argv[first_input + 1]));
+    first_input += 2;
+  }
   if (low_resolution_output)
     output = output.LowResolution();
   std::unordered_set<std::string_view> legacy_low_inputs;
@@ -605,7 +613,7 @@ int HandleNewerInputs(int argc,
   }
 
   bool first = true;
-  for (int i = 3; i < separator; i += typed ? 2 : 1) {
+  for (int i = first_input; i < separator; i += typed ? 2 : 1) {
     const char* name = argv[i + (typed ? 1 : 0)];
     FileStamp input = LiveStamp(
         name, typed ? argv[i][1] == '1' : legacy_low_inputs.count(name));
@@ -838,14 +846,14 @@ extern "C" const char* __asan_default_options() {
   return "detect_leaks=0:allow_user_segv_handler=1";
 }
 
-static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
-                                  std::vector<Stmt*>* stmts) {
+static void ReadBootstrapMakefile(std::vector<Stmt*>* stmts) {
   std::string bootstrap;
   if (!g_flags.no_builtin_variables)
     // Defaults are recursive so that later tool and flag assignments apply.
     // Environment variables, including explicitly empty ones, take precedence.
     bootstrap =
-        ("CC?=cc\n"
+        (".LIBPATTERNS?=lib%.so lib%.a\n"
+         "CC?=cc\n"
          "CXX?=c++\n"
          "OBJC?=cc\n"
          "AR?=ar\n"
@@ -935,32 +943,14 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
         "\t$(COMPILE.cpp) $(OUTPUT_OPTION) $<\n"
         ".C.o:\n"
         "\t$(COMPILE.C) $(OUTPUT_OPTION) $<\n"
+        ".S.o:\n"
+        "\t$(COMPILE.S) $(OUTPUT_OPTION) $<\n"
         ".f.o:\n"
         "\t$(COMPILE.f) $(OUTPUT_OPTION) $<\n"
         // TODO: Add more builtin rules.
     );
   }
-  // Quoted "${MAKE}" must name one executable. UpdateMakeFlags propagates
-  // options and overrides separately after evaluating argv assignments.
-  bootstrap += StringPrintf("MAKE = %s\n", g_flags.executable_path.c_str());
-
-  // GNU make normalizes leading "./" in command-line goals when exposing
-  // them through MAKECMDGOALS.
-  std::string goals;
-  for (Symbol target : targets) {
-    if (!goals.empty())
-      goals += ' ';
-    goals += target.str();
-  }
-  bootstrap += "MAKECMDGOALS?=" + goals + "\n";
   bootstrap += StringPrintf("MAKELEVEL:=%d\n", g_flags.make_level);
-
-  char cwd[PATH_MAX];
-  if (!getcwd(cwd, PATH_MAX)) {
-    fprintf(stderr, "getcwd failed\n");
-    CHECK(false);
-  }
-  bootstrap += StringPrintf("CURDIR:=%s\n", cwd);
   Parse(Intern(bootstrap).str(), Loc("*bootstrap*", 0), stmts);
 }
 
@@ -1066,6 +1056,14 @@ static void UpdateMakeFlags(Evaluator* ev,
           makeflags_value += " " + token;
     }
     break;
+  }
+
+  for (auto option : WordScanner(makeflags_value)) {
+    if (option == "--no-builtin-rules" || option == "--no-builtin-variables" ||
+        (HasPrefix(option, "-") && !HasPrefix(option, "--") &&
+         option.find_first_not_of("-bBdeiknprRsStw") == option.npos &&
+         option.find_first_of("rR") != option.npos))
+      g_flags.no_builtin_rules = true;
   }
 
   // Normalize the inherited modes once, preserving the order of any
@@ -1460,7 +1458,7 @@ static int Run(char** argv,
     targets.push_back(Intern(GoalPath(goal)));
   std::vector<std::string_view>().swap(goals);
   std::vector<Stmt*> bootstrap_asts;
-  ReadBootstrapMakefile(targets, &bootstrap_asts);
+  ReadBootstrapMakefile(&bootstrap_asts);
   if (Evaluator ev; ev.Start()) {
     for (const char* name : {"MAKEFILE_LIST", ".DEFAULT_GOAL"})
       Intern(name).SetGlobalVar(
@@ -1481,16 +1479,8 @@ static int Run(char** argv,
           name == "KATI_RUNTIME_CONTEXT_FD" || name == "KATI_NINJA_GOALS" ||
           name == "KATI_NINJA_DEFAULT_GOALS")
         continue;
-      const bool internal_make_variable =
-          name == "MAKEFLAGS" || name == "MAKEOVERRIDES" ||
-          name == "MAKELEVEL" || name == "MFLAGS" || name == "SHELL" ||
-          name == "CURDIR" || name == "MAKECMDGOALS" || name == "MAKEFILE_LIST";
       CHECK(equal_pos != std::string_view::npos);
-      SetVar(name, entry.substr(equal_pos + 1),
-             g_flags.environment_overrides && !internal_make_variable
-                 ? VarOrigin::ENVIRONMENT_OVERRIDE
-                 : VarOrigin::ENVIRONMENT,
-             Loc());
+      SetVar(name, entry.substr(equal_pos + 1), VarOrigin::ENVIRONMENT, Loc());
       if (name == "VPATH")
         ev.SetVpath("%", *p + equal_pos + 1);
     }
@@ -1503,6 +1493,21 @@ static int Run(char** argv,
 
       for (Stmt* stmt : bootstrap_asts)
         stmt->Eval(&ev);
+      // Parsing process strings as Make syntax consumes '#' and '$'.
+      const Loc loc("*bootstrap*", 0);
+      SetVar("MAKE", g_flags.executable_path, VarOrigin::DEFAULT, loc);
+      std::string goals;
+      for (Symbol target : targets) {
+        if (!goals.empty())
+          goals += ' ';
+        goals += target.str();
+      }
+      SetVar("MAKECMDGOALS", goals, VarOrigin::DEFAULT, loc);
+      char cwd[PATH_MAX];
+      if (!getcwd(cwd, sizeof(cwd)))
+        PERROR("getcwd");
+      Intern("CURDIR").SetGlobalVar(
+          new SimpleVar(cwd, VarOrigin::DEFAULT, nullptr, loc));
     }
 
     std::string command_line_overrides;
@@ -1516,7 +1521,7 @@ static int Run(char** argv,
       for (std::string_view l : g_flags.cl_vars) {
         ParseArgvAssignment(l)->Eval(&ev);
         const auto lhs = CommandLineVariableName(l);
-        if (!lhs.empty()) {
+        if (!lhs.empty() && lhs != "MAKEFLAGS") {
           Symbol name = Intern(lhs);
           if (!seen.exists(name)) {
             seen.insert(name);
@@ -1583,6 +1588,7 @@ static int Run(char** argv,
       if (include.required)
         unresolved.insert(TrimLeadingCurdir(include.filename));
     }
+    std::unordered_set<std::string_view> skipped_remakes;
     // Report in input order after any generators have had a chance to run.
     auto check_required_inputs = [&] {
       if (unresolved.empty())
@@ -1592,9 +1598,13 @@ static int Run(char** argv,
           ERROR("*** Cannot read required Makefile '%s'.", path);
       for (const auto& include : ev.missing_includes()) {
         if (include.required &&
-            unresolved.count(TrimLeadingCurdir(include.filename)))
-          ERROR_LOC(include.loc, "*** Cannot read required include '%s'.",
-                    include.filename.c_str());
+            unresolved.count(TrimLeadingCurdir(include.filename))) {
+          fprintf(stderr, "%s:%d: %s: %s\n", LOCF(include.loc),
+                  include.filename.c_str(), strerror(include.error));
+          if (skipped_remakes.count(TrimLeadingCurdir(include.filename)))
+            throw BuildExit{g_flags.generate_ninja ? 1 : 2};
+          ERROR("*** No rule to make target '%s'.", include.filename.c_str());
+        }
       }
     };
     if (g_flags.list_targets) {
@@ -1632,19 +1642,13 @@ static int Run(char** argv,
     {
       std::vector<Symbol> include_targets;
 
-      auto is_phony_makefile = [&](std::string_view filename) {
-        filename = TrimLeadingCurdir(filename);
-        const Symbol phony = Intern(".PHONY");
-        for (const Rule* rule : ev.rules()) {
-          if (std::find(rule->outputs.begin(), rule->outputs.end(), phony) !=
-              rule->outputs.end()) {
-            for (Symbol input : rule->inputs)
-              if (TrimLeadingCurdir(input.str()) == filename)
-                return true;
-          }
-        }
-        return false;
-      };
+      std::unordered_set<std::string_view> phony_inputs;
+      for (const Rule* rule : ev.rules()) {
+        if (std::find(rule->outputs.begin(), rule->outputs.end(),
+                      Intern(".PHONY")) != rule->outputs.end())
+          for (Symbol input : rule->inputs)
+            phony_inputs.insert(TrimLeadingCurdir(input.str()));
+      }
       // Only explicit rules can remake a named makefile. Never use .DEFAULT
       // or a catch-all pattern. Scan once even with multiple -f arguments.
       std::unordered_map<std::string_view, bool> named;
@@ -1658,14 +1662,15 @@ static int Run(char** argv,
         if (empty && rule->cmds.empty()) {
           if (!unresolved.empty()) {
             for (Symbol output : rule->outputs)
-              unresolved.erase(TrimLeadingCurdir(output.str()));
+              if (!phony_inputs.count(TrimLeadingCurdir(output.str())))
+                unresolved.erase(TrimLeadingCurdir(output.str()));
           }
           continue;
         }
         for (Symbol output : rule->outputs) {
           const auto name = TrimLeadingCurdir(output.str());
           if (empty && rule->is_double_colon) {
-            unresolved.erase(name);
+            skipped_remakes.insert(name);
             unconditional_outputs.insert(name);
           } else if (auto it = named.find(name); it != named.end()) {
             it->second = true;
@@ -1684,6 +1689,8 @@ static int Run(char** argv,
       }
 
       for (const auto& include : ev.missing_includes()) {
+        if (phony_inputs.count(TrimLeadingCurdir(include.filename)))
+          skipped_remakes.insert(TrimLeadingCurdir(include.filename));
         if (has_unconditional_double_colon(include.filename))
           continue;
         include_targets.push_back(Intern(include.filename));
@@ -1699,6 +1706,11 @@ static int Run(char** argv,
         }
       }
 
+      if (g_flags.makefiles.empty() &&
+          (!g_flags.eval_options.empty() || getenv("MAKEFILES"))) {
+        for (const char* name : {"GNUmakefile", "makefile", "Makefile"})
+          include_targets.push_back(Intern(name));
+      }
       if (include_targets.empty())
         goto includes_done;
 
@@ -1737,9 +1749,11 @@ static int Run(char** argv,
       std::vector<NamedDepNode> include_remake_nodes;
       std::vector<NamedDepNode> deferred_include_nodes;
       for (const auto& include : include_nodes) {
-        if (!include.second->has_rule)
+        // A phony makefile cannot supply a restart. Leave a missing
+        // required input unresolved, and skip optional ones entirely.
+        if (!include.second->has_rule ||
+            phony_inputs.count(TrimLeadingCurdir(include.first.str())))
           continue;
-        // Phony includes and empty declarations need not leave a file.
         if (!unresolved.empty())
           unresolved.erase(TrimLeadingCurdir(include.first.str()));
         // The next invocation must remake includes before it can establish
@@ -1815,6 +1829,20 @@ static int Run(char** argv,
         if (result.failed && !GetBuildSignal() && !result.failed_roots.empty())
           result.failed = std::any_of(result.failed_roots.begin(),
                                       result.failed_roots.end(), required);
+        for (const auto& root : batch) {
+          auto target = root.first;
+          if (std::find(result.failed_roots.begin(), result.failed_roots.end(),
+                        target) == result.failed_roots.end()) {
+            if (!g_flags.is_dry_run && !g_flags.is_question)
+              ev.MarkRemade(target);
+          } else if (required(target) &&
+                     (keep || !(target == root.second->output))) {
+            for (const auto& inc : ev.missing_includes())
+              if (inc.required && target.str() == inc.filename)
+                fprintf(stderr, "%s:%d: Failed to remake makefile '%s'.\n",
+                        LOCF(inc.loc), target.c_str());
+          }
+        }
         if (!result.failed && (g_flags.explain || g_flags.is_dry_run)) {
           for (const auto& [pending, root] : result.pending_roots) {
             const auto& inputs = root->deps;
@@ -1850,9 +1878,9 @@ static int Run(char** argv,
       };
 
       if (!include_remake_nodes.empty()) {
-        std::vector<double> include_timestamps;
+        std::vector<FileStamp> include_timestamps;
         for (const auto& include : include_remake_nodes)
-          include_timestamps.push_back(GetTimestamp(include.first.str()));
+          include_timestamps.push_back(FileStamp::Read(include.first.str()));
         ExecResult include_result{};
         {
           ScopedFrame frame(ev.Enter(FrameType::PHASE,
@@ -1896,8 +1924,7 @@ static int Run(char** argv,
         bool includes_changed = false;
         for (size_t i = 0; i < include_remake_nodes.size(); ++i) {
           const auto& name = include_remake_nodes[i].first.str();
-          if (GetTimestamp(name) != include_timestamps[i] &&
-              !is_phony_makefile(name)) {
+          if (FileStamp::Read(name) != include_timestamps[i]) {
             includes_changed = true;
             break;
           }
@@ -2735,9 +2762,9 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       if (recursive_recipe && recursion.held())
         unsetenv("KATI_NINJA_RECURSION_STATE");
       const int load_slot = AcquireNinjaLoadSlot();
-      unsetenv("OMKTR_CURRENT_ARCHIVE");
-      std::string recipe_state, header_identity;
-      struct stat header_before{};
+      unsetenv("OMKTR_CURRENT_TOOL_OUTPUT");
+      std::string recipe_state, input_identity;
+      struct stat input_before{};
       if (argc == 7) {
         if (getenv("OMKTR_REQUIRE_RECIPE_AUTHORITY") &&
             (!getenv("OMKTR_RECIPE_AUTHORITY_PATH") ||
@@ -2769,7 +2796,7 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
           if (!manifest && !low &&
               strcmp(argv[7], "--internal-low-resolution-up-to-date"))
             ERROR("invalid recipe timestamp check");
-          // A generated header may call a script that reads staging
+          // A generated input may call a script that reads staging
           // variables. Run it when the environment changes. If it rewrites
           // identical bytes, preserve the timestamp for its consumers.
           auto staged = [](const std::string& state) {
@@ -2777,23 +2804,24 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
                    state.find("export PREFIX=") != state.npos ||
                    state.find("export prefix=") != state.npos;
           };
-          const bool check_header =
-              changed && recorded && HasSuffix(argv[5], ".h") &&
+          const bool check_input =
+              changed && recorded && RestatGeneratedInput(argv[5]) &&
               (staged(previous) || staged(recipe_state) ||
                strstr(argv[4], "--internal-evaluate-recipe"));
-          const bool check_archive =
-              changed && recorded && HasSuffix(argv[5], ".a") &&
+          const bool check_tool =
+              changed && recorded &&
+              (HasSuffix(argv[5], ".a") || HasSuffix(argv[5], ".o")) &&
               strstr(argv[4], "--internal-evaluate-recipe");
           const bool current =
-              (!changed || check_header || check_archive) &&
+              (!changed || check_input || check_tool) &&
               !(manifest
                     ? HandleLowResolutionManifestCurrent(guard_argc, argv + 6)
                     : HandleLowResolutionUpToDate(guard_argc, argv + 6, low));
-          if (current && check_archive)
-            setenv("OMKTR_CURRENT_ARCHIVE", owner.c_str(), 1);
-          if (current && check_header && !lstat(argv[5], &header_before) &&
-              S_ISREG(header_before.st_mode) && header_before.st_nlink == 1)
-            header_identity = GetFileContentIdentity(argv[5]);
+          if (current && check_tool)
+            setenv("OMKTR_CURRENT_TOOL_OUTPUT", owner.c_str(), 1);
+          if (current && check_input && !lstat(argv[5], &input_before) &&
+              S_ISREG(input_before.st_mode) && input_before.st_nlink == 1)
+            input_identity = GetFileContentIdentity(argv[5]);
           if (!changed && current) {
             unlink((owner + ".reads-pending").c_str());
             if (!recorded)
@@ -2835,18 +2863,18 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       if (GetBuildSignal() != 0)
         return 128 + GetBuildSignal();
       if (argc == 7 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        if (HasPrefix(header_identity, "content:")) {
+        if (HasPrefix(input_identity, "content:")) {
           ScopedFd fd(
               open(argv[5], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
           struct stat after;
           if (fd.get() >= 0 && !fstat(fd.get(), &after) &&
-              header_before.st_dev == after.st_dev &&
-              header_before.st_uid == after.st_uid &&
-              header_before.st_gid == after.st_gid && after.st_nlink == 1 &&
-              header_before.st_mode == after.st_mode &&
-              header_before.st_size == after.st_size &&
-              FileContentIdentityMatches(argv[5], header_identity)) {
-            const timespec times[] = {{0, UTIME_OMIT}, header_before.st_mtim};
+              input_before.st_dev == after.st_dev &&
+              input_before.st_uid == after.st_uid &&
+              input_before.st_gid == after.st_gid && after.st_nlink == 1 &&
+              input_before.st_mode == after.st_mode &&
+              input_before.st_size == after.st_size &&
+              FileContentIdentityMatches(argv[5], input_identity)) {
+            const timespec times[] = {{0, UTIME_OMIT}, input_before.st_mtim};
             // An unsupported timestamp restore merely costs a rebuild.
             futimens(fd.get(), times);
           }
@@ -3035,7 +3063,18 @@ static int RunMain(int argc,
   } catch (const BuildExit& e) {
     return e.status;
   } catch (const std::exception& e) {
-    fprintf(stderr, "%s\n", e.what());
+    std::string message(e.what());
+    if (message.find("*** ") != std::string::npos && !g_flags.generate_ninja &&
+        !g_flags.color_warnings) {
+      if (HasPrefix(message, "*** "))
+        message.insert(0, "omktr: ");
+      if (!HasSuffix(message, "  Stop.")) {
+        if (!HasSuffix(message, "."))
+          message += ".";
+        message += "  Stop.";
+      }
+    }
+    fprintf(stderr, "%s\n", message.c_str());
     return g_flags.is_question && !g_flags.explain && !g_flags.list_targets ? 2
                                                                             : 1;
   }

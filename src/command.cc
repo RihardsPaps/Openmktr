@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use group timestamps and archive names, and reuse literal staged recipes.
 // Check archive tools on the effective PATH before reusing staging results.
 // Skip ordinary recipe expansion in touch mode and retain wrapper exports.
 // Identify explicit recursive recipe references before expansion.
@@ -923,7 +924,8 @@ RuntimeRecipeReadCapture::RuntimeRecipeReadCapture(const Command& command,
     ERROR("cannot read bootstrap runtime input manifest");
   std::string version, output, context_path;
   if (!ConsumeGraphString(&input_record, &version) ||
-      (version != "runtime-inputs-v1" && version != "runtime-inputs-v2") ||
+      (version != "runtime-inputs-v1" && version != "runtime-inputs-v2" &&
+       version != "runtime-inputs-v3") ||
       !ConsumeGraphString(&input_record, &output) || output != fields[1] ||
       !ConsumeGraphString(&input_record, &context_path))
     ERROR("invalid bootstrap runtime input manifest");
@@ -1701,7 +1703,11 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   std::string runtime_input_data;
   const bool first_mentions =
       node.first_mentions && (reads_auto("^") || reads_auto("?"));
-  AppendGraphString(first_mentions ? "runtime-inputs-v2" : "runtime-inputs-v1",
+  const bool extended =
+      node.default_recipe || node.grouped || !g_flags.old_files.empty();
+  AppendGraphString(extended         ? "runtime-inputs-v3"
+                    : first_mentions ? "runtime-inputs-v2"
+                                     : "runtime-inputs-v1",
                     &runtime_input_data);
   AppendGraphString(node.output.str(), &runtime_input_data);
   const size_t context_offset = runtime_input_data.size();
@@ -1712,13 +1718,27 @@ static bool ConstructRuntimeRecipe(const DepNode& node,
   AppendGraphString(phony_inputs, &runtime_input_data);
   AppendGraphString(logical_inputs, &runtime_input_data);
   AppendGraphString(resolutions, &runtime_input_data);
-  if (first_mentions) {
+  if (extended || first_mentions) {
     std::string names;
-    for (Symbol name : *node.first_mentions)
-      AppendGraphString(name.str(), &names);
+    if (first_mentions)
+      for (Symbol name : *node.first_mentions)
+        AppendGraphString(name.str(), &names);
     AppendGraphString(names, &runtime_input_data);
     AppendGraphString(names, &structural);
     AppendGraphString(names, &identity);
+  }
+  if (extended) {
+    std::string peers, ignored;
+    if (node.grouped)
+      for (Symbol name : node.implicit_outputs)
+        AppendGraphString(name.str(), &peers);
+    for (const auto& path : g_flags.old_files)
+      AppendGraphString(path, &ignored);
+    for (auto* record : {&runtime_input_data, &structural, &identity}) {
+      AppendGraphString(peers, record);
+      AppendGraphString(ignored, record);
+      AppendGraphString(node.default_recipe ? "1" : "0", record);
+    }
   }
   // A full-context plan has no previous execution's read proof to supply
   // automatic-variable identity. Retain the exact ordered lists and runtime
@@ -2360,7 +2380,8 @@ bool MakeRuntimeRecipe(const DepNode& node,
   const char* refusal = nullptr;
   if (g_flags.always_make || !g_flags.what_if_files.empty())
     refusal = "forced_inputs";
-  else if (node.first_mentions || !node.DoubleColon().inputs.empty() ||
+  else if (node.grouped || node.default_recipe || !g_flags.old_files.empty() ||
+           node.first_mentions || !node.DoubleColon().inputs.empty() ||
            node.runtime_inputs)
     refusal = "groups";
   else if (snapshot.evaluator == ev &&
@@ -3391,28 +3412,39 @@ static bool IsSimpleCompileRecipe(const Command& command) {
   return compile;
 }
 
-// Deferred archive lists can contain wildcard reads. Expand them in the
-// usual post-prerequisite context before comparing commands. Only literal
-// archive tools qualify. A wrapper or a different member list must run.
-static std::string ArchiveRecipe(const std::vector<Command>& commands) {
+// Expand deferred commands before comparing them. Receipt reuse requires
+// a current output and identical tools, flags, environment and member lists.
+// Never elide a wrapper that may read staging variables.
+static std::string ToolRecipe(const std::vector<Command>& commands,
+                              const std::string& output) {
   std::string key;
-  bool archive = false;
+  bool archive = false, compile = false;
   for (const auto& command : commands) {
-    auto line = TrimSpace(command.cmd);
-    if (command.ignore_error || command.shell != "/bin/sh" ||
-        command.shellflag != "-c" ||
-        line.find_first_not_of(
-            "abcdefghijklmnopqrstuvwxyz"
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+- \t") != line.npos)
+    auto line = StripBuildProgress(TrimSpace(command.cmd), output);
+    auto tool = line.substr(0, line.find_first_of(" \t"));
+    if ((command.ignore_error && !(compile && tool == "strip")) ||
+        command.shell != "/bin/sh" || command.shellflag != "-c")
       return {};
-    if (HasPrefix(line, "ar ") || HasPrefix(line, "llvm-ar "))
-      archive = true;
-    else if (!HasPrefix(line, "rm -f ") && !HasPrefix(line, "ranlib ") &&
-             !HasPrefix(line, "llvm-ranlib "))
+    if (!UsesSystemTool(command, tool))
       return {};
-    if (!UsesSystemTool(command, line.substr(0, line.find_first_of(" \t"))))
-      return {};
-    AppendGraphString(line, &key);
+    CompileAction action;
+    if (HasSuffix(output, ".o") &&
+        ParseCompileAction(std::string(line), &action) &&
+        action.staging_independent && action.Produces(output)) {
+      compile = true;
+    } else {
+      if (line.find_first_not_of(
+              "abcdefghijklmnopqrstuvwxyz"
+              "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+- \t") != line.npos)
+        return {};
+      if (tool == "ar" || tool == "llvm-ar")
+        archive = true;
+      else if (!HasPrefix(line, "rm -f ") && tool != "ranlib" &&
+               tool != "llvm-ranlib" && !(compile && tool == "strip"))
+        return {};
+    }
+    AppendGraphString(command.cmd, &key);
+    AppendGraphString(command.ignore_error ? "-" : "", &key);
     for (const auto& value : command.environment) {
       if (!HasPrefix(value, "PREFIX=") && !HasPrefix(value, "DESTDIR=") &&
           !HasPrefix(value, "prefix=") && !HasPrefix(value, "MAKEFLAGS=") &&
@@ -3422,10 +3454,10 @@ static std::string ArchiveRecipe(const std::vector<Command>& commands) {
     for (const auto& name : command.unset_environment)
       AppendGraphString(name, &key);
   }
-  if (!archive)
+  if (HasSuffix(output, ".a") ? !archive : !compile)
     return {};
   AppendGraphString(CompilerRecord::SearchPathIdentity(), &key);
-  return "OMKTR_RECIPE1\narchive:" + GraphDigest(key) + "\n";
+  return "OMKTR_RECIPE1\ntool:" + GraphDigest(key) + "\n";
 }
 
 static int ExpandOrRunRuntimeRecipe(const char* path,
@@ -3494,7 +3526,8 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
   };
   const auto inputs_version = take_runtime_input();
   if ((inputs_version != "runtime-inputs-v1" &&
-       inputs_version != "runtime-inputs-v2") ||
+       inputs_version != "runtime-inputs-v2" &&
+       inputs_version != "runtime-inputs-v3") ||
       take_runtime_input() != node.output.str())
     ERROR("runtime input manifest does not match its target");
   std::string runtime_context_path = take_runtime_input();
@@ -3524,9 +3557,21 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
   const std::string runtime_phony_inputs = take_runtime_input();
   const std::string runtime_logical_inputs = take_runtime_input();
   const std::string runtime_resolutions = take_runtime_input();
-  if (inputs_version == "runtime-inputs-v2") {
+  if (inputs_version != "runtime-inputs-v1") {
     node.first_mentions = std::make_unique<std::vector<Symbol>>();
     read_names(node.first_mentions.get());
+    if (node.first_mentions->empty())
+      node.first_mentions.reset();
+  }
+  node.runtime_inputs = std::make_unique<DepNode::RuntimeInputs>();
+  if (inputs_version == "runtime-inputs-v3") {
+    read_names(&node.implicit_outputs);
+    node.grouped = !node.implicit_outputs.empty();
+    std::vector<Symbol> ignored;
+    read_names(&ignored);
+    for (Symbol input : ignored)
+      node.runtime_inputs->old_files.push_back(input.str());
+    node.default_recipe = take_runtime_input() == "1";
   }
   if (!runtime_input_record.empty())
     ERROR("trailing runtime input manifest data");
@@ -3655,7 +3700,6 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
   const std::string structural = take(&data);
   const std::string generation = take(&data);
   const std::string identity = take(&data);
-  node.runtime_inputs = std::make_unique<DepNode::RuntimeInputs>();
   for (const auto& entry :
        {std::make_pair(&node.runtime_inputs->phony, runtime_phony_inputs),
         std::make_pair(&node.runtime_inputs->logical,
@@ -3823,15 +3867,16 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
       unlink((owner + ".reads-pending").c_str());
     }
   }
-  std::string archive;
-  if (!owner.empty() && HasSuffix(node.output.str(), ".a") && !node.is_phony &&
-      !node.oneshell && expanded.size() > 1) {
-    archive = ArchiveRecipe(expanded);
-    const char* current = getenv("OMKTR_CURRENT_ARCHIVE");
-    if (!archive.empty() && current && owner == current) {
+  std::string tool_receipt;
+  if (!owner.empty() && !node.is_phony && !node.oneshell &&
+      ((HasSuffix(node.output.str(), ".a") && expanded.size() > 1) ||
+       HasSuffix(node.output.str(), ".o"))) {
+    tool_receipt = ToolRecipe(expanded, node.output.str());
+    const char* current = getenv("OMKTR_CURRENT_TOOL_OUTPUT");
+    if (!tool_receipt.empty() && current && owner == current) {
       std::string previous;
-      if (ReadRecipeOutputReceipt(owner + ".archive", 4096, &previous) &&
-          previous == archive + GetFileIdentity(node.output.str()))
+      if (ReadRecipeOutputReceipt(owner + ".tool", 4096, &previous) &&
+          previous == tool_receipt + GetFileIdentity(node.output.str()))
         return 0;
     }
   }
@@ -3851,7 +3896,7 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
   // reservation. Replace this evaluator with a single ordinary shell rather
   // than keeping another process and output pipe alive for the whole recipe.
   const char* reservation = getenv("KATI_JOBSERVER_RESERVED");
-  if (!admission->held() && expanded.size() == 1 &&
+  if (tool_receipt.empty() && !admission->held() && expanded.size() == 1 &&
       !expanded.front().ignore_error &&
       (!getenv("KATI_JOBSERVER_FIFO") ||
        (reservation && std::string_view(reservation) == "1"))) {
@@ -3892,11 +3937,13 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
         -1, &command.environment, &command.unset_environment);
     if (status && !command.ignore_error)
       return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (status)
+      tool_receipt.clear();
   }
-  if (!archive.empty()) {
+  if (!tool_receipt.empty()) {
     const auto output = GetFileIdentity(node.output.str());
     if (output != "missing" && output != "unreadable")
-      WriteNinjaRecipeState(owner + ".archive", archive + output);
+      WriteNinjaRecipeState(owner + ".tool", tool_receipt + output);
   }
   return 0;
 }
@@ -4053,16 +4100,25 @@ static bool IsRecursiveTransportVariable(std::string_view name) {
 // Stage assignments reach the launcher through env.sh. A literal compile
 // or archive operation already includes any expanded path in its arguments.
 // Keep the complete export prefix for wrappers, shell reads and submakes.
-static bool StageIndependent(const Command& command) {
+}  // namespace
+
+bool StageIndependent(const Command& command, const std::string& output) {
   if (command.shell != "/bin/sh" || command.shellflag != "-c")
     return false;
   CompileAction action;
+  const auto line = StripBuildProgress(TrimSpace(command.cmd), output);
+  if (line.size() != TrimSpace(command.cmd).size() &&
+      ParseCompileAction(std::string(line), &action))
+    return action.staging_independent && action.Produces(output) &&
+           UsesSystemTool(command, line.substr(0, line.find_first_of(" \t")));
+  action = {};
   ParseCompileAction(command, &action);
   if (action.driver || action.staging_independent)
     return action.staging_independent;
   // Also cover static archive recipes with a conditional ranlib and
   // simple header generation. Reject substitutions and unknown executables.
-  std::string text(TrimSuffix(TrimSpace(command.cmd), ">/dev/null 2>&1"));
+  std::string text(TrimSuffix(
+      StripBuildProgress(TrimSpace(command.cmd), output), ">/dev/null 2>&1"));
   if (text.find_first_of("$`'\"") != text.npos)
     return false;
   for (char& c : text)
@@ -4093,7 +4149,10 @@ static bool StageIndependent(const Command& command) {
   return true;
 }
 
-static void ExportRecursiveEnvironment(Command* command, Evaluator* ev) {
+namespace {
+static void ExportRecursiveEnvironment(Command* command,
+                                       Evaluator* ev,
+                                       const std::string& output) {
   // General exports were captured once by CommandEvaluator. Add only the
   // live recursive transport and encode the immutable shell prefix here.
   if (IsRecursiveKatiCommand(command->cmd)) {
@@ -4120,7 +4179,7 @@ static void ExportRecursiveEnvironment(Command* command, Evaluator* ev) {
           origin == VarOrigin::COMMAND_LINE &&
           !(scope && scope->count(symbol))) {
         if (!stage_independent)
-          stage_independent = StageIndependent(*command);
+          stage_independent = StageIndependent(*command, output);
         if (*stage_independent)
           continue;
       }
@@ -4218,8 +4277,9 @@ class AutoSuffixFVar : public AutoVar {
 
 void AutoAtVar::Eval(Evaluator*, std::string* s) const {
   const DepNode* n = ce_->current_dep_node();
-  if (n)
-    *s += n->lexical_output.str();
+  if (n) {
+    s->append(n->lexical_output.str(), 0, n->ArchiveOpen());
+  }
 }
 
 static Symbol EffectivePrerequisite(Evaluator* ev,
@@ -4297,6 +4357,8 @@ void AutoLessVar::Eval(Evaluator* ev, std::string* s) const {
   const auto& ai = ce_->actual_inputs();
   if (!ai.empty())
     *s += EffectivePrerequisite(ev, n, ai[0]).str();
+  else if (n->default_recipe)
+    *s += n->lexical_output.str();
 }
 
 static void AppendUniquePrerequisites(CommandEvaluator* ce,
@@ -4356,6 +4418,9 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       def += n->low_resolution ? " --internal-newer-inputs-low-output-v2 "
                                : " --internal-newer-inputs-v2 ";
       def += ShellQuote(n->lexical_output.str());
+      if (n->grouped)
+        for (Symbol peer : n->implicit_outputs)
+          def += " g0 " + ShellQuote(peer.str());
       std::unordered_map<Symbol, char> kinds;
       for (const auto& dependency : n->deps) {
         if (dependency.second->is_phony || ForcedInput(dependency.first))
@@ -4368,6 +4433,9 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
       // carries its logical kind, so a phony or
       // completed fileless rule is not lost to a filesystem-only probe.
       for (Symbol ai : ce_->first_mentions()) {
+        if (!g_flags.old_files.empty() &&
+            Flags::MatchesFile(ai, g_flags.old_files))
+          continue;
         if (seen.insert(ai.str()).second) {
           def += " ";
           auto kind = kinds.find(ai);
@@ -4409,9 +4477,13 @@ void AutoQuestionVar::Eval(Evaluator* ev, std::string* s) const {
     SymbolSet seen;
     // A successful timestamp lookup also answers the existence test.
     // Keep both observations when recording reads for replay.
+    const auto& ignored =
+        n->runtime_inputs ? n->runtime_inputs->old_files : g_flags.old_files;
     const bool probe_once = !g_flags.generate_ninja && !n->runtime_inputs &&
                             !ObservationLog::Active() && !FactCensusEnabled();
     for (Symbol ai : ce_->first_mentions()) {
+      if (!ignored.empty() && Flags::MatchesFile(ai, ignored))
+        continue;
       FileStamp input_age =
           probe_once ? ce_->InputTimestamp(ai) : FileStamp::Missing();
       if (!input_age.exists()) {
@@ -4444,9 +4516,8 @@ void AutoPercentVar::Eval(Evaluator*, std::string* s) const {
   if (!n)
     return;
   const std::string output = n->lexical_output.str();
-  const size_t open = output.find('(');
-  if (open != std::string::npos && output.back() == ')' &&
-      open + 1 < output.size()) {
+  const size_t open = n->ArchiveOpen();
+  if (open != std::string::npos) {
     s->append(output, open + 1, output.size() - open - 2);
   }
 }
@@ -4614,6 +4685,14 @@ void ExpandEnvironment(
 }
 }  // namespace
 
+void Evaluator::ShellEnvironment(std::vector<std::string>* values,
+                                 std::vector<std::string>* unsets) {
+  auto previous = std::move(shell_inputs_);
+  shell_inputs_ = symbols_for_eval_;
+  GetMakeEnvironment(this, false, values, unsets);
+  shell_inputs_ = std::move(previous);
+}
+
 void GetMakeEnvironment(Evaluator* ev,
                         bool export_all,
                         std::vector<std::string>* values,
@@ -4745,7 +4824,11 @@ void CommandEvaluator::EndAutomaticTarget() {
 }
 
 std::vector<Command> CommandEvaluator::Eval(const DepNode& n) {
-  return Eval(n, FileStamp::Read(n.output.str()));
+  auto age = FileStamp::Read(n.output.str());
+  if (n.grouped)
+    for (Symbol peer : n.implicit_outputs)
+      age = std::min(age, FileStamp::Read(peer.str()));
+  return Eval(n, age);
 }
 
 const std::vector<Symbol>& CommandEvaluator::actual_inputs() const {
@@ -4963,7 +5046,7 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
       command.environment = environment;
       command.unset_environment = unsets;
     }
-    ExportRecursiveEnvironment(&command, ev_);
+    ExportRecursiveEnvironment(&command, ev_, n.output.str());
   }
 
   if (!ev_->delayed_output_commands().empty()) {

@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve shell-assignment output and report Make function errors.
+// Match Make argument handling, integer comparisons and indirect exports.
 // Read simple automatic values in the active recipe or expansion scope.
 // Reuse storage across nested calls and borrow immediately consumed text.
 // Transfer validated command output into the replay queue.
@@ -210,9 +212,16 @@ void FilterFunc(const std::vector<Value*>& args,
   uint64_t revision;
   const auto text = args[1]->EvalImmediate(ev, &scratch, &revision);
   std::vector<Pattern> pats;
+  std::deque<std::string> unquoted;
   std::unordered_set<std::string_view> literals;
   const bool large = pat_buf.size() >= 128 && text.size() >= 128;
   for (auto pat : WordScanner(pat_buf)) {
+    if (pat.find("\\%") != pat.npos) {
+      auto& literal = unquoted.emplace_back();
+      const auto wildcard = UnquotePattern(pat, &literal);
+      pats.emplace_back(literal, wildcard);
+      continue;
+    }
     if (pat.size() == pat_buf.size()) {
       if (exclude)
         Pattern(pat).FilterWords(text, s, true);
@@ -254,26 +263,33 @@ void SortFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 }
 
 static int GetNumericValueForFunc(const std::string& buf) {
-  std::string_view s = TrimLeftSpace(buf);
-  char* end;
-  long n = strtol(s.data(), &end, 10);
-  if (n < 0 || n == LONG_MAX || s.data() + s.size() != end) {
+  errno = 0;
+  const auto digits = TrimSpace(buf);
+  if (digits.empty())
     return -1;
-  }
-  return n;
+  char* end;
+  const long position = strtol(digits.data(), &end, 10);
+  if (errno == ERANGE || position < 0 || end != digits.data() + digits.size())
+    return -1;
+  // Every valid position beyond the representable word list is a miss.
+  return position > INT_MAX ? INT_MAX : static_cast<int>(position);
+}
+
+static std::string InvalidNumber(const std::string& value,
+                                 bool overflow = false) {
+  if (value.empty())
+    return "empty value";
+  return "'" + value + "'" + (overflow ? " out of range" : "");
 }
 
 void WordFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   const std::string&& n_str = args[0]->Eval(ev);
   int n = GetNumericValueForFunc(n_str);
-  if (n < 0) {
-    ev->Error(
-        StringPrintf("*** non-numeric first argument to `word' function: '%s'.",
-                     n_str.c_str()));
-  }
-  if (n == 0) {
-    ev->Error("*** first argument to `word' function must be greater than 0.");
-  }
+  if (n < 0)
+    ev->Error("*** invalid first argument to 'word' function: " +
+              InvalidNumber(n_str, errno == ERANGE) + ".");
+  if (!n)
+    ev->Error("*** first argument to 'word' function must be greater than 0.");
 
   std::string scratch;
   uint64_t revision;
@@ -286,24 +302,14 @@ void WordlistFunc(const std::vector<Value*>& args,
                   std::string* s) {
   const std::string&& s_str = args[0]->Eval(ev);
   int si = GetNumericValueForFunc(s_str);
-  if (si < 0) {
-    ev->Error(StringPrintf(
-        "*** non-numeric first argument to `wordlist' function: '%s'.",
-        s_str.c_str()));
-  }
-  if (si == 0) {
-    ev->Error(
-        StringPrintf("*** invalid first argument to `wordlist' function: %s`",
-                     s_str.c_str()));
-  }
-
+  if (si <= 0)
+    ev->Error("*** invalid first argument to 'wordlist' function: " +
+              InvalidNumber(s_str, errno == ERANGE) + ".");
   const std::string&& e_str = args[1]->Eval(ev);
   int ei = GetNumericValueForFunc(e_str);
-  if (ei < 0) {
-    ev->Error(StringPrintf(
-        "*** non-numeric second argument to `wordlist' function: '%s'.",
-        e_str.c_str()));
-  }
+  if (ei < 0)
+    ev->Error("*** invalid second argument to 'wordlist' function: " +
+              InvalidNumber(e_str, errno == ERANGE) + ".");
 
   std::string scratch;
   uint64_t revision;
@@ -716,7 +722,8 @@ void ObserveNativeFind(Evaluator* ev,
 int RunShell(Evaluator* ev,
              CommandResult& cr,
              bool tracked,
-             std::string* packet) {
+             std::string* packet,
+             bool assignment) {
   if (!tracked) {
     RecordEvaluationBarrier(ev, cr.cmd);
   } else if (packet) {
@@ -763,11 +770,22 @@ int RunShell(Evaluator* ev,
                           &cr.result, true, {}, -1, &cr.environment,
                           &cr.unset_environment);
   InvalidateEvaluationFilesystemQueries();
-  FormatForCommandSubstitution(&cr.result);
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  if (assignment) {
+    const auto nul = cr.result.find('\0');
+    if (nul != cr.result.npos)
+      cr.result.resize(nul);
+    if (!cr.result.empty() && cr.result.back() == '\n')
+      cr.result.pop_back();
+    std::replace(cr.result.begin(), cr.result.end(), '\n', ' ');
+  } else {
+    FormatForCommandSubstitution(&cr.result);
+  }
+  return WIFEXITED(status)     ? WEXITSTATUS(status)
+         : WIFSIGNALED(status) ? 128 + WTERMSIG(status)
+                               : 1;
 }
 
-template <bool rerun>
+template <bool rerun, bool assignment = false>
 void ShellFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   CommandResult cr;
   cr.cmd = args[0]->Eval(ev);
@@ -800,7 +818,7 @@ void ShellFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
   // when find is emulated or the result is already known.
   {
     ObservationLog observations;
-    GetMakeEnvironment(ev, false, &cr.environment, &cr.unset_environment);
+    ev->ShellEnvironment(&cr.environment, &cr.unset_environment);
     if (tracked) {
       auto* record = &cr.environment_observations;
       AppendGraphString("shell-environment-observations-v1", record);
@@ -811,7 +829,8 @@ void ShellFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     }
   }
   std::string packet;
-  cr.status = RunShell(ev, cr, tracked, rerun ? &packet : nullptr);
+  cr.status = RunShell(ev, cr, tracked,
+                       rerun && !assignment ? &packet : nullptr, assignment);
   ObserveNativeFind(ev, cr.shell, cr.shellflag, cr.cmd, packet);
   *s += cr.result;
   ShellStatusVar::SetValue(cr.status);
@@ -888,7 +907,28 @@ void CallFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
 
   ev->CheckStack();
   std::string scratch;
+  if (args.empty())
+    return;
   Symbol func_sym = Intern(TrimSpace(args[0]->EvalImmediate(ev, &scratch)));
+  if (const auto* builtin = GetFuncInfo(func_sym.str())) {
+    // call evaluates the arguments once in the caller's scope, even for
+    // a built-in that normally evaluates its arguments lazily.
+    std::vector<Value*> parameters;
+    for (size_t i = 1; i < args.size(); ++i)
+      parameters.push_back(Value::NewLiteral(Intern(args[i]->Eval(ev)).str()));
+    if (parameters.size() < static_cast<size_t>(builtin->min_arity))
+      ev->Error(
+          StringPrintf("*** insufficient arguments for %s", builtin->name));
+    if (builtin->arity &&
+        parameters.size() > static_cast<size_t>(builtin->arity))
+      parameters.resize(builtin->arity);
+    if (builtin->replay == FuncInfo::Replay::Barrier)
+      ev->incremental_evaluator()->Effect();
+    builtin->func(parameters, ev, s);
+    if (builtin->replay == FuncInfo::Replay::Barrier)
+      InvalidateFileObservations();
+    return;
+  }
   Var* func = ev->LookupVar(func_sym);
   func->Used(ev, func_sym);
   if (!func->IsDefined()) {
@@ -951,7 +991,7 @@ void ForeachFunc(const std::vector<Value*>& args,
                  Evaluator* ev,
                  std::string* s) {
   const bool custom_separator = args.size() == 4;
-  const std::string varname = args[0]->Eval(ev);
+  const std::string varname(TrimSpace(args[0]->Eval(ev)));
   const std::string separator = custom_separator ? args[1]->Eval(ev) : " ";
   const std::string list = args[args.size() - 2]->Eval(ev);
   ev->DecrementEvalDepth();
@@ -996,14 +1036,9 @@ void LetFunc(const std::vector<Value*>& args, Evaluator* ev, std::string* s) {
     std::string value;
     if (value_it != value_end) {
       if (i + 1 == symbols.size()) {
-        // The final let variable receives all remaining words.
-        value.assign(*value_it);
-        ++value_it;
-        while (value_it != value_end) {
-          value += ' ';
-          value += *value_it;
-          ++value_it;
-        }
+        // Preserve every byte of the remaining list, including trailing
+        // whitespace after the last word.
+        value = values.substr((*value_it).data() - values.data());
       } else {
         value.assign(*value_it);
         ++value_it;
@@ -1027,22 +1062,32 @@ void IntcmpFunc(const std::vector<Value*>& args,
                 std::string* s) {
   const std::string&& lhs_string = args[0]->Eval(ev);
   const std::string&& rhs_string = args[1]->Eval(ev);
-  errno = 0;
-  char* lhs_end = nullptr;
-  char* rhs_end = nullptr;
-  const long long lhs = strtoll(lhs_string.c_str(), &lhs_end, 10);
-  const int lhs_errno = errno;
-  errno = 0;
-  const long long rhs = strtoll(rhs_string.c_str(), &rhs_end, 10);
-  const int rhs_errno = errno;
-  if (lhs_errno == ERANGE || rhs_errno == ERANGE ||
-      lhs_end == lhs_string.c_str() || *lhs_end != '\0' ||
-      rhs_end == rhs_string.c_str() || *rhs_end != '\0') {
-    ev->Error(StringPrintf("*** intcmp arguments must be integers: %s, %s",
-                           lhs_string.c_str(), rhs_string.c_str()));
+  auto number = [&](const std::string& raw, const char* position) {
+    std::string_view value(raw);
+    value = TrimSpace(value);
+    bool negative = !value.empty() && value.front() == '-';
+    if (negative || (!value.empty() && value.front() == '+'))
+      value.remove_prefix(1);
+    if (value.empty() || value.find_first_not_of("0123456789") != value.npos)
+      ev->Error(
+          StringPrintf("*** non-numeric %s argument to 'intcmp' function: %s.",
+                       position, InvalidNumber(raw).c_str()));
+    while (value.size() > 1 && value.front() == '0')
+      value.remove_prefix(1);
+    return std::make_pair(negative && value != "0", value);
+  };
+  const auto [a_neg, a] = number(lhs_string, "first");
+  const auto [b_neg, b] = number(rhs_string, "second");
+  const bool equal = a_neg == b_neg && a == b;
+  const bool smaller = a.size() == b.size() ? a < b : a.size() < b.size();
+  const bool less = a_neg != b_neg ? a_neg : a_neg != smaller;
+  if (equal && args.size() == 2) {
+    if (a_neg)
+      s->push_back('-');
+    s->append(a);
     return;
   }
-  size_t branch = lhs < rhs ? 2 : lhs == rhs ? 3 : 4;
+  size_t branch = equal ? 3 : less ? 2 : args.size() == 4 ? 3 : 4;
   if (branch < args.size())
     args[branch]->Eval(ev, s);
 }
@@ -1077,6 +1122,10 @@ void InfoFunc(const std::vector<Value*>& args, Evaluator* ev, std::string*) {
   const std::string&& a = args[0]->Eval(ev);
   if (ev->avoid_io()) {
     ev->add_delayed_output_command("printf '%s\\n' " + QuoteDiagnostic(a));
+    return;
+  }
+  if (auto* messages = ev->PrerequisiteMessages()) {
+    messages->append(a).push_back('\n');
     return;
   }
   printf("%s\n", a.c_str());
@@ -1219,8 +1268,8 @@ static void FileWriteFunc_(Evaluator* ev,
   if (!tracked || !ReuseValidatedFileEffect(op, filename, text)) {
     FILE* f = fopen(filename.c_str(), append ? "ab" : "wb");
     if (f == NULL) {
-      ev->Error(StringPrintf("*** fopen %s failed: %s.", filename.c_str(),
-                             strerror(errno)));
+      ev->Error(
+          StringPrintf("*** open: %s: %s.", filename.c_str(), strerror(errno)));
     }
 
     if (!text.empty() &&
@@ -1253,16 +1302,16 @@ void FileFunc_(const std::vector<Value*>& args,
   std::string_view filename = TrimSpace(arg);
 
   if (filename.size() <= 1) {
-    ev->Error("*** Missing filename");
+    ev->Error("*** file: missing filename.");
   }
 
   if (filename[0] == '<') {
     filename = TrimLeftSpace(filename.substr(1));
     if (!filename.size()) {
-      ev->Error("*** Missing filename");
+      ev->Error("*** file: missing filename.");
     }
     if (args.size() > 1) {
-      ev->Error("*** invalid argument");
+      ev->Error("*** file: too many arguments.");
     }
 
     if (ev->avoid_io()) {
@@ -1300,7 +1349,7 @@ void FileFunc_(const std::vector<Value*>& args,
     const bool append = filename[1] == '>';
     filename = TrimLeftSpace(filename.substr(append ? 2 : 1));
     if (filename.empty())
-      ev->Error("*** Missing filename");
+      ev->Error("*** file: missing filename.");
 
     std::string text;
     if (args.size() > 1) {
@@ -1333,7 +1382,7 @@ void FileFunc_(const std::vector<Value*>& args,
 
     FileWriteFunc_(ev, std::string(filename), append, text, rerun);
   } else {
-    ev->Error(StringPrintf("*** Invalid file operation: %s.  Stop.",
+    ev->Error(StringPrintf("*** file: invalid file operation: %s.  Stop.",
                            std::string(filename).c_str()));
   }
 }
@@ -1675,6 +1724,10 @@ static const std::unordered_map<std::string_view, FuncInfo> g_func_info_map = {
 };
 
 }  // namespace
+
+void EvalShellAssignment(Value* rhs, Evaluator* ev, std::string* result) {
+  ShellFunc<true, true>({rhs}, ev, result);
+}
 
 void ResetValidatedShellResults() {
   auto& cache = SessionService<ValidatedShellResults>();

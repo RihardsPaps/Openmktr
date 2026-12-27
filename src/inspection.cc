@@ -60,6 +60,7 @@ struct Inspection {
   std::map<std::string, Cause> paths;
   bool producers_indexed = false;
   bool regenerate = true;
+  bool missing_output_directory = false;
 
   ~Inspection() {
     if (stream && stream != stdout) {
@@ -483,6 +484,31 @@ bool ChildDatabase(const Command& command) {
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") != std::string::npos)
       return false;
     child.display_cmd.erase(0, end + 4);
+  }
+  // A shipped generator output may have a guarded recursive repair.
+  // Inspect the fallback as a possible producer, never execute the guard.
+  // Only accept a literal test of one file against a single prerequisite.
+  if (HasPrefix(child.display_cmd, "{ test -f ")) {
+    const std::string_view line(child.display_cmd);
+    const auto end = line.find("; } || ");
+    if (end == line.npos)
+      return false;
+    std::vector<std::string_view> words;
+    for (auto word : WordScanner(line.substr(0, end)))
+      words.push_back(word);
+    auto literal = [](std::string_view path) {
+      return !path.empty() && path.front() != '-' &&
+             path.find_first_not_of(
+                 "abcdefghijklmnopqrstuvwxyz"
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") == path.npos;
+    };
+    if (words.size() != 10 || words[0] != "{" || words[1] != "test" ||
+        words[2] != "-f" || !literal(words[3]) || words[4] != "&&" ||
+        words[5] != "test" || words[6] != "!" || words[7] != words[3] ||
+        words[8] != "-ot" || !literal(words[9]))
+      return false;
+    child.display_cmd.erase(0, end + 7);
+    child.cmd = child.display_cmd;
   }
   Strings args;
   if (!ParseImportCommand(child, &args) || args.size() < 2 ||
@@ -958,6 +984,19 @@ void SetRegeneration(bool required) {
 }
 
 namespace {
+// Ignore -c switches consumed by other tools. An actual compiler or an
+// unknown wrapper elsewhere on the same line still counts toward coverage.
+bool PossibleCompileSwitch(std::string_view text) {
+  std::string_view previous;
+  for (auto word : WordScanner(text)) {
+    if (word == "-c" && previous != "sh" && previous != "install-sh" &&
+        previous != "install" && previous != "makeinfo")
+      return true;
+    previous = Basename(word);
+  }
+  return false;
+}
+
 // Only compiler inspection strips these diagnostics and dependency moves.
 // Never run a shell or use an inferred fragment for actual recipe execution.
 bool InspectCompile(const DepNode& node,
@@ -972,6 +1011,34 @@ bool InspectCompile(const DepNode& node,
           output.npos)
     return false;
   std::string_view text = TrimSpace(command.cmd);
+  text = StripBuildProgress(text, output);
+  std::string resolved;
+  // Automake selects a source from the build tree or the literal srcdir.
+  // Reconstruct only this exact test, with no shell evaluation.
+  const auto test = text.find("`test -f '");
+  if (test != text.npos) {
+    const auto end = text.find("' || echo '", test + 10);
+    const auto close = end == text.npos ? text.npos : text.find("'`", end + 11);
+    if (!test || text[test - 1] != ' ' || close == text.npos)
+      return false;
+    const auto file = text.substr(test + 10, end - test - 10);
+    const auto dir = text.substr(end + 11, close - end - 11);
+    constexpr auto safe =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-";
+    if (file.empty() || file != text.substr(close + 2) ||
+        file.find_first_not_of(safe) != file.npos ||
+        dir.find_first_not_of(safe) != dir.npos)
+      return false;
+    resolved = std::string(text.substr(0, test));
+    struct stat st;
+    if (stat(std::string(file).c_str(), &st) || !S_ISREG(st.st_mode))
+      resolved += dir;
+    resolved += file;
+    text = resolved;
+  }
+  *action = {};
+  if (ParseCompileAction(std::string(text), action) && action->Produces(output))
+    return true;
   // Git's QUIET_CC prefix prints the action and object on one line.
   const auto separator = text.find(';');
   if (HasPrefix(text, "echo ") && separator != text.npos &&
@@ -1023,6 +1090,18 @@ void InspectNode(const DepNode& node,
                  Evaluator* ev) {
   auto& report = Report();
   if (!g_flags.compdb && !g_flags.check_deps) {
+    // Even a Ninja dry run creates missing output parents.
+    auto check_parent = [&](Symbol output) {
+      if (output.str().find('/') == std::string::npos)
+        return;
+      struct stat st;
+      if (stat(std::string(Dirname(output.str())).c_str(), &st) ||
+          !S_ISDIR(st.st_mode))
+        report.missing_output_directory = true;
+    };
+    check_parent(node.output);
+    for (auto peer : node.implicit_outputs)
+      check_parent(peer);
     Strings deps, order, recipes;
     for (const auto& dep : node.deps)
       deps.push_back(dep.first.str());
@@ -1084,12 +1163,22 @@ void InspectNode(const DepNode& node,
     CompileAction action;
     if (!InspectCompile(node, command, &action)) {
       const bool recursive = IsRecursiveKatiCommand(command.display_cmd);
+      if (recursive && ev->PeekVar(Intern("am__configure_deps"))->IsDefined()) {
+        // Generated Automake repair rules may call Make to restore a
+        // missing configuration file or directory stamp. Never launch
+        // them as if they were unconditional compilation subtrees.
+        const auto target = Basename(node.output.str());
+        const auto line = TrimSpace(command.display_cmd);
+        if (target == "Makefile.in" || target == "Makefile" ||
+            target == "config.h" || target == "config.status" ||
+            (HasPrefix(line, "test -f ") && HasSuffix(line, "/.dirstamp")))
+          continue;
+      }
       if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
           ChildDatabase(command))
         continue;
-      // Automake's recursive loop also invokes the local all-am target.
-      // Inspect that literal target, retaining the unresolved loop in the
-      // coverage count because it can visit additional build directories.
+      // Retain an unresolved loop in the coverage count if any of its
+      // branches cannot be inspected.
       if (recursive && g_flags.compdb && g_flags.recursive_compdb &&
           node.output.str() == "all-recursive" &&
           ev->PeekVar(Intern("am__configure_deps"))->IsDefined() &&
@@ -1098,15 +1187,67 @@ void InspectNode(const DepNode& node,
           command.display_cmd.find("\"$target-am\"") != std::string::npos) {
         auto local = command;
         local.display_cmd = local.cmd = g_flags.executable_path + " all-am";
-        ChildDatabase(local);
+        // Automake expands its default case to a single-quoted literal
+        // directory list. Reuse the normal bounded child inspection path.
+        const bool local_ok = ChildDatabase(local);
+        const auto& loop = command.display_cmd;
+        const std::string marker = "*) list='";
+        const auto start = loop.rfind(marker);
+        bool complete =
+            start != loop.npos &&
+            loop.find("for subdir in $list;") != loop.npos &&
+            loop.find("cd $subdir && ") != loop.npos &&
+            (loop.find(g_flags.executable_path + "  $local_target") !=
+                 loop.npos ||
+             loop.find(g_flags.executable_path + " $local_target") !=
+                 loop.npos);
+        if (complete) {
+          const auto begin = start + marker.size();
+          const auto end = loop.find("' ;;", begin);
+          complete = end != loop.npos;
+          if (complete) {
+            const auto list = std::string_view(loop).substr(begin, end - begin);
+            for (auto name : WordScanner(list)) {
+              if (name == ".")
+                continue;
+              if (name.empty() || name.front() == '-' || name.front() == '/' ||
+                  name.find("..") != name.npos ||
+                  name.find_first_not_of(
+                      "abcdefghijklmnopqrstuvwxyz"
+                      "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") !=
+                      name.npos) {
+                complete = false;
+                continue;
+              }
+              auto child = command;
+              child.cmd = child.display_cmd =
+                  g_flags.executable_path + " -C " + std::string(name) + " all";
+              if (!ChildDatabase(child))
+                complete = false;
+            }
+          }
+        }
+        if (local_ok && complete)
+          continue;
       }
       ++report.skipped;
       auto text = std::string_view(command.display_cmd);
       if (text.empty())
         text = command.cmd;
+      // A separate dependency-file rename or object strip is not a
+      // second compilation of the same source.
+      auto step = StripBuildProgress(TrimSpace(text), node.output.str());
+      if ((commands.size() > 1 && HasPrefix(step, "cat ") &&
+           step.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR"
+                                  "STUVWXYZ0123456789_./+- ") == step.npos) ||
+          (HasPrefix(step, "mv -f ") && HasSuffix(step, ".Po") &&
+           step.find(".Tpo ") != step.npos &&
+           step.find_first_of(";&|$`") == step.npos) ||
+          step == "strip -x " + node.output.str())
+        continue;
       bool possible = recursive || HasSuffix(node.output.str(), ".o") ||
                       HasSuffix(node.output.str(), ".obj") ||
-                      text.find(" -c ") != text.npos;
+                      PossibleCompileSwitch(text);
       if (possible && !explicit_file) {
         ++report.probable;
         const char* why = recursive ? "unresolved submake"
@@ -1232,7 +1373,10 @@ int FinishInspection() {
                                                              : 0;
   }
   std::string ninja;
-  if (g_flags.generate_ninja && !report.regenerate) {
+  if (g_flags.generate_ninja && !report.regenerate &&
+      report.missing_output_directory) {
+    ninja = "Ninja dry run skipped to avoid creating output directories.\n";
+  } else if (g_flags.generate_ninja && !report.regenerate) {
     // Match the launcher on systems where "ninja" can be an alternative
     // pointing back to Openmktr. The configured path is a single argument.
 #ifdef OMKTR_NINJA_EXECUTABLE

@@ -208,9 +208,19 @@ class PortageWrapper(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(generated.read_text(), 'changed\n')
 
+    def test_system_llvm_profile_across_phases(self):
+        profiles = [p for pattern in ('llvm*/bin/clang', 'llvm/*/bin/clang')
+                    for p in Path('/usr/lib').glob(pattern) if p.is_file()]
+        if not profiles:
+            self.skipTest('no system LLVM profile')
+        self.check_compile_reuse(str(sorted(profiles)[-1]))
+
     def test_workspace_compile_reused_only_for_matching_later_phases(self):
+        self.check_compile_reuse('clang')
+
+    def check_compile_reuse(self, compiler):
         shutil.copyfile(KATI, self.binary)
-        env = dict(OMKTR_PORTAGE_MODE='ninja', CC='clang',
+        env = dict(OMKTR_PORTAGE_MODE='ninja', CC=compiler,
                    OMKTR_WORKSPACE_BUILD=str(self.cwd))
         (self.cwd / 'main.c').write_text(
             '#include <stdio.h>\nint main(void) { printf("%d\\n", VALUE); }\n')

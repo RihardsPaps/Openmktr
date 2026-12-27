@@ -37,7 +37,7 @@
   },
   "allow_rules.sh:script": {
     "files": [],
-    "output": "Makefile:10: warning: Rule not allowed here for target: b\nMakefile:13: warning: Rule not allowed here for target: A B C\nMakefile:28: *** Rule not allowed here for target: c\n",
+    "output": "Makefile:10: warning: Rule not allowed here for target: b\nMakefile:13: warning: Rule not allowed here for target: A B C\nMakefile:28: *** Rule not allowed here for target: c.  Stop.\n",
     "status": 2
   },
   "and.mk:test:direct": {
@@ -54,7 +54,7 @@
   },
   "append_self_reference.mk:default:direct": {
     "files": [],
-    "output": "one two one\n*** No targets.\n",
+    "output": "one two one\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "append_self_reference.mk:default:ninja": {
@@ -100,7 +100,7 @@
   },
   "assign_with_trailing_space.mk:default:direct": {
     "files": [],
-    "output": "XY Z\nXY Z\nXY\tZ\nXY Z\nX YZ\n*** No targets.\n",
+    "output": "XY Z\nXY Z\nXY\tZ\nXY Z\nX YZ\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "assign_with_trailing_space.mk:default:ninja": {
@@ -194,7 +194,7 @@
   },
   "autovar_assign.mk:default:direct": {
     "files": [],
-    "output": "FAIL\nrecursive\nfile\nPASS\nrecursive\nfile\n*** No targets.\n",
+    "output": "FAIL\nrecursive\nfile\nPASS\nrecursive\nfile\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "autovar_assign.mk:default:ninja": {
@@ -306,7 +306,7 @@
   },
   "blank_line_before_command.mk:test:direct": {
     "files": [],
-    "output": "include foo\n/bin/sh: include: not found\n*** [test] Error 127\n    command: include foo\n",
+    "output": "include foo\n/bin/sh: include: not found\nomktr: *** [Makefile:5: test] Error 127\n",
     "status": 2
   },
   "blank_line_before_command.mk:test:ninja": {
@@ -357,7 +357,7 @@
   },
   "builtin_rules.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.o', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo.o', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "builtin_rules.mk:test2:ninja": {
@@ -408,7 +408,7 @@
   },
   "call_with_whitespace.mk:test:direct": {
     "files": [],
-    "output": "called with 'func'\ncalled with ' func'\ncalled with 'func '\ncalled with ' func '\nomktr: Nothing to be done for `test'.\n",
+    "output": "called with 'func'\ncalled with ' func'\ncalled with 'func '\ncalled with ' func '\nomktr: Nothing to be done for 'test'.\n",
     "status": 0
   },
   "call_with_whitespace.mk:test:ninja": {
@@ -430,7 +430,7 @@
   },
   "circular_dep.mk:test:direct": {
     "files": [],
-    "output": "Circular loop2 <- loop dependency dropped.\nCircular self <- self dependency dropped.\nPASS\necho PASS\necho loop\necho loop1\necho loop2\necho self\nloop\nloop1\nloop2\nself\n",
+    "output": "PASS\necho PASS\necho loop\necho loop1\necho loop2\necho self\nloop\nloop1\nloop2\nomktr: Circular loop2 <- loop dependency dropped.\nomktr: Circular self <- self dependency dropped.\nself\n",
     "status": 0
   },
   "circular_dep.mk:test:ninja": {
@@ -486,7 +486,7 @@
   },
   "colon_ws_in_target.mk:test:direct": {
     "files": [],
-    "output": "*** No rule to make target 'a:b', needed by 'a b'.\n",
+    "output": "omktr: *** No rule to make target 'a:b', needed by 'a b'.  Stop.\n",
     "status": 2
   },
   "colon_ws_in_target.mk:test:ninja": {
@@ -496,7 +496,7 @@
   },
   "command_hash.mk:default:direct": {
     "files": [],
-    "output": "/bin/sh: Syntax error: \";\" unexpected (expecting word)\n*** [out] Error 2\n    command: { echo \\#include <generated>; } > out\n",
+    "output": "/bin/sh: Syntax error: \";\" unexpected (expecting word)\nomktr: *** [Makefile:4: out] Error 2\n",
     "status": 2
   },
   "command_hash.mk:default:ninja": {
@@ -636,7 +636,7 @@
   },
   "crlf_after_directive.mk:default:direct": {
     "files": [],
-    "output": "PASS\n*** No targets.\n",
+    "output": "PASS\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "crlf_after_directive.mk:default:ninja": {
@@ -742,7 +742,7 @@
   },
   "delete_on_error.mk:test:direct": {
     "files": [],
-    "output": "touch file\nfalse\n*** [file] Error 1\n    command: false\n",
+    "output": "touch file\nfalse\nomktr: *** [Makefile:8: file] Error 1\n",
     "status": 2
   },
   "delete_on_error.mk:test:ninja": {
@@ -927,7 +927,7 @@
   },
   "empty_target_specific_var.mk:test:direct": {
     "files": [],
-    "output": "Makefile:1: *** empty variable name.\n",
+    "output": "Makefile:1: *** empty variable name.  Stop.\n",
     "status": 2
   },
   "empty_target_specific_var.mk:test:ninja": {
@@ -937,7 +937,7 @@
   },
   "empty_target_specific_var2.mk:default:direct": {
     "files": [],
-    "output": "Makefile:5: *** empty variable name.\n",
+    "output": "Makefile:5: *** empty variable name.  Stop.\n",
     "status": 2
   },
   "empty_target_specific_var2.mk:default:ninja": {
@@ -995,7 +995,7 @@
   },
   "err_both_colon.mk:test:direct": {
     "files": [],
-    "output": "Makefile:3: *** target file `test' has both : and :: entries.\n",
+    "output": "Makefile:3: *** target file `test' has both : and :: entries.  Stop.\n",
     "status": 2
   },
   "err_both_colon.mk:test:ninja": {
@@ -1005,7 +1005,7 @@
   },
   "err_deprecated_var_already_deprecated.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** Cannot call KATI_deprecated_var on already deprecated variable: A.\n",
+    "output": "Makefile:2: *** Cannot call KATI_deprecated_var on already deprecated variable: A.  Stop.\n",
     "status": 2
   },
   "err_deprecated_var_already_deprecated.mk:default:ninja": {
@@ -1015,7 +1015,7 @@
   },
   "err_deprecated_var_already_obsolete.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** Cannot call KATI_deprecated_var on already obsolete variable: A.\n",
+    "output": "Makefile:2: *** Cannot call KATI_deprecated_var on already obsolete variable: A.  Stop.\n",
     "status": 2
   },
   "err_deprecated_var_already_obsolete.mk:default:ninja": {
@@ -1025,7 +1025,7 @@
   },
   "err_empty_output.mk:default:direct": {
     "files": [],
-    "output": "*** No targets.\n",
+    "output": "omktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "err_empty_output.mk:default:ninja": {
@@ -1035,7 +1035,7 @@
   },
   "err_empty_var_name.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** empty variable name.\n",
+    "output": "Makefile:1: *** empty variable name.  Stop.\n",
     "status": 2
   },
   "err_empty_var_name.mk:default:ninja": {
@@ -1045,7 +1045,7 @@
   },
   "err_error.mk:test:direct": {
     "files": [],
-    "output": "Makefile:2: *** foo.\n",
+    "output": "Makefile:2: *** foo.  Stop.\n",
     "status": 2
   },
   "err_error.mk:test:ninja": {
@@ -1055,7 +1055,7 @@
   },
   "err_error_in_recipe.mk:test:direct": {
     "files": [],
-    "output": "Makefile:2: *** foo.\n",
+    "output": "Makefile:2: *** foo.  Stop.\n",
     "status": 2
   },
   "err_error_in_recipe.mk:test:ninja": {
@@ -1065,7 +1065,7 @@
   },
   "err_export_override.mk:default:direct": {
     "files": [],
-    "output": "*** No targets.\n",
+    "output": "omktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "err_export_override.mk:default:ninja": {
@@ -1075,7 +1075,7 @@
   },
   "err_extra_else.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** extraneous `else'.\n",
+    "output": "Makefile:1: *** extraneous `else'.  Stop.\n",
     "status": 2
   },
   "err_extra_else.mk:default:ninja": {
@@ -1085,7 +1085,7 @@
   },
   "err_extra_endif.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** extraneous `endif'.\n",
+    "output": "Makefile:1: *** extraneous `endif'.  Stop.\n",
     "status": 2
   },
   "err_extra_endif.mk:default:ninja": {
@@ -1095,7 +1095,7 @@
   },
   "err_ifdef_two_args.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** invalid syntax in conditional.\n",
+    "output": "Makefile:1: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_ifdef_two_args.mk:default:ninja": {
@@ -1105,7 +1105,7 @@
   },
   "err_ifdef_two_args2.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** invalid syntax in conditional.\n",
+    "output": "Makefile:2: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_ifdef_two_args2.mk:default:ninja": {
@@ -1115,7 +1115,7 @@
   },
   "err_ifdef_with_leading_space.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** invalid syntax in conditional.\n",
+    "output": "Makefile:2: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_ifdef_with_leading_space.mk:default:ninja": {
@@ -1125,17 +1125,17 @@
   },
   "err_include.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** Cannot read required include 'foo'.\n",
+    "output": "Makefile:1: foo: No such file or directory\nomktr: *** No rule to make target 'foo'.  Stop.\n",
     "status": 2
   },
   "err_include.mk:default:ninja": {
     "files": [],
-    "output": "Makefile:1: *** Cannot read required include 'foo'.\n",
+    "output": "Makefile:1: foo: No such file or directory\n*** No rule to make target 'foo'.\n",
     "status": 1
   },
   "err_invalid_else.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: extraneous text after `else' directive\n*** No targets.\n",
+    "output": "Makefile:2: extraneous text after `else' directive\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "err_invalid_else.mk:default:ninja": {
@@ -1145,7 +1145,7 @@
   },
   "err_invalid_ifeq.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** invalid syntax in conditional.\n",
+    "output": "Makefile:1: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_invalid_ifeq.mk:default:ninja": {
@@ -1155,7 +1155,7 @@
   },
   "err_invalid_ifeq2.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** invalid syntax in conditional.\n",
+    "output": "Makefile:1: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_invalid_ifeq2.mk:default:ninja": {
@@ -1165,7 +1165,7 @@
   },
   "err_invalid_ifeq3.mk:test:direct": {
     "files": [],
-    "output": "Makefile:1: extraneous text after `ifeq' directive\nomktr: Nothing to be done for `test'.\n",
+    "output": "Makefile:1: extraneous text after `ifeq' directive\nomktr: Nothing to be done for 'test'.\n",
     "status": 0
   },
   "err_invalid_ifeq3.mk:test:ninja": {
@@ -1175,7 +1175,7 @@
   },
   "err_invalid_ifeq4.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** invalid syntax in conditional.\n",
+    "output": "Makefile:1: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_invalid_ifeq4.mk:default:ninja": {
@@ -1185,7 +1185,7 @@
   },
   "err_invalid_ifeq5.mk:test:direct": {
     "files": [],
-    "output": "Makefile:2: *** invalid syntax in conditional.\n",
+    "output": "Makefile:2: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_invalid_ifeq5.mk:test:ninja": {
@@ -1195,7 +1195,7 @@
   },
   "err_keyword_in_rule.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** invalid syntax in conditional.\n",
+    "output": "Makefile:1: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "err_keyword_in_rule.mk:default:ninja": {
@@ -1205,7 +1205,7 @@
   },
   "err_missing_endef.mk:default:direct": {
     "files": [],
-    "output": "Makefile:3: *** missing `endef', unterminated `define'.\n",
+    "output": "Makefile:3: *** missing `endef', unterminated `define'.  Stop.\n",
     "status": 2
   },
   "err_missing_endef.mk:default:ninja": {
@@ -1215,7 +1215,7 @@
   },
   "err_missing_endif.mk:default:direct": {
     "files": [],
-    "output": "Makefile:4: *** missing `endif'.\n",
+    "output": "Makefile:4: *** missing `endif'.  Stop.\n",
     "status": 2
   },
   "err_missing_endif.mk:default:ninja": {
@@ -1225,7 +1225,7 @@
   },
   "err_missing_sep.mk:test:direct": {
     "files": [],
-    "output": "Makefile:3: *** missing separator. Start recipe lines with a tab.\n",
+    "output": "Makefile:3: *** missing separator. Start recipe lines with a tab.  Stop.\n",
     "status": 2
   },
   "err_missing_sep.mk:test:ninja": {
@@ -1235,7 +1235,7 @@
   },
   "err_no_rule.mk:test:direct": {
     "files": [],
-    "output": "*** No rule to make target 'missing', needed by 'test'.\n",
+    "output": "omktr: *** No rule to make target 'missing', needed by 'test'.  Stop.\n",
     "status": 2
   },
   "err_no_rule.mk:test:ninja": {
@@ -1245,7 +1245,7 @@
   },
   "err_no_target_commands.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** commands commence before first target.\n",
+    "output": "Makefile:1: *** commands commence before first target.  Stop.\n",
     "status": 2
   },
   "err_no_target_commands.mk:default:ninja": {
@@ -1255,7 +1255,7 @@
   },
   "err_no_target_commands2.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** commands commence before first target.\n",
+    "output": "Makefile:2: *** commands commence before first target.  Stop.\n",
     "status": 2
   },
   "err_no_target_commands2.mk:default:ninja": {
@@ -1265,7 +1265,7 @@
   },
   "err_obsolete_export.mk:default:direct": {
     "files": [],
-    "output": "Makefile:5: *** B: export is obsolete. Message.\n",
+    "output": "Makefile:5: *** B: export is obsolete. Message.  Stop.\n",
     "status": 2
   },
   "err_obsolete_export.mk:default:ninja": {
@@ -1275,7 +1275,7 @@
   },
   "err_obsolete_var.mk:default:direct": {
     "files": [],
-    "output": "Makefile:4: *** A is obsolete.\n",
+    "output": "Makefile:4: *** A is obsolete.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var.mk:default:ninja": {
@@ -1285,7 +1285,7 @@
   },
   "err_obsolete_var_already_deprecated.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** Cannot call KATI_obsolete_var on already deprecated variable: A.\n",
+    "output": "Makefile:2: *** Cannot call KATI_obsolete_var on already deprecated variable: A.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var_already_deprecated.mk:default:ninja": {
@@ -1295,7 +1295,7 @@
   },
   "err_obsolete_var_already_obsolete.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** Cannot call KATI_obsolete_var on already obsolete variable: A.\n",
+    "output": "Makefile:2: *** Cannot call KATI_obsolete_var on already obsolete variable: A.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var_already_obsolete.mk:default:ninja": {
@@ -1305,7 +1305,7 @@
   },
   "err_obsolete_var_assign.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** A is obsolete.\n",
+    "output": "Makefile:2: *** A is obsolete.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var_assign.mk:default:ninja": {
@@ -1315,7 +1315,7 @@
   },
   "err_obsolete_var_msg.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** A is obsolete. Use Y instead.\n",
+    "output": "Makefile:2: *** A is obsolete. Use Y instead.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var_msg.mk:default:ninja": {
@@ -1325,7 +1325,7 @@
   },
   "err_obsolete_var_varref.mk:default:direct": {
     "files": [],
-    "output": "Makefile:3: *** A is obsolete.\n",
+    "output": "Makefile:3: *** A is obsolete.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var_varref.mk:default:ninja": {
@@ -1335,7 +1335,7 @@
   },
   "err_obsolete_var_varsubst.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** A is obsolete.\n",
+    "output": "Makefile:2: *** A is obsolete.  Stop.\n",
     "status": 2
   },
   "err_obsolete_var_varsubst.mk:default:ninja": {
@@ -1357,7 +1357,7 @@
   },
   "err_override_export.mk:default:direct": {
     "files": [],
-    "output": "*** No targets.\n",
+    "output": "omktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "err_override_export.mk:default:ninja": {
@@ -1367,7 +1367,7 @@
   },
   "err_pattern_rule_only.mk:default:direct": {
     "files": [],
-    "output": "*** No targets.\n",
+    "output": "omktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "err_pattern_rule_only.mk:default:ninja": {
@@ -1377,7 +1377,7 @@
   },
   "err_semicolon.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** missing rule before commands.\n",
+    "output": "Makefile:2: *** missing rule before commands.  Stop.\n",
     "status": 2
   },
   "err_semicolon.mk:default:ninja": {
@@ -1387,7 +1387,7 @@
   },
   "err_semicolon2.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** missing separator. Start recipe lines with a tab.\n",
+    "output": "Makefile:1: *** missing separator. Start recipe lines with a tab.  Stop.\n",
     "status": 2
   },
   "err_semicolon2.mk:default:ninja": {
@@ -1397,7 +1397,7 @@
   },
   "err_semicolon3.mk:default:direct": {
     "files": [],
-    "output": "Makefile:2: *** missing rule before commands.\n",
+    "output": "Makefile:2: *** missing rule before commands.  Stop.\n",
     "status": 2
   },
   "err_semicolon3.mk:default:ninja": {
@@ -1407,7 +1407,7 @@
   },
   "err_semicolon4.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** missing rule before commands.\n",
+    "output": "Makefile:1: *** missing rule before commands.  Stop.\n",
     "status": 2
   },
   "err_semicolon4.mk:default:ninja": {
@@ -1417,7 +1417,7 @@
   },
   "err_semicolon_in_output.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** missing separator. Start recipe lines with a tab.\n",
+    "output": "Makefile:1: *** missing separator. Start recipe lines with a tab.  Stop.\n",
     "status": 2
   },
   "err_semicolon_in_output.mk:default:ninja": {
@@ -1442,7 +1442,7 @@
   },
   "err_suffixes.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'a.out', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'a.out', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "err_suffixes.mk:test2:ninja": {
@@ -1467,7 +1467,7 @@
   },
   "err_suffixes2.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'a.o', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'a.o', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "err_suffixes2.mk:test2:ninja": {
@@ -1477,7 +1477,7 @@
   },
   "err_two_else.mk:default:direct": {
     "files": [],
-    "output": "Makefile:3: *** only one `else' per conditional.\n",
+    "output": "Makefile:3: *** only one `else' per conditional.  Stop.\n",
     "status": 2
   },
   "err_two_else.mk:default:ninja": {
@@ -1487,7 +1487,7 @@
   },
   "err_unmatched_endef.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** missing `endef', unterminated `define'.\n",
+    "output": "Makefile:1: *** missing `endef', unterminated `define'.  Stop.\n",
     "status": 2
   },
   "err_unmatched_endef.mk:default:ninja": {
@@ -1497,7 +1497,7 @@
   },
   "err_unterminated_func.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** unterminated call to function 'info': missing ')'.\n",
+    "output": "Makefile:1: *** unterminated call to function 'info': missing ')'.  Stop.\n",
     "status": 2
   },
   "err_unterminated_func.mk:default:ninja": {
@@ -1507,7 +1507,7 @@
   },
   "err_unterminated_var.mk:default:direct": {
     "files": [],
-    "output": "Makefile:1: *** unterminated variable reference.\n",
+    "output": "Makefile:1: *** unterminated variable reference.  Stop.\n",
     "status": 2
   },
   "err_unterminated_var.mk:default:ninja": {
@@ -1517,22 +1517,22 @@
   },
   "err_word_non_numeric.mk:test:direct": {
     "files": [],
-    "output": "Makefile:2: *** non-numeric first argument to `word' function: '-1'.\n",
+    "output": "Makefile:2: *** invalid first argument to 'word' function: '-1'.  Stop.\n",
     "status": 2
   },
   "err_word_non_numeric.mk:test:ninja": {
     "files": [],
-    "output": "Makefile:2: *** non-numeric first argument to `word' function: '-1'.\n",
+    "output": "Makefile:2: *** invalid first argument to 'word' function: '-1'.\n",
     "status": 1
   },
   "err_word_zero.mk:test:direct": {
     "files": [],
-    "output": "Makefile:2: *** first argument to `word' function must be greater than 0.\n",
+    "output": "Makefile:2: *** first argument to 'word' function must be greater than 0.  Stop.\n",
     "status": 2
   },
   "err_word_zero.mk:test:ninja": {
     "files": [],
-    "output": "Makefile:2: *** first argument to `word' function must be greater than 0.\n",
+    "output": "Makefile:2: *** first argument to 'word' function must be greater than 0.\n",
     "status": 1
   },
   "escape_for_shell_in_recipe.mk:test:direct": {
@@ -1666,7 +1666,7 @@
   },
   "eval.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'server.o', needed by 'server'.\n",
+    "output": "omktr: *** No rule to make target 'server.o', needed by 'server'.  Stop.\n",
     "status": 2
   },
   "eval.mk:test2:ninja": {
@@ -1727,7 +1727,7 @@
   },
   "expanded_nl.mk:default:direct": {
     "files": [],
-    "output": "*** No targets.\n",
+    "output": "omktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "expanded_nl.mk:default:ninja": {
@@ -1752,7 +1752,7 @@
   },
   "explicit_pattern_rule.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.c', needed by 'foo.o'.\n",
+    "output": "omktr: *** No rule to make target 'foo.c', needed by 'foo.o'.  Stop.\n",
     "status": 2
   },
   "explicit_pattern_rule.mk:test2:ninja": {
@@ -1791,14 +1791,14 @@
   },
   "export_export.mk:test:direct": {
     "files": [],
-    "output": "echo ${export}\n\n",
+    "output": "echo ${export}\nPASS\n",
     "status": 0
   },
   "export_export.mk:test:ninja": {
     "files": [
       ".ninja_log"
     ],
-    "output": "[1/1] build test\n\n",
+    "output": "[1/1] build test\nPASS\n",
     "status": 0
   },
   "extra_prereqs.mk:default:direct": {
@@ -1820,7 +1820,7 @@
   },
   "fail_ignore_error.mk:test:direct": {
     "files": [],
-    "output": "false\n*** [test] Error 1\n    command: false\n",
+    "output": "false\nomktr: *** [Makefile:3: test] Error 1\n",
     "status": 2
   },
   "fail_ignore_error.mk:test:ninja": {
@@ -1830,7 +1830,7 @@
   },
   "fail_subshell_in_recipe.mk:test:direct": {
     "files": [],
-    "output": "false\n*** [test] Error 1\n    command: false\n",
+    "output": "false\nomktr: *** [Makefile:3: test] Error 1\n",
     "status": 2
   },
   "fail_subshell_in_recipe.mk:test:ninja": {
@@ -1843,7 +1843,7 @@
       "testfile",
       "testwrite"
     ],
-    "output": "Read not found: PASS\nRead: PASS\nRead back: PASS\nomktr: Nothing to be done for `all'.\n",
+    "output": "Read not found: PASS\nRead: PASS\nRead back: PASS\nomktr: Nothing to be done for 'all'.\n",
     "status": 0
   },
   "filter-out.mk:test:direct": {
@@ -1872,17 +1872,17 @@
   },
   "final_global.sh:script": {
     "files": [],
-    "output": "Testcase: = =\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: = :=\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: = +=\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: := :=\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: := +=\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: := =\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: += :=\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: += +=\nMakefile:2: *** cannot assign to readonly variable: FOO\nTestcase: += =\nMakefile:2: *** cannot assign to readonly variable: FOO\n",
+    "output": "Testcase: = =\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: = :=\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: = +=\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: := :=\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: := +=\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: := =\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: += :=\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: += +=\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: += =\nMakefile:2: *** cannot assign to readonly variable: FOO.  Stop.\n",
     "status": 2
   },
   "final_rule.sh:script": {
     "files": [],
-    "output": "Makefile:3: *** cannot assign to readonly variable: FOO\n",
+    "output": "Makefile:3: *** cannot assign to readonly variable: FOO.  Stop.\n",
     "status": 2
   },
   "final_rule2.sh:script": {
     "files": [],
-    "output": "Makefile:3: *** cannot assign to readonly variable: FOO\n",
+    "output": "Makefile:3: *** cannot assign to readonly variable: FOO.  Stop.\n",
     "status": 2
   },
   "find_command.mk:test1:direct": {
@@ -1890,7 +1890,7 @@
       "build",
       "testdir"
     ],
-    "output": "mkdir testdir\ntouch testdir/file1\ntouch testdir/file2\nmkdir testdir/dir1\ntouch testdir/dir1/file1\ntouch testdir/dir1/file2\ntouch testdir/dir1/file3\nmkdir testdir/dir2\ntouch testdir/dir2/file1\ntouch testdir/dir2/file2\ntouch testdir/dir2/file3\nln -s ../dir1/file1 testdir/dir2/link1\nln -s ../../testdir/dir1 testdir/dir2/link2\nln -s broken testdir/dir2/link3\nmkdir -p build/tools\ncp ../../../testcase/tools/findleaves.py build/tools\ncp: ../../../testcase/tools/findleaves.py: No such file or directory\n*** [test1] Error 1\n    command: cp ../../../testcase/tools/findleaves.py build/tools\n",
+    "output": "mkdir testdir\ntouch testdir/file1\ntouch testdir/file2\nmkdir testdir/dir1\ntouch testdir/dir1/file1\ntouch testdir/dir1/file2\ntouch testdir/dir1/file3\nmkdir testdir/dir2\ntouch testdir/dir2/file1\ntouch testdir/dir2/file2\ntouch testdir/dir2/file3\nln -s ../dir1/file1 testdir/dir2/link1\nln -s ../../testdir/dir1 testdir/dir2/link2\nln -s broken testdir/dir2/link3\nmkdir -p build/tools\ncp ../../../testcase/tools/findleaves.py build/tools\ncp: ../../../testcase/tools/findleaves.py: No such file or directory\nomktr: *** [Makefile:18: test1] Error 1\n",
     "status": 2
   },
   "find_command.mk:test1:ninja": {
@@ -2023,7 +2023,7 @@
   },
   "func_backslash.mk:test:direct": {
     "files": [],
-    "output": "PASS\nomktr: Nothing to be done for `test'.\n",
+    "output": "PASS\nomktr: Nothing to be done for 'test'.\n",
     "status": 0
   },
   "func_backslash.mk:test:ninja": {
@@ -2057,7 +2057,7 @@
   },
   "function_command_hash.mk:default:direct": {
     "files": [],
-    "output": "echo \\#include <generated> > out\n/bin/sh: Syntax error: redirection unexpected (expecting word)\n*** [out] Error 2\n    command: echo \\#include <generated> > out\n",
+    "output": "echo \\#include <generated> > out\n/bin/sh: Syntax error: redirection unexpected (expecting word)\nomktr: *** [Makefile:8: out] Error 2\n",
     "status": 2
   },
   "function_command_hash.mk:default:ninja": {
@@ -2104,7 +2104,7 @@
   },
   "if_function_command_hash.mk:default:direct": {
     "files": [],
-    "output": "echo \"/* header */\"; echo \\#define CFG; echo \\#include <configs/sandbox.h> ;\n/bin/sh: Syntax error: \";\" unexpected (expecting word)\n*** [out] Error 2\n    command: echo \"/* header */\"; echo \\#define CFG; echo \\#include <configs/sandbox.h> ;\n",
+    "output": "echo \"/* header */\"; echo \\#define CFG; echo \\#include <configs/sandbox.h> ;\n/bin/sh: Syntax error: \";\" unexpected (expecting word)\nomktr: *** [Makefile:10: out] Error 2\n",
     "status": 2
   },
   "if_function_command_hash.mk:default:ninja": {
@@ -2150,7 +2150,7 @@
   },
   "ifdef_rec_var.mk:default:direct": {
     "files": [],
-    "output": "PASS\n*** No targets.\n",
+    "output": "PASS\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "ifdef_rec_var.mk:default:ninja": {
@@ -2160,7 +2160,7 @@
   },
   "ifdef_ret_in_arg.mk:default:direct": {
     "files": [],
-    "output": "Makefile:6: *** invalid syntax in conditional.\n",
+    "output": "Makefile:6: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "ifdef_ret_in_arg.mk:default:ninja": {
@@ -2182,7 +2182,7 @@
   },
   "ifdef_with_trailing_space.mk:default:direct": {
     "files": [],
-    "output": "PASS\nPASS\nPASS\n*** No targets.\n",
+    "output": "PASS\nPASS\nPASS\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "ifdef_with_trailing_space.mk:default:ninja": {
@@ -2258,7 +2258,7 @@
   },
   "implicit_pattern_rule.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.o', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo.o', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "implicit_pattern_rule.mk:test2:ninja": {
@@ -2295,7 +2295,7 @@
   },
   "implicit_pattern_rule_chain2.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.z', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo.z', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "implicit_pattern_rule_chain2.mk:test2:ninja": {
@@ -2409,7 +2409,7 @@
   },
   "implicit_pattern_rule_warn.sh:script": {
     "files": [],
-    "output": "Makefile:6: warning: implicit rules are deprecated: %.foo\nPASS\nMakefile:6: *** implicit rules are obsolete: %.foo\n",
+    "output": "Makefile:6: warning: implicit rules are deprecated: %.foo\nPASS\nMakefile:6: *** implicit rules are obsolete: %.foo.  Stop.\n",
     "status": 2
   },
   "implicit_prerequisite_only_pattern.mk:test:direct": {
@@ -2447,7 +2447,7 @@
   },
   "include.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "include.mk:test2:ninja": {
@@ -2472,7 +2472,7 @@
   },
   "include_glob.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "include_glob.mk:test2:ninja": {
@@ -2482,7 +2482,7 @@
   },
   "include_glob_order.mk:test1:direct": {
     "files": [],
-    "output": "Makefile:4: *** invalid syntax in conditional.\n",
+    "output": "Makefile:4: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "include_glob_order.mk:test1:ninja": {
@@ -2492,7 +2492,7 @@
   },
   "include_glob_order.mk:test2:direct": {
     "files": [],
-    "output": "Makefile:4: *** invalid syntax in conditional.\n",
+    "output": "Makefile:4: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "include_glob_order.mk:test2:ninja": {
@@ -2517,7 +2517,7 @@
   },
   "include_var.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "include_var.mk:test2:ninja": {
@@ -2772,7 +2772,7 @@
   },
   "multi_explicit_output_patterns_double_colon.mk:test:direct": {
     "files": [],
-    "output": "echo 3 xya\n3 xya\necho 3 ayz\n3 ayz\necho 1 xy\n1 xy\necho 2 yz\n2 yz\n",
+    "output": "echo 3 xya\n3 xya\necho 1 xy\n1 xy\necho 3 ayz\n3 ayz\necho 2 yz\n2 yz\n",
     "status": 0
   },
   "multi_explicit_output_patterns_double_colon.mk:test:ninja": {
@@ -2784,7 +2784,7 @@
   },
   "multi_implicit_output_patterns.mk:default:direct": {
     "files": [],
-    "output": "Makefile:17: *** invalid syntax in conditional.\n",
+    "output": "Makefile:17: *** invalid syntax in conditional.  Stop.\n",
     "status": 2
   },
   "multi_implicit_output_patterns.mk:default:ninja": {
@@ -2840,7 +2840,7 @@
   },
   "multi_pattern_rule.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.o', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo.o', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "multi_pattern_rule.mk:test2:ninja": {
@@ -2907,7 +2907,7 @@
   },
   "multi_suffix_rule.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.o', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo.o', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "multi_suffix_rule.mk:test2:ninja": {
@@ -3099,7 +3099,7 @@
   },
   "nested_function_command_hash.mk:default:direct": {
     "files": [],
-    "output": "{ \techo \"/* header */\"; echo \\#include <generated>; } > out\n/bin/sh: Syntax error: \";\" unexpected (expecting word)\n*** [out] Error 2\n    command: { \techo \"/* header */\"; echo \\#include <generated>; } > out\n",
+    "output": "{ \techo \"/* header */\"; echo \\#include <generated>; } > out\n/bin/sh: Syntax error: \";\" unexpected (expecting word)\nomktr: *** [Makefile:12: out] Error 2\n",
     "status": 2
   },
   "nested_function_command_hash.mk:default:ninja": {
@@ -3175,7 +3175,7 @@
   },
   "ninja_normalized_path.mk:test2:direct": {
     "files": [],
-    "output": "touch a/b\ntouch: a/b: No such file or directory\n*** [a/b] Error 1\n    command: touch a/b\n",
+    "output": "touch a/b\ntouch: a/b: No such file or directory\nomktr: *** [Makefile:11: a/b] Error 1\n",
     "status": 2
   },
   "ninja_normalized_path.mk:test2:ninja": {
@@ -3356,7 +3356,7 @@
   },
   "nothing_to_do.mk:default:direct": {
     "files": [],
-    "output": "omktr: Nothing to be done for `Makefile'.\n",
+    "output": "omktr: Nothing to be done for 'Makefile'.\n",
     "status": 0
   },
   "nothing_to_do.mk:default:ninja": {
@@ -3429,7 +3429,7 @@
   },
   "order_only.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'bar', needed by '<PARENT>'.\n",
+    "output": "omktr: *** No rule to make target 'bar', needed by '<PARENT>'.  Stop.\n",
     "status": 2
   },
   "order_only.mk:test2:ninja": {
@@ -3511,7 +3511,7 @@
   },
   "override_export.mk:test:direct": {
     "files": [],
-    "output": "echo $A\noverride_A\necho $B\nexport_B\necho \n\necho \n\nenv | grep 'override B'\n*** [test] Error 1\n    command: env | grep 'override B'\n",
+    "output": "echo $A\noverride_A\necho $B\nexport_B\necho \n\necho \n\nenv | grep 'override B'\nomktr: *** [Makefile:11: test] Error 1\n",
     "status": 2
   },
   "override_export.mk:test:ninja": {
@@ -3654,7 +3654,7 @@
   },
   "phony_looks_real.sh:script": {
     "files": [],
-    "output": "Makefile:4: warning: PHONY target \"foo/bar\" looks like a real file (contains a \"/\")\nMakefile:4: warning: PHONY target \"foo/baz\" looks like a real file (contains a \"/\")\nEND\nMakefile:4: *** PHONY target \"foo/bar\" looks like a real file (contains a \"/\")\n",
+    "output": "Makefile:4: warning: PHONY target \"foo/bar\" looks like a real file (contains a \"/\")\nMakefile:4: warning: PHONY target \"foo/baz\" looks like a real file (contains a \"/\")\nEND\nMakefile:4: *** PHONY target \"foo/bar\" looks like a real file (contains a \"/\").  Stop.\n",
     "status": 2
   },
   "phony_targets.sh:script": {
@@ -3711,7 +3711,7 @@
   },
   "quine.mk:default:direct": {
     "files": [],
-    "output": "define q\n$$(info define q)\n$$(info $$(subst $$$$,$$$$$$$$,$$q))\n$$(info endef)\n$$(info $$$$(eval $$$$q))\nendef\n$(eval $q)\n*** No targets.\n",
+    "output": "define q\n$$(info define q)\n$$(info $$(subst $$$$,$$$$$$$$,$$q))\n$$(info endef)\n$$(info $$$$(eval $$$$q))\nendef\n$(eval $q)\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "quine.mk:default:ninja": {
@@ -3721,41 +3721,41 @@
   },
   "readonly_global.sh:script": {
     "files": [],
-    "output": "Testcase: = = =\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: = += =\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: = := =\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: = := :=\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: = := +=\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: := := :=\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: := := +=\nMakefile:3: *** cannot assign to readonly variable: FOO\nTestcase: := := =\nMakefile:3: *** cannot assign to readonly variable: FOO\n",
+    "output": "Testcase: = = =\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: = += =\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: = := =\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: = := :=\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: = := +=\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: := := :=\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: := := +=\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\nTestcase: := := =\nMakefile:3: *** cannot assign to readonly variable: FOO.  Stop.\n",
     "status": 2
   },
   "readonly_global_missing.sh:script": {
     "files": [],
-    "output": "Makefile:2: *** unknown variable: FOO\n",
+    "output": "Makefile:2: *** unknown variable: FOO.  Stop.\n",
     "status": 2
   },
   "readonly_rule.sh:script": {
     "files": [],
-    "output": "Testcase: := := +=\nMakefile:4: *** cannot assign to readonly variable: FOO\n",
+    "output": "Testcase: := := +=\nMakefile:4: *** cannot assign to readonly variable: FOO.  Stop.\n",
     "status": 2
   },
   "readonly_rule_missing.sh:script": {
     "files": [],
-    "output": "Makefile:2: *** unknown variable: FOO\n",
+    "output": "Makefile:2: *** unknown variable: FOO.  Stop.\n",
     "status": 2
   },
   "real_no_cmds.sh:script": {
     "files": [
       "out"
     ],
-    "output": "Makefile:9: warning: target \"out/bad.baz\" has no commands. Should \"out/bad.bar\" be using .KATI_IMPLICIT_OUTPUTS?\nEND\nMakefile:9: *** target \"out/bad.baz\" has no commands. Should \"out/bad.bar\" be using .KATI_IMPLICIT_OUTPUTS?\n",
+    "output": "Makefile:9: warning: target \"out/bad.baz\" has no commands. Should \"out/bad.bar\" be using .KATI_IMPLICIT_OUTPUTS?\nEND\nMakefile:9: *** target \"out/bad.baz\" has no commands. Should \"out/bad.bar\" be using .KATI_IMPLICIT_OUTPUTS?.  Stop.\n",
     "status": 2
   },
   "real_no_cmds_or_deps.sh:script": {
     "files": [
       "out"
     ],
-    "output": "Makefile:5: warning: target \"out/bad\" has no commands or deps that could create it\nEND\nMakefile:5: *** target \"out/bad\" has no commands or deps that could create it\n",
+    "output": "Makefile:5: warning: target \"out/bad\" has no commands or deps that could create it\nEND\nMakefile:5: *** target \"out/bad\" has no commands or deps that could create it.  Stop.\n",
     "status": 2
   },
   "real_to_phony.sh:script": {
     "files": [],
-    "output": "Makefile:3: warning: real file \"foo\" depends on PHONY target \"bar\"\nEND\nMakefile:3: *** real file \"foo\" depends on PHONY target \"bar\"\n",
+    "output": "Makefile:3: warning: real file \"foo\" depends on PHONY target \"bar\"\nEND\nMakefile:3: *** real file \"foo\" depends on PHONY target \"bar\".  Stop.\n",
     "status": 2
   },
   "realpath.mk:test:direct": {
@@ -3855,7 +3855,7 @@
   },
   "recursive_self_reference.mk:default:direct": {
     "files": [],
-    "output": "Makefile:3: *** Recursive variable \"A\" references itself (eventually).\n",
+    "output": "Makefile:3: *** Recursive variable \"A\" references itself (eventually).  Stop.\n",
     "status": 2
   },
   "recursive_self_reference.mk:default:ninja": {
@@ -3865,7 +3865,7 @@
   },
   "recursive_self_reference_call.mk:default:direct": {
     "files": [],
-    "output": "Makefile:7: *** missing separator. Start recipe lines with a tab.\n",
+    "output": "Makefile:7: *** missing separator. Start recipe lines with a tab.  Stop.\n",
     "status": 2
   },
   "recursive_self_reference_call.mk:default:ninja": {
@@ -3914,7 +3914,7 @@
   },
   "segfault_stack_overflow.sh:script": {
     "files": [],
-    "output": "Makefile:1: *** Recursive variable \"a\" references itself (eventually).\n",
+    "output": "Makefile:1: *** Recursive variable \"a\" references itself (eventually).  Stop.\n",
     "status": 2
   },
   "semi_in_var.mk:default:direct": {
@@ -4003,7 +4003,7 @@
   },
   "shellflags.mk:test:direct": {
     "files": [],
-    "output": "flags=-ec\n*** [test] Error 1\n    command: false\n",
+    "output": "flags=-ec\nomktr: *** [Makefile:4: test] Error 1\n",
     "status": 2
   },
   "shellflags.mk:test:ninja": {
@@ -4069,7 +4069,7 @@
   },
   "shellstatus_readonly.mk:test:direct": {
     "files": [],
-    "output": "Makefile:4: *** cannot assign to readonly variable: .SHELLSTATUS\n",
+    "output": "Makefile:4: *** cannot assign to readonly variable: .SHELLSTATUS.  Stop.\n",
     "status": 2
   },
   "shellstatus_readonly.mk:test:ninja": {
@@ -4301,7 +4301,7 @@
   },
   "suffix_rule.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.o', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target 'foo.o', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "suffix_rule.mk:test2:ninja": {
@@ -4311,7 +4311,7 @@
   },
   "suffix_rule_warn.sh:script": {
     "files": [],
-    "output": "Makefile:3: warning: suffix rules are deprecated: .c.o\nPASS\nMakefile:3: *** suffix rules are obsolete: .c.o\n",
+    "output": "Makefile:3: warning: suffix rules are deprecated: .c.o\nPASS\nMakefile:3: *** suffix rules are obsolete: .c.o.  Stop.\n",
     "status": 2
   },
   "suffix_subst.mk:test:direct": {
@@ -4514,7 +4514,7 @@
   },
   "terms_in_parens.mk:default:direct": {
     "files": [],
-    "output": "(PA,SS)\n{PA,SS}\n*** No targets.\n",
+    "output": "(PA,SS)\n{PA,SS}\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "terms_in_parens.mk:default:ninja": {
@@ -4524,7 +4524,7 @@
   },
   "test_version.mk:default:direct": {
     "files": [],
-    "output": "4.2.1\n*** No targets.\n",
+    "output": "4.2.1\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "test_version.mk:default:ninja": {
@@ -4536,7 +4536,7 @@
     "files": [
       "bar"
     ],
-    "output": "Makefile:4: warning: real file \"out/foo\" depends on PHONY target \"bar\"\nEND\nMakefile:4: *** real file \"out/foo\" depends on PHONY target \"bar\"\n",
+    "output": "Makefile:4: warning: real file \"out/foo\" depends on PHONY target \"bar\"\nEND\nMakefile:4: *** real file \"out/foo\" depends on PHONY target \"bar\".  Stop.\n",
     "status": 2
   },
   "touch_mode.sh:script": {
@@ -4575,7 +4575,7 @@
   },
   "unmatched_paren2.mk:test:direct": {
     "files": [],
-    "output": "Makefile:6: *** unterminated variable reference.\n",
+    "output": "Makefile:6: *** unterminated variable reference.  Stop.\n",
     "status": 2
   },
   "unmatched_paren2.mk:test:ninja": {
@@ -4785,7 +4785,7 @@
   },
   "variable_location.mk:default:direct": {
     "files": [],
-    "output": "KATI_variable_location: <unknown>:0\nKATI_variable_location: Makefile:1\nKATI_variable_location: Makefile:2\nKATI_variable_location: Makefile:6\nKATI_variable_location: Makefile:9\nKATI_variable_location: Makefile:10\nKATI_variable_location: Makefile:11\nKATI_variable_location: Makefile:13\nKATI_variable_location: Makefile:15\nKATI_variable_location: Makefile:16\nKATI_variable_location: Makefile:17\nKATI_variable_location: Makefile:18 Makefile:19\n*** No targets.\n",
+    "output": "KATI_variable_location: <unknown>:0\nKATI_variable_location: Makefile:1\nKATI_variable_location: Makefile:2\nKATI_variable_location: Makefile:6\nKATI_variable_location: Makefile:9\nKATI_variable_location: Makefile:10\nKATI_variable_location: Makefile:11\nKATI_variable_location: Makefile:13\nKATI_variable_location: Makefile:15\nKATI_variable_location: Makefile:16\nKATI_variable_location: Makefile:17\nKATI_variable_location: Makefile:18 Makefile:19\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "variable_location.mk:default:ninja": {
@@ -4795,7 +4795,7 @@
   },
   "variables.mk:default:direct": {
     "files": [],
-    "output": ".VARIABLES (from make): BEFORE EVALUABLE LOOKS_LIKE_A_FUNCTION_1 LOOKS_LIKE_A_FUNCTION_2 NOT_A_FUNCTION_1 NOT_A_FUNCTION_2 ONE THE_EDGE_CASE_1 THE_EDGE_CASE_2 THE_EDGE_CASE_3 THE_EDGE_CASE_4 THE_EDGE_CASE_5\n.VARIABLES (hard coded): BEFORE EVALUABLE LOOKS_LIKE_A_FUNCTION_1 LOOKS_LIKE_A_FUNCTION_2 NOT_A_FUNCTION_1 NOT_A_FUNCTION_2 ONE THE_EDGE_CASE_1 THE_EDGE_CASE_2 THE_EDGE_CASE_3 THE_EDGE_CASE_4 THE_EDGE_CASE_5\n.KATI_SYMBOLS: BEFORE EVALUABLE NOT_A_FUNCTION_1 NOT_A_FUNCTION_2 ONE\n*** No targets.\n",
+    "output": ".VARIABLES (from make): BEFORE EVALUABLE LOOKS_LIKE_A_FUNCTION_1 LOOKS_LIKE_A_FUNCTION_2 NOT_A_FUNCTION_1 NOT_A_FUNCTION_2 ONE THE_EDGE_CASE_1 THE_EDGE_CASE_2 THE_EDGE_CASE_3 THE_EDGE_CASE_4 THE_EDGE_CASE_5\n.VARIABLES (hard coded): BEFORE EVALUABLE LOOKS_LIKE_A_FUNCTION_1 LOOKS_LIKE_A_FUNCTION_2 NOT_A_FUNCTION_1 NOT_A_FUNCTION_2 ONE THE_EDGE_CASE_1 THE_EDGE_CASE_2 THE_EDGE_CASE_3 THE_EDGE_CASE_4 THE_EDGE_CASE_5\n.KATI_SYMBOLS: BEFORE EVALUABLE NOT_A_FUNCTION_1 NOT_A_FUNCTION_2 ONE\nomktr: *** No targets.  Stop.\n",
     "status": 2
   },
   "variables.mk:default:ninja": {
@@ -4820,7 +4820,7 @@
   },
   "vpath.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo', needed by 'bar'.\n",
+    "output": "omktr: *** No rule to make target 'foo', needed by 'bar'.  Stop.\n",
     "status": 2
   },
   "vpath.mk:test2:ninja": {
@@ -4830,7 +4830,7 @@
   },
   "vpath.mk:test:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo', needed by 'bar'.\n",
+    "output": "omktr: *** No rule to make target 'foo', needed by 'bar'.  Stop.\n",
     "status": 2
   },
   "vpath.mk:test:ninja": {
@@ -4860,7 +4860,7 @@
   },
   "vpath_directive.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.c', needed by 'bar'.\n",
+    "output": "omktr: *** No rule to make target 'foo.c', needed by 'bar'.  Stop.\n",
     "status": 2
   },
   "vpath_directive.mk:test2:ninja": {
@@ -4870,7 +4870,7 @@
   },
   "vpath_directive.mk:test:direct": {
     "files": [],
-    "output": "*** No rule to make target 'foo.c', needed by 'bar'.\n",
+    "output": "omktr: *** No rule to make target 'foo.c', needed by 'bar'.  Stop.\n",
     "status": 2
   },
   "vpath_directive.mk:test:ninja": {
@@ -4916,7 +4916,7 @@
   },
   "warn_extra_trailings.mk:default:direct": {
     "files": [],
-    "output": "Makefile:4: extraneous text after `else' directive\nMakefile:6: *** missing `endif'.\n",
+    "output": "Makefile:4: extraneous text after `else' directive\nMakefile:6: *** missing `endif'.  Stop.\n",
     "status": 2
   },
   "warn_extra_trailings.mk:default:ninja": {
@@ -4967,12 +4967,12 @@
   },
   "werror_find_emulator.sh:script": {
     "files": [],
-    "output": "Makefile:1: FindEmulator: find: `does/not/exist': No such file or directory\nomktr: Nothing to be done for `all'.\nClean exit\nMakefile:1: FindEmulator: find: `does/not/exist': No such file or directory\n",
+    "output": "Makefile:1: FindEmulator: find: `does/not/exist': No such file or directory\nomktr: Nothing to be done for 'all'.\nClean exit\nMakefile:1: FindEmulator: find: `does/not/exist': No such file or directory\n",
     "status": 2
   },
   "werror_overriding_commands.sh:script": {
     "files": [],
-    "output": "Makefile:5: warning: overriding commands for target `foo'\nMakefile:3: warning: ignoring old commands for target `foo'\nPASS\nClean exit\nMakefile:5: *** overriding commands for target `foo', previously defined at Makefile:3\n",
+    "output": "Makefile:5: warning: overriding commands for target `foo'\nMakefile:3: warning: ignoring old commands for target `foo'\nPASS\nClean exit\nMakefile:5: *** overriding commands for target `foo', previously defined at Makefile:3.  Stop.\n",
     "status": 2
   },
   "what_if.sh:script": {
@@ -5089,7 +5089,7 @@
   },
   "wildcard_target.mk:test2:direct": {
     "files": [],
-    "output": "*** No rule to make target '*.x', needed by 'test2'.\n",
+    "output": "omktr: *** No rule to make target '*.x', needed by 'test2'.  Stop.\n",
     "status": 2
   },
   "wildcard_target.mk:test2:ninja": {
@@ -5184,7 +5184,7 @@
   },
   "writable.sh:script": {
     "files": [],
-    "output": "Makefile:6: warning: writing to readonly directory: \"foo.c\"\nMakefile:7: warning: writing to readonly directory: \"foo.h\"\nEND\nMakefile:6: *** writing to readonly directory: \"foo.c\"\n",
+    "output": "Makefile:6: warning: writing to readonly directory: \"foo.c\"\nMakefile:7: warning: writing to readonly directory: \"foo.h\"\nEND\nMakefile:6: *** writing to readonly directory: \"foo.c\".  Stop.\n",
     "status": 2
   }
 }
