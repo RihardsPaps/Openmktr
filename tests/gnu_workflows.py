@@ -920,6 +920,23 @@ class Workflows(unittest.TestCase):
         self.assertIn("a.c", p.stdout)
         self.assertFalse((self.cwd / "child/a.o").exists())
 
+    def test_automake_template_guard_is_distinct_from_unknown_submake(self):
+        for goal, expected in (("am--refresh", 0), ("build-child", 2)):
+            with self.subTest(goal=goal):
+                self.tree("am__configure_deps = configure.ac\nall: Makefile.in app.o\n"
+                          "Makefile.in: configure.ac\n"
+                          "\t@for dep in $?; do case '$(am__configure_deps)' in "
+                          "*$$dep*) (cd .. && $(MAKE) " + goal + ");; esac; done\n"
+                          "app.o: app.c\n\tclang -c app.c -o app.o\n",
+                          **{"app.c": "int x;", "configure.ac": ""})
+                p = self.build(DIRECT, "--strict-coverage", "--compdb=-",
+                               "--compdb-recursive", "all", status=expected)
+                if expected:
+                    self.assertIn("unresolved submake", p.stderr)
+                else:
+                    self.assertIn("coverage 1/1", p.stderr)
+                self.assertFalse((self.cwd / "app.o").exists())
+
     def test_static_secondary_stem_keeps_directory(self):
         for mode in ENGINES:
             with self.subTest(mode=mode):

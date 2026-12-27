@@ -1172,12 +1172,18 @@ void InspectNode(const DepNode& node,
         // them as if they were unconditional compilation subtrees.
         const auto target = Basename(node.output.str());
         const auto line = TrimSpace(command.display_cmd);
-        const bool repair =
-            HasPrefix(line, "test ") || HasPrefix(line, "if ") ||
-            HasPrefix(line, "case ") || HasPrefix(line, "am__cd=") ||
-            HasPrefix(line, "am__q=");
-        if ((repair && (target == "Makefile.in" || target == "Makefile" ||
-                        target == "config.h" || target == "config.status")) ||
+        const bool refresh = line.find(" am--refresh") != line.npos;
+        const bool template_refresh = target == "Makefile.in" && refresh &&
+                                      HasPrefix(line, "for dep in ") &&
+                                      line.find("case ") != line.npos &&
+                                      line.find("$dep") != line.npos;
+        const bool configuration_refresh =
+            (target == "Makefile" || target == "config.status") && refresh &&
+            (HasPrefix(line, "case ") || HasPrefix(line, "cd "));
+        const bool header_refresh = target == "config.h" &&
+                                    HasPrefix(line, "test -f ") &&
+                                    line.find(" stamp-h") != line.npos;
+        if (template_refresh || configuration_refresh || header_refresh ||
             (HasPrefix(line, "test -f ") && HasSuffix(line, "/.dirstamp")))
           continue;
       }
