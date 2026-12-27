@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Identify explicit recursive recipe references before expansion.
 // Use all normal prerequisites for $? on phony targets in both modes.
 // Reuse proven compiler recipe purity across equivalent live bindings.
 // Respect scoped unexports when reusing literal recipe environments.
@@ -194,9 +195,11 @@ bool CanonicalPreparationSafe(const DepNode&,
 #include "graph_optimization.h"
 #include "jobserver.h"
 #include "log.h"
+#include "ninja.h"
 #include "process.h"
 #include "recipe_preparation.h"
 #include "recipe_state.h"
+#include "recursive_cache.h"
 #include "resolved_graph.h"
 #include "stats.h"
 #include "strutil.h"
@@ -3386,6 +3389,41 @@ static bool IsSimpleCompileRecipe(const Command& command) {
   return compile;
 }
 
+// Deferred archive lists can contain wildcard reads. Expand them in the
+// usual post-prerequisite context before comparing commands. Only literal
+// archive tools qualify. A wrapper or a different member list must run.
+static std::string ArchiveRecipe(const std::vector<Command>& commands) {
+  std::string key;
+  bool archive = false;
+  for (const auto& command : commands) {
+    auto line = TrimSpace(command.cmd);
+    if (command.ignore_error || command.shell != "/bin/sh" ||
+        command.shellflag != "-c" ||
+        line.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+- \t") != line.npos)
+      return {};
+    if (HasPrefix(line, "ar ") || HasPrefix(line, "llvm-ar "))
+      archive = true;
+    else if (!HasPrefix(line, "rm -f ") && !HasPrefix(line, "ranlib ") &&
+             !HasPrefix(line, "llvm-ranlib "))
+      return {};
+    AppendGraphString(line, &key);
+    for (const auto& value : command.environment) {
+      if (!HasPrefix(value, "PREFIX=") && !HasPrefix(value, "DESTDIR=") &&
+          !HasPrefix(value, "prefix=") && !HasPrefix(value, "MAKEFLAGS=") &&
+          !HasPrefix(value, "MAKEOVERRIDES="))
+        AppendGraphString(value, &key);
+    }
+    for (const auto& name : command.unset_environment)
+      AppendGraphString(name, &key);
+  }
+  if (!archive)
+    return {};
+  AppendGraphString(CompilerRecord::SearchPathIdentity(), &key);
+  return "OMKTR_RECIPE1\narchive:" + GraphDigest(key) + "\n";
+}
+
 static int ExpandOrRunRuntimeRecipe(const char* path,
                                     bool admitted,
                                     std::vector<Command>* expansion,
@@ -3781,6 +3819,18 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
       unlink((owner + ".reads-pending").c_str());
     }
   }
+  std::string archive;
+  if (!owner.empty() && HasSuffix(node.output.str(), ".a") && !node.is_phony &&
+      !node.oneshell && expanded.size() > 1) {
+    archive = ArchiveRecipe(expanded);
+    const char* current = getenv("OMKTR_CURRENT_ARCHIVE");
+    if (!archive.empty() && current && owner == current) {
+      std::string previous;
+      if (ReadRecipeOutputReceipt(owner + ".archive", 4096, &previous) &&
+          previous == archive + GetFileIdentity(node.output.str()))
+        return 0;
+    }
+  }
   const bool needs_admission =
       admission->held() &&
       std::any_of(expanded.begin(), expanded.end(), [](const Command& command) {
@@ -3838,6 +3888,11 @@ static int ExpandOrRunRuntimeRecipe(const char* path,
         -1, &command.environment, &command.unset_environment);
     if (status && !command.ignore_error)
       return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  }
+  if (!archive.empty()) {
+    const auto output = GetFileIdentity(node.output.str());
+    if (output != "missing" && output != "unreadable")
+      WriteNinjaRecipeState(owner + ".archive", archive + output);
   }
   return 0;
 }
@@ -3991,6 +4046,49 @@ static bool IsRecursiveTransportVariable(std::string_view name) {
          name == "KATI_RUNTIME_CONTEXT_FD" || name == "KATI_GRAPH_SETTINGS";
 }
 
+// Stage assignments reach the launcher through env.sh. A literal compile
+// or archive operation already includes any expanded path in its arguments.
+// Keep the complete export prefix for wrappers, shell reads and submakes.
+static bool StageIndependent(const Command& command) {
+  if (command.shell != "/bin/sh" || command.shellflag != "-c")
+    return false;
+  CompileAction action;
+  ParseCompileAction(command.cmd, &action);
+  if (action.staging_independent) {
+    // A project-local executable may be a wrapper named after its driver.
+    const auto command_line = TrimSpace(command.cmd);
+    const auto tool = command_line.substr(0, command_line.find_first_of(" \t"));
+    return tool.find('/') == tool.npos || HasPrefix(tool, "/usr/bin/");
+  }
+  // Also cover static archive recipes with a conditional ranlib and
+  // simple header generation. Reject substitutions and unknown executables.
+  std::string text(TrimSuffix(TrimSpace(command.cmd), ">/dev/null 2>&1"));
+  if (text.find_first_of("$`'\"") != text.npos)
+    return false;
+  for (char& c : text)
+    if (c == '\\' || c == '\n')
+      c = ' ';
+  for (size_t begin = 0; begin < text.size();) {
+    const auto end = text.find_first_of(";&|()", begin);
+    auto statement =
+        TrimSpace(std::string_view(text).substr(begin, end - begin));
+    for (auto keyword : {"if ", "then ", "else "})
+      if (HasPrefix(statement, keyword))
+        statement = TrimSpace(statement.substr(strlen(keyword)));
+    const auto tool = statement.substr(0, statement.find_first_of(" \t"));
+    if (!tool.empty() && tool != "ar" && tool != "ranlib" &&
+        tool != "llvm-ar" && tool != "llvm-ranlib" && tool != "rm" &&
+        tool != "cp" && tool != "sed" && tool != "test" && tool != "echo" &&
+        tool != "fi" && tool != "if" && tool != "then" && tool != "mkdir" &&
+        tool != "true")
+      return false;
+    if (end == text.npos)
+      break;
+    begin = end + 1;
+  }
+  return true;
+}
+
 static void ExportRecursiveEnvironment(Command* command, Evaluator* ev) {
   // General exports were captured once by CommandEvaluator. Add only the
   // live recursive transport and encode the immutable shell prefix here.
@@ -4006,6 +4104,7 @@ static void ExportRecursiveEnvironment(Command* command, Evaluator* ev) {
     std::string prefix;
     for (const std::string& name : command->unset_environment)
       prefix += "unset " + ShellQuote(name) + "; ";
+    std::optional<bool> stage_independent;
     for (const std::string& value : command->environment) {
       const size_t equal = value.find('=');
       const std::string name = value.substr(0, equal);
@@ -4013,6 +4112,14 @@ static void ExportRecursiveEnvironment(Command* command, Evaluator* ev) {
       const Vars* scope = ev->current_scope();
       const Symbol symbol = Intern(name);
       const VarOrigin origin = ev->PeekVar(symbol)->Origin();
+      if ((name == "PREFIX" || name == "prefix" || name == "DESTDIR") &&
+          origin == VarOrigin::COMMAND_LINE &&
+          !(scope && scope->count(symbol))) {
+        if (!stage_independent)
+          stage_independent = StageIndependent(*command);
+        if (*stage_independent)
+          continue;
+      }
       const auto text = std::string_view(value).substr(equal + 1);
       // Ambient values already reach Ninja's recipe process. Keep explicit
       // exports and changed inherited definitions in the stable command,
@@ -4752,6 +4859,7 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
     command.ignore_error = prefixes.ignore_error || n.ignore_errors;
   };
 
+  bool recursive_script = false;
   std::string script;
   const auto& groups = n.DoubleColon().for_cmd;
   for (size_t i = 0; i < n.cmds.size(); ++i) {
@@ -4761,6 +4869,9 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
         group != double_colon_group)
       continue;
     Value* v = n.cmds[i];
+    const bool recursive =
+        (g_flags.is_dry_run || g_flags.is_touch) && v->ReferencesMake();
+    recursive_script |= recursive;
     ev_->set_loc(v->Location());
     const std::string expanded = ExpandDeferredAssignments(v->Eval(ev_), ev_);
     if (n.oneshell) {
@@ -4775,6 +4886,7 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
     }
     // Prefixes on the recipe apply to every line it expands into.
     CommandPrefixes prefixes;
+    prefixes.force_run = recursive;
     auto lines = prefixes.Parse(expanded);
     while (!lines.empty()) {
       size_t lf_count = 0;
@@ -4785,8 +4897,11 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
       lines.remove_prefix(end + 1);
     }
   }
-  if (n.oneshell)
-    append(script, {}, double_colon_group);
+  if (n.oneshell) {
+    CommandPrefixes prefixes;
+    prefixes.force_run = recursive_script;
+    append(script, prefixes, double_colon_group);
+  }
 
   // SHELL and .SHELLFLAGS may be target-specific. Capture their effective
   // values while the target-specific scope is active so direct execution and

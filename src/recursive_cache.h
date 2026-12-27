@@ -53,7 +53,8 @@ class CompilerRecord {
 
  private:
   bool Inputs(const std::vector<std::string>& discovered,
-              std::string* digest) const;
+              std::string* digest,
+              std::string* prior_digest = nullptr) const;
   bool tracked_ = false;
   struct Depfile {
     std::string path;

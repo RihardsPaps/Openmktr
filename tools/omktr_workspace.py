@@ -469,6 +469,28 @@ def restore_archive(archive_path, staging=None):
         return manifest
 
 
+def record_restore(workspace, manifest, content):
+    """Bind verified regular files to their prior stat identities for Portage."""
+    def fields(values):
+        dev, ino, mode, size, mtime, ctime = values
+        return ":".join(map(str, (dev, ino, mode, size, *divmod(mtime, 10**9),
+                                  *divmod(ctime, 10**9))))
+
+    fd, temporary = tempfile.mkstemp(prefix=".identities-", dir=workspace)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as out:
+            for name, entry in manifest["entries"].items():
+                if entry["kind"] != "file":
+                    continue
+                before = entry["identity"]
+                after = identity((content / name).lstat())
+                if after[2:5] == before[2:5]:
+                    out.write(f"{fields(after)} {fields(before)}\n")
+        os.replace(temporary, workspace / "restore-identities")
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def unpack(workspace, state):
     if not state.get("packed"):
         return
@@ -485,6 +507,7 @@ def unpack(workspace, state):
         if content.exists():
             remove_owned(content, workspace)
         staging.rename(content)
+        record_restore(workspace, manifest, content)
         state["packed"] = False
         atomic_json(workspace / "inputs.json", manifest["inputs"])
         state["last_used"] = time.time()

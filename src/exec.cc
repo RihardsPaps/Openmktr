@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve named output ages, preview semantics and per-output ownership.
 // Check whether a relink needs its missing intermediate before skipping it.
 // Keep phony targets independent of same-named files during execution.
 // Reuse proven compiler recipe purity across equivalent live bindings.
@@ -173,11 +174,15 @@ class Executor {
   };
 
  public:
-  explicit Executor(Evaluator* ev, bool parallel, bool runtime_bootstrap)
+  explicit Executor(Evaluator* ev,
+                    bool parallel,
+                    bool runtime_bootstrap,
+                    bool remaking_includes)
       : ce_(ev),
         job_limit_(std::max(1, g_flags.num_jobs)),
         parallel_(parallel && job_limit_ > 1),
-        runtime_bootstrap_(runtime_bootstrap) {
+        runtime_bootstrap_(runtime_bootstrap),
+        remaking_includes_(remaking_includes) {
     shell_ = ev->GetShell();
     shellflag_ = ev->GetShellFlag();
   }
@@ -204,6 +209,8 @@ class Executor {
         if (completed != done_.end())
           timestamp = completed->second.timestamp;
       }
+      if (dep.second->grouped && timestamp != FileStamp::Updated())
+        timestamp = FileStamp::Read(dep.first.c_str());
       if (dep.second->is_phony)
         return "phony";
       if (IsWhatIf(dep.second->output))
@@ -393,8 +400,8 @@ class Executor {
     std::lock_guard<std::mutex> lock(state_mu_);
     visit.node.execution_updated = timestamp == FileStamp::Updated();
     if (outcome == NodeOutcome::Built && visit.node.intermediate &&
-        !visit.node.precious)
-      built_intermediate_ = true;
+        !visit.node.precious && !visit.output.exists())
+      built_intermediate_.insert(visit.node.output);
     return *visit.state = {outcome, timestamp};
   }
 
@@ -511,8 +518,8 @@ class Executor {
       // while the producer's chosen output keeps its old timestamp (glibc's
       // subdirectory stamps do this). Observe that file after the producer
       // completes instead of substituting the chosen output's timestamp.
-      if (!order_only && !d.second->is_phony &&
-          !(d.first == d.second->output)) {
+      if (!order_only && !d.second->is_phony && ts != FileStamp::Updated() &&
+          (d.second->grouped || !(d.first == d.second->output))) {
         const FileStamp named_ts = FileStamp::Read(d.first.c_str());
         if (named_ts.exists())
           ts = named_ts;
@@ -671,12 +678,6 @@ class Executor {
       return Complete(visit, NodeOutcome::Failed, output_ts);
     }
 
-    // Touch mode skips phony recipes. Real files are touched below, after
-    // checking whether their prerequisites actually require an update.
-    if (g_flags.is_touch && n.is_phony) {
-      return Complete(visit, NodeOutcome::Succeeded, output_ts);
-    }
-
     // Recursive Kati recipes are different: their visible output is often an
     // already-existing directory, while the recipe creates an aggregate file
     // below it. Ordinary targets can take the timestamp fast path without
@@ -770,26 +771,6 @@ class Executor {
     for (size_t group = 0; group < n.DoubleColon().inputs.size(); ++group)
       group_needs_build.push_back(
           double_colon_group_needs_build(group, output_ts));
-
-    if (g_flags.is_touch && !n.cmds.empty() && !output_is_directory &&
-        (group_needs_build.empty() ||
-         std::any_of(group_needs_build.begin(), group_needs_build.end(),
-                     [](bool dirty) { return dirty; }))) {
-      ScopedFilesystemEffect effect;
-      if (n.vpath_provider.IsValid()) {
-        n.vpath_discarded.store(true, std::memory_order_release);
-        struct stat st;
-        if (lstat(n.output.c_str(), &st) == 0 && S_ISLNK(st.st_mode) &&
-            unlink(n.output.c_str()) != 0)
-          PERROR("unlink %s", n.output.c_str());
-      }
-      const int fd = open(n.output.c_str(), O_WRONLY | O_CREAT, 0666);
-      if (fd < 0 || close(fd) != 0 ||
-          utimensat(AT_FDCWD, n.output.c_str(), nullptr, 0) < 0)
-        PERROR("touch %s", n.output.c_str());
-      const FileStamp touched_ts = FileStamp::Read(n.output.c_str());
-      return Complete(visit, NodeOutcome::Succeeded, touched_ts);
-    }
 
     // Expand only the recipes of groups that were dirty before any recipe
     // runs. Expansion itself can invoke $(shell), $(file), or $(error).
@@ -892,7 +873,7 @@ class Executor {
       if (n.DoubleColon().inputs.empty() || any_group_needs_build) {
         for (const auto& command : commands) {
           if (!g_flags.explain && !g_flags.print_database &&
-              !runtime_bootstrap_ &&
+              !remaking_includes_ &&
               IsRecursiveKatiCommand(command.display_cmd)) {
             int status = QuerySubmake(command);
             if (status == 2) {
@@ -907,8 +888,7 @@ class Executor {
       }
       if (pending) {
         needs_build_.store(true, std::memory_order_relaxed);
-        if (g_flags.explain)
-          logical_ts = FileStamp::Updated();
+        logical_ts = FileStamp::Updated();
       }
       const char* reason =
           command_changed && output_ts.exists() ? compiler_reason
@@ -937,19 +917,23 @@ class Executor {
 
     bool node_failed = false;
     bool ran_recipe = false;
+    bool touch_output = false;
     bool ignored_failure = false;
     const bool dry_run = g_flags.is_dry_run;
     // Expansion (including export side effects) is complete. Only a real
     // command can leave a partial output for interruption cleanup.
     std::string output_stamp;
-    if (!dry_run && !n.is_phony && !n.precious &&
+    const bool track_outputs =
+        !dry_run && !n.is_phony &&
         !std::all_of(commands.begin(), commands.end(),
-                     [&](const Command& c) { return IsNoop(c); }))
+                     [&](const Command& c) { return IsNoop(c); });
+    if (track_outputs && !n.precious)
       output_stamp = GetOutputStamp(n.output.str());
     std::vector<std::pair<Symbol, std::string>> peers;
-    if (n.grouped && !output_stamp.empty())
+    if (n.grouped && track_outputs)
       for (Symbol peer : n.implicit_outputs)
-        peers.emplace_back(peer, GetOutputStamp(peer.str()));
+        if (!n.PreciousPeer(peer))
+          peers.emplace_back(peer, GetOutputStamp(peer.str()));
     if (!dry_run)
       record.Prepare(&commands);
     for (const Command& command : commands) {
@@ -960,13 +944,17 @@ class Executor {
         break;
       }
       saw_command_.store(true, std::memory_order_relaxed);
+      if (g_flags.is_touch && !command.force_run) {
+        touch_output = !n.is_phony && !output_is_directory;
+        continue;
+      }
       const bool recursive = IsRecursiveKatiCommand(command.cmd);
       if (dry_run) {
         std::lock_guard<std::mutex> lock(output_mu_);
         if (!command.cmd.empty())
           printf("%s\n", command.cmd.c_str());
         fflush(stdout);
-        if (!recursive && !command.force_run)
+        if (!command.force_run || g_flags.managed_arg || remaking_includes_)
           continue;
       } else if (command.echo && !command.cmd.empty()) {
         if (command.verbose)
@@ -1019,8 +1007,9 @@ class Executor {
       }
       // An interrupted Ninja parent can close the diagnostics pipe. Finish
       // cleanup before a write to stderr can terminate this submake.
-      if ((interrupted || n.delete_on_error) && !output_stamp.empty()) {
-        DeleteChangedOutput(n.output.str(), output_stamp);
+      if (interrupted || n.delete_on_error) {
+        if (!output_stamp.empty())
+          DeleteChangedOutput(n.output.str(), output_stamp);
         for (const auto& peer : peers)
           DeleteChangedOutput(peer.first.str(), peer.second);
       }
@@ -1036,8 +1025,30 @@ class Executor {
       break;
     }
 
+    if (touch_output && !node_failed) {
+      if (dry_run) {
+        std::lock_guard<std::mutex> lock(output_mu_);
+        printf("touch %s\n", n.output.c_str());
+      } else {
+        ScopedFilesystemEffect effect;
+        if (n.vpath_provider.IsValid()) {
+          n.vpath_discarded.store(true, std::memory_order_release);
+          struct stat st;
+          if (lstat(n.output.c_str(), &st) == 0 && S_ISLNK(st.st_mode) &&
+              unlink(n.output.c_str()) != 0)
+            PERROR("unlink %s", n.output.c_str());
+        }
+        const int fd = open(n.output.c_str(), O_WRONLY | O_CREAT, 0666);
+        if (fd < 0 || close(fd) != 0 ||
+            utimensat(AT_FDCWD, n.output.c_str(), nullptr, 0) < 0)
+          PERROR("touch %s", n.output.c_str());
+        ran_recipe = true;
+      }
+    }
+
     // An ignored error still cannot certify a previous compiler output.
-    if (ran_recipe && !node_failed && !ignored_failure && record.tracked())
+    if (!g_flags.is_touch && ran_recipe && !node_failed && !ignored_failure &&
+        record.tracked())
       record.Save(n.output.str());
     if (ran_recipe && !node_failed && !bootstrap_owner.empty()) {
       if (ignored_failure || bootstrap_identity.empty()) {
@@ -1055,6 +1066,8 @@ class Executor {
     // A successful recipe counts as updating its target for this invocation,
     // even if it deliberately leaves no file behind (Automake's force rules
     // are a common example).  Dependents must observe that logical update.
+    if (dry_run && !commands.empty())
+      completed_ts = FileStamp::Updated();
     if (ran_recipe && !node_failed && completed_ts == kNotExist)
       completed_ts = FileStamp::Updated();
     return Complete(visit,
@@ -1228,7 +1241,18 @@ class Executor {
             done_.size(), built, compiler_checks_);
   }
 
-  bool BuiltIntermediate() const { return built_intermediate_; }
+  const std::unordered_set<Symbol>& BuiltIntermediates() const {
+    return built_intermediate_;
+  }
+
+  void RecordRoot(const NamedDepNode& root, ExecResult* result) const {
+    const auto it = done_.find(root.second->output);
+    if (it == done_.end() || it->second.outcome == NodeOutcome::Failed)
+      result->failed_roots.push_back(root.first);
+    else if (it->second.timestamp == FileStamp::Updated() &&
+             !root.second->cmds.empty())
+      result->pending_roots.push_back(root);
+  }
 
   bool WasBuilt(Symbol output) const {
     const auto node = done_.find(output);
@@ -1469,7 +1493,7 @@ class Executor {
   std::unordered_map<Symbol, std::unordered_map<Symbol, FileStamp>>
       ignored_inputs_;
   std::unordered_map<Symbol, std::vector<NamedDepNode>> inherited_orders_;
-  bool built_intermediate_ = false;
+  std::unordered_set<Symbol> built_intermediate_;
   std::mutex state_mu_;
   std::mutex eval_mu_;
   std::mutex output_mu_;
@@ -1486,6 +1510,7 @@ class Executor {
   std::atomic<bool> cancel_requested_{false};
   bool parallel_;
   bool runtime_bootstrap_;
+  bool remaking_includes_;
 };
 
 }  // namespace
@@ -1500,7 +1525,7 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
                 Evaluator* ev,
                 bool parallel,
                 bool runtime_bootstrap,
-                bool announce_noop) {
+                bool remaking_includes) {
   if (g_flags.explain)
     parallel = false;
   ScopedBuildSignals signals;
@@ -1510,7 +1535,7 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
       break;
     }
   }
-  Executor executor(ev, parallel, runtime_bootstrap);
+  Executor executor(ev, parallel, runtime_bootstrap, remaking_includes);
   if (runtime_bootstrap) {
     // PrepareBootstrapReads publishes immutable recipe objects under eval_mu_.
     // Only the in-process evaluator consumes them before restart. Keep mutable
@@ -1523,43 +1548,27 @@ ExecResult Exec(const std::vector<NamedDepNode>& roots,
   } else {
     executor.RunRoots(roots);
   }
-  std::unordered_set<Symbol> visited;
-  std::vector<DepNode*> pending;
-  // Keep the original unlink order, but skip the graph walk unless needed.
-  if (executor.BuiltIntermediate())
-    for (const auto& root : roots)
-      pending.push_back(root.second);
-  while (!pending.empty()) {
-    DepNode* node = pending.back();
-    pending.pop_back();
-    if (!visited.insert(node->output).second)
-      continue;
-    if (node->intermediate && !node->is_phony && !node->precious &&
-        executor.WasBuilt(node->output)) {
-      ScopedFilesystemEffect effect;
-      unlink(node->output.str().c_str());
-    }
-    for (const auto& dep : node->deps)
-      pending.push_back(dep.second);
-    for (const auto& dep : node->order_onlys)
-      pending.push_back(dep.second);
-    for (const auto& dep : node->validations)
-      pending.push_back(dep.second);
+  for (Symbol output : executor.BuiltIntermediates()) {
+    ScopedFilesystemEffect effect;
+    unlink(output.c_str());
   }
-  if (announce_noop && !executor.SawCommand() && !executor.Failed() &&
+  if (!remaking_includes && !executor.SawCommand() && !executor.Failed() &&
       !g_flags.is_question && !g_flags.is_touch) {
     for (const auto& root : roots)
       AnnounceNoWork(root.first.str());
   }
-  bool roots_built = false;
+  ExecResult result{executor.NeedsBuild(),
+                    executor.Failed(),
+                    false,
+                    executor.TrackedCompiler(),
+                    {},
+                    {}};
   for (const auto& root : roots) {
-    if (executor.WasBuilt(root.second->output)) {
-      roots_built = true;
-      break;
-    }
+    result.roots_built |= executor.WasBuilt(root.second->output);
+    if (remaking_includes)
+      executor.RecordRoot(root, &result);
   }
-  if (g_flags.profile && announce_noop)
+  if (g_flags.profile && !remaking_includes)
     executor.Profile();
-  return ExecResult{executor.NeedsBuild(), executor.Failed(), roots_built,
-                    executor.TrackedCompiler()};
+  return result;
 }

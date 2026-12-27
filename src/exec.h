@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Report failures and pending work for individual include roots.
 // Report compiler checks to graph reuse.
 // Share shell quoting, identifier checks and recursive command recognition.
 // Allow silent no-op checks while remaking included makefiles.
@@ -47,12 +48,14 @@ struct ExecResult {
   // must not trigger an included-makefile restart.
   bool roots_built;
   bool tracked_compiler;
+  std::vector<Symbol> failed_roots;
+  std::vector<NamedDepNode> pending_roots;
 };
 
 ExecResult Exec(const std::vector<NamedDepNode>& roots,
                 Evaluator* ev,
                 bool parallel = true,
                 bool runtime_bootstrap = false,
-                bool announce_noop = true);
+                bool remaking_includes = false);
 
 #endif  // EXEC_H_

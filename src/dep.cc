@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain requested intermediates and honor protected peer outputs.
 // Preserve each double-colon entry's independent .WAIT barriers.
 // Follow live global bindings in target appends and reject stale identities.
 // Resolve directory edges only as declared and retain explicit chain targets.
@@ -1696,6 +1697,10 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       }
       aggregate_trace_in_progress_ = false;
     }
+
+    // A goal may already have been resolved as another goal's dependency.
+    for (const auto& root : *nodes)
+      root.second->intermediate = false;
 
     if (capsules && capsules->admission.active()) {
       capsules->admission.EndResolution();
@@ -4809,6 +4814,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         if (std::find(n->implicit_outputs.begin(), n->implicit_outputs.end(),
                       peer_output) == n->implicit_outputs.end())
           n->implicit_outputs.push_back(peer_output);
+        if (precious_.exists(output_pattern))
+          n->ProtectPeer(peer_output);
         done_[peer_output] = n;
       }
       (*out_rule)->output_patterns.clear();
@@ -5127,7 +5134,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
               return true;
         return false;
       };
-      auto select_link = [&](const char* prerequisite, const char* recipe) {
+      auto select_link = [&](std::string_view prerequisite,
+                             std::string_view recipe) {
         auto link = std::make_shared<Rule>();
         link->output_patterns.push_back(Intern("%"));
         link->inputs.push_back(Intern(prerequisite));
@@ -5157,6 +5165,17 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           (!suffixes_specified_ || active_suffixes_.count("c"))) {
         select_link("%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@");
         return true;
+      }
+      for (const char* suffix : {"cc", "cpp", "C"}) {
+        if (suffixes_specified_ && !active_suffixes_.count(suffix))
+          continue;
+        const Symbol cpp = Intern(output.str() + "." + suffix);
+        if ((!rule_merger || names(cpp)) && Exists(cpp)) {
+          const auto recipe = Intern(std::string("$(LINK.") + suffix +
+                                     ") $^ $(LOADLIBES) $(LDLIBS) -o $@");
+          select_link(std::string("%.") + suffix, recipe.str());
+          return true;
+        }
       }
     }
 
@@ -8639,8 +8658,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   }
 
   void AddWaitBarriers(DepNode* n) {
-    // Represent each .WAIT boundary with a generated stamp.  Prerequisites
-    // after the boundary depend on a stamp built from all earlier groups;
+    // Represent each .WAIT boundary with a logical barrier. Prerequisites
+    // after the boundary wait for all earlier groups through order-only edges;
     // prerequisites within the same group remain parallel.  The original
     // actual_inputs are deliberately untouched, so automatic variables keep
     // GNU make's prerequisite values.
@@ -8676,10 +8695,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                            .get();
       stamp->has_rule = true;
       stamp->loc = n->loc;
-      std::string command = "touch " + name;
-      if (encoded > 100)
-        command = "mkdir -p " + std::string(Dirname(name)) + " && " + command;
-      stamp->cmds.push_back(Value::NewLiteral(Intern(command).str()));
+      stamp->is_phony = true;
       stamp->deps = deps;
       return stamp;
     };
@@ -8707,7 +8723,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         // Attach the barrier to the later prerequisite itself. A wrapper
         // with both edges would leave those edges siblings in Ninja and
         // would not establish an ordering relationship.
-        dep->second->deps.push_back({barrier->output, barrier});
+        dep->second->order_onlys.push_back({barrier->output, barrier});
       }
     }
   }
@@ -8893,6 +8909,29 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     static const RuleMerger empty_merger;
     const RuleMerger* active_merger = rule_merger ? rule_merger : &empty_merger;
     auto layout = active_merger->FillDepNode(output, pattern_rule.get(), n);
+    // A recipe-less archive listing its own members has one writer. Lower
+    // the member references together so parallel builds cannot race ar.
+    if (!g_flags.no_builtin_rules && n->cmds.empty() &&
+        HasSuffix(output.str(), ".a") && !n->actual_inputs.empty() &&
+        layout.deferred.empty() && !n->is_phony &&
+        (!rule_merger || !rule_merger->is_double_colon)) {
+      const std::string prefix = output.str() + "(";
+      std::vector<Symbol> members;
+      for (Symbol input : n->actual_inputs) {
+        const auto name = input.str();
+        if (!HasPrefix(name, prefix) || !HasSuffix(name, ")") ||
+            name.size() <= prefix.size() + 1 || rules_.count(input))
+          break;
+        members.push_back(Intern(
+            name.substr(prefix.size(), name.size() - prefix.size() - 1)));
+      }
+      if (members.size() == n->actual_inputs.size()) {
+        n->actual_inputs = std::move(members);
+        Loc loc("*bootstrap*", 0);
+        n->cmds.push_back(
+            ParseExpr(&loc, "$(AR) $(ARFLAGS) $@ $^", ParseExprOpt::COMMAND));
+      }
+    }
     if ((rule_merger || pattern_rule) && probe_provider(n->output)) {
       // A declared output may appear after its first build. Its only
       // consumed projection is the non-local alias, checked live on replay.
@@ -9043,6 +9082,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
 
     for (Symbol output : n->implicit_outputs) {
+      if (precious_.exists(Intern(TrimLeadingCurdir(output.str()))))
+        n->ProtectPeer(output);
       done_[output] = n;
       CheckOutput(*n, output);
     }

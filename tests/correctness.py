@@ -287,7 +287,7 @@ class BuildCorrectness(unittest.TestCase):
                             self.direct(*(("--ninja",) if mode == "build" else ()), *flags)
                     self.assertTrue((self.directory / "dir").is_dir())
                     if mode != "direct":
-                        self.assertTrue(list((self.directory / "dir").glob(
+                        self.assertFalse(list((self.directory / "dir").glob(
                             ".kati-directory-marker-*")))
         self.directory = root
 

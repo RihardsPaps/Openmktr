@@ -20,6 +20,7 @@ python tests/correctness.py
 python tests/semantics_compat.py
 python tests/build_reliability.py
 python tests/incremental_builds.py
+python tests/gnu_workflows.py
 python tests/release_packaging.py
 python tests/make_compat_regressions.py
 python tests/regression.py

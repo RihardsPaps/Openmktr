@@ -197,7 +197,12 @@ archives about 38% larger. This exceeds the 25% default-selection limit, so XZ
 remains the default despite faster packing and restoration in that workload.
 The next `run` automatically restores the workspace at the same absolute paths.
 File modes, symlinks and nanosecond timestamps are restored, allowing existing
-objects and Ninja dependency logs to remain useful. Compression and restoration
+objects and Ninja dependency logs to remain useful. For a Portage Ninja
+compile followed by a Direct test or install, the restorer records the old
+and new file identities in `restore-identities` beside the content directory.
+A compiler receipt can be refreshed only if the command, output and tracked
+inputs still match the verified files. Changing or replacing one after
+restoration invalidates that match. Compression and restoration
 add cold-start work; packing is an explicit maintenance operation rather than a
 step on every hot no-op build.
 

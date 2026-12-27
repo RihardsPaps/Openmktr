@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Classify include remakes per root and honor implicit compile commands.
 // Commit compiler evidence only for successful Ninja recipes.
 // Fall back to a serial build when the shared jobserver cannot start.
 // Preserve resolver misses from includes and goals in Direct cache checks.
@@ -408,11 +409,6 @@ static int HandleBuild(int argc, char** argv) {
     g_flags.ChangeDirectories();
   }
 
-  if (g_flags.is_dry_run)
-    fprintf(stderr,
-            "omktr --ninja: Ninja preview skips recursive and '+' recipes. "
-            "Direct -n "
-            "can execute them. Makefile evaluation may run functions.\n");
   PrintDirectory("Entering");
   std::optional<BuildTimeline> timeline;
   if (g_flags.timeline_file)
@@ -518,8 +514,6 @@ static int HandleBuild(int argc, char** argv) {
       ninja.push_back(const_cast<char*>("-d"));
       ninja.push_back(const_cast<char*>("explain"));
     }
-    if (g_flags.is_dry_run)
-      ninja.push_back(const_cast<char*>("-n"));
     if (g_flags.keep_going)
       ninja.push_back(const_cast<char*>("-k0"));
     ScopedTimeReporter tr("Ninja execution time");
@@ -536,6 +530,10 @@ static int HandleBuild(int argc, char** argv) {
     if (timeline)
       timeline->EndNinja(reader.directory() + "/" +
                          std::string(Basename(GetNinjaFilename())));
+    if (status && !build_signal) {
+      fprintf(stderr, "omktr: Ninja failed with status %d\n", status);
+      status = 2;
+    }
     if (status == 0 && g_flags.AdaptiveRecursiveImport())
       RecordRecursiveBuild(Basename(reader.directory()));
     const std::string dirty_marker =
@@ -930,9 +928,13 @@ static void ReadBootstrapMakefile(const std::vector<Symbol>& targets,
         // The document above is actually not correct. See default.c:
         // http://git.savannah.gnu.org/cgit/make.git/tree/default.c?id=4.1
         ".c.o:\n"
-        "\t$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c -o $@ $<\n"
+        "\t$(COMPILE.c) $(OUTPUT_OPTION) $<\n"
         ".cc.o:\n"
-        "\t$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c -o $@ $<\n"
+        "\t$(COMPILE.cc) $(OUTPUT_OPTION) $<\n"
+        ".cpp.o:\n"
+        "\t$(COMPILE.cpp) $(OUTPUT_OPTION) $<\n"
+        ".C.o:\n"
+        "\t$(COMPILE.C) $(OUTPUT_OPTION) $<\n"
         ".f.o:\n"
         "\t$(COMPILE.f) $(OUTPUT_OPTION) $<\n"
         // TODO: Add more builtin rules.
@@ -1793,6 +1795,60 @@ static int Run(char** argv,
       if (include_remake_nodes.empty())
         include_remake_nodes.swap(deferred_include_nodes);
 
+      auto required = [&](Symbol file) {
+        auto name = TrimLeadingCurdir(file.str());
+        Symbol target = Intern(name);
+        return named.count(name) || ev.RequiredInclude(target) ||
+               std::find(g_flags.targets.begin(), g_flags.targets.end(),
+                         target) != g_flags.targets.end();
+      };
+      auto remake = [&](const std::vector<NamedDepNode>& batch,
+                        bool bootstrap) {
+        // An optional failure must not cancel independent required roots.
+        const bool keep = g_flags.keep_going;
+        if (std::any_of(batch.begin(), batch.end(), [&](const auto& root) {
+              return !required(root.first);
+            }))
+          g_flags.keep_going = true;
+        ExecResult result = Exec(batch, &ev, true, bootstrap, true);
+        g_flags.keep_going = keep;
+        if (result.failed && !GetBuildSignal() && !result.failed_roots.empty())
+          result.failed = std::any_of(result.failed_roots.begin(),
+                                      result.failed_roots.end(), required);
+        if (!result.failed && (g_flags.explain || g_flags.is_dry_run)) {
+          for (const auto& [pending, root] : result.pending_roots) {
+            const auto& inputs = root->deps;
+            const auto age = FileStamp::Read(pending.c_str());
+            const char* operation = g_flags.compdb       ? "--compdb"
+                                    : g_flags.check_deps ? "--check-deps"
+                                    : g_flags.explain    ? "--why"
+                                                         : "-n";
+            // A FORCE-only check can run forever without changing the file.
+            // Inspect its present contents, explicitly reporting uncertainty.
+            const bool always_checked =
+                age.exists() && !inputs.empty() &&
+                std::all_of(inputs.begin(), inputs.end(), [](const auto& edge) {
+                  const auto& dep = *edge.second;
+                  return dep.is_phony ||
+                         (dep.has_rule && dep.cmds.empty() &&
+                          dep.deps.empty() && !Exists(dep.output.c_str()));
+                });
+            if (always_checked) {
+              WARN(
+                  "%s: using current '%s', its always-checked generator "
+                  "was not run and may change the rules",
+                  operation, pending.c_str());
+              continue;
+            }
+            ERROR(
+                "%s: generated Makefiles need rebuilding ('%s'). Run a "
+                "normal build before inspecting the resulting rules",
+                operation, pending.c_str());
+          }
+        }
+        return result;
+      };
+
       if (!include_remake_nodes.empty()) {
         std::vector<double> include_timestamps;
         for (const auto& include : include_remake_nodes)
@@ -1816,18 +1872,18 @@ static int Run(char** argv,
           // makefile must be eligible for a normal freshness check.
           if (restarted)
             g_flags.always_make = false;
-          include_result = Exec(include_remake_nodes, &ev, true,
-                                g_flags.generate_ninja, false);
+          include_result = remake(include_remake_nodes, g_flags.generate_ninja);
           if (restarted)
             g_flags.always_make = true;
           if (include_result.needs_build)
             InvalidateEvaluationFilesystemQueries();
-          if (g_flags.explain && include_result.needs_build)
-            ERROR(
-                "--why: generated Makefiles need rebuilding; run a "
-                "normal build before explaining the resulting rules");
+          if (!include_result.failed && g_flags.is_question &&
+              !g_flags.explain && !include_result.pending_roots.empty()) {
+            ev.Finish();
+            return 1;
+          }
           g_flags.is_touch = touch_mode;
-          if (include_result.failed && !g_flags.keep_going) {
+          if (include_result.failed) {
             ev.Finish();
             return g_flags.is_question && !g_flags.explain ? 2 : 1;
           }
@@ -1979,11 +2035,16 @@ static int Run(char** argv,
             const bool touch_mode = g_flags.is_touch;
             g_flags.is_touch = false;
             const ExecResult deferred_result =
-                Exec(deferred_include_nodes, &ev, true, false, false);
+                remake(deferred_include_nodes, false);
             if (deferred_result.needs_build)
               InvalidateEvaluationFilesystemQueries();
             g_flags.is_touch = touch_mode;
-            if (deferred_result.failed && !g_flags.keep_going) {
+            if (!deferred_result.failed && g_flags.is_question &&
+                !g_flags.explain && !deferred_result.pending_roots.empty()) {
+              ev.Finish();
+              return 1;
+            }
+            if (deferred_result.failed) {
               ev.Finish();
               return g_flags.is_question && !g_flags.explain ? 2 : 1;
             }
@@ -2227,6 +2288,9 @@ static int HandleRunNinja(const char* load,
   arguments.reserve(argc + 5);
   arguments.push_back(ninja);
   bool options = true;
+  bool preview = false;
+  bool ninja_tool = false;
+  std::vector<char*> preview_goals;
   bool known_goals = true;
   std::string ninja_file = "build.ninja";
   std::string goals;
@@ -2237,6 +2301,15 @@ static int HandleRunNinja(const char* load,
     const std::string_view short_option =
         options ? NinjaShortOptionWithOperand(arg) : std::string_view();
     const bool tool = HasPrefix(short_option, "t");
+    ninja_tool |= tool;
+    if (options && !separator && arg.size() > 1 && arg[0] == '-' &&
+        arg[1] != '-') {
+      const auto flags = arg.substr(1, arg.size() - 1 - short_option.size());
+      preview |= flags.find('n') != flags.npos &&
+                 flags.find_first_not_of("hnv") == flags.npos;
+    }
+    if (!separator && (!options || arg.empty() || arg[0] != '-'))
+      preview_goals.push_back(argv[i]);
     if (separator || tool) {
       if (tool)
         known_goals = false;
@@ -2339,6 +2412,28 @@ static int HandleRunNinja(const char* load,
     if (!strcmp(reserved, "1"))
       arguments.insert(arguments.begin() + option_end,
                        const_cast<char*>("-j1"));
+  }
+  if (preview && !ninja_tool) {
+    // Ninja's dry-run creates output parents before dispatch. The command
+    // tool can show the exported plan without preparing any build edges.
+    fprintf(stderr,
+            "omktr: standalone preview lists all commands for the "
+            "selected goals, including current targets.\n");
+    arguments.erase(std::remove_if(arguments.begin(), arguments.end(),
+                                   [&](char* item) {
+                                     return std::find(preview_goals.begin(),
+                                                      preview_goals.end(),
+                                                      item) !=
+                                                preview_goals.end() ||
+                                            !strcmp(item, "--");
+                                   }),
+                    arguments.end());
+    arguments.push_back(const_cast<char*>("-t"));
+    arguments.push_back(const_cast<char*>("commands"));
+    arguments.push_back(const_cast<char*>("--"));
+    arguments.insert(arguments.end(), preview_goals.begin(),
+                     preview_goals.end());
+    known_goals = false;
   }
   if (!owned_graph.empty() && ninja_file == owned_graph)
     ninja_file = original_graph;
@@ -2640,7 +2735,9 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       if (recursive_recipe && recursion.held())
         unsetenv("KATI_NINJA_RECURSION_STATE");
       const int load_slot = AcquireNinjaLoadSlot();
-      std::string recipe_state;
+      unsetenv("OMKTR_CURRENT_ARCHIVE");
+      std::string recipe_state, header_identity;
+      struct stat header_before{};
       if (argc == 7) {
         if (getenv("OMKTR_REQUIRE_RECIPE_AUTHORITY") &&
             (!getenv("OMKTR_RECIPE_AUTHORITY_PATH") ||
@@ -2672,10 +2769,32 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
           if (!manifest && !low &&
               strcmp(argv[7], "--internal-low-resolution-up-to-date"))
             ERROR("invalid recipe timestamp check");
-          if (!changed &&
+          // A generated header may call a script that reads staging
+          // variables. Run it when the environment changes. If it rewrites
+          // identical bytes, preserve the timestamp for its consumers.
+          auto staged = [](const std::string& state) {
+            return state.find("export DESTDIR=") != state.npos ||
+                   state.find("export PREFIX=") != state.npos ||
+                   state.find("export prefix=") != state.npos;
+          };
+          const bool check_header =
+              changed && recorded && HasSuffix(argv[5], ".h") &&
+              (staged(previous) || staged(recipe_state) ||
+               strstr(argv[4], "--internal-evaluate-recipe"));
+          const bool check_archive =
+              changed && recorded && HasSuffix(argv[5], ".a") &&
+              strstr(argv[4], "--internal-evaluate-recipe");
+          const bool current =
+              (!changed || check_header || check_archive) &&
               !(manifest
                     ? HandleLowResolutionManifestCurrent(guard_argc, argv + 6)
-                    : HandleLowResolutionUpToDate(guard_argc, argv + 6, low))) {
+                    : HandleLowResolutionUpToDate(guard_argc, argv + 6, low));
+          if (current && check_archive)
+            setenv("OMKTR_CURRENT_ARCHIVE", owner.c_str(), 1);
+          if (current && check_header && !lstat(argv[5], &header_before) &&
+              S_ISREG(header_before.st_mode) && header_before.st_nlink == 1)
+            header_identity = GetFileContentIdentity(argv[5]);
+          if (!changed && current) {
             unlink((owner + ".reads-pending").c_str());
             if (!recorded)
               WriteNinjaRecipeState(success_file, recipe_state);
@@ -2716,6 +2835,22 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
       if (GetBuildSignal() != 0)
         return 128 + GetBuildSignal();
       if (argc == 7 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        if (HasPrefix(header_identity, "content:")) {
+          ScopedFd fd(
+              open(argv[5], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+          struct stat after;
+          if (fd.get() >= 0 && !fstat(fd.get(), &after) &&
+              header_before.st_dev == after.st_dev &&
+              header_before.st_uid == after.st_uid &&
+              header_before.st_gid == after.st_gid && after.st_nlink == 1 &&
+              header_before.st_mode == after.st_mode &&
+              header_before.st_size == after.st_size &&
+              FileContentIdentityMatches(argv[5], header_identity)) {
+            const timespec times[] = {{0, UTIME_OMIT}, header_before.st_mtim};
+            // An unsupported timestamp restore merely costs a rebuild.
+            futimens(fd.get(), times);
+          }
+        }
         const std::string owner = NinjaRecipeStateOwner(argv[6]);
         if (HasSuffix(recipe_state, "OMKTR_IGNORE_FAILURE")) {
           // This receipt is an implicit output. Refresh its timestamp
@@ -2787,8 +2922,19 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
     g_flags.ChangeDirectories();
     return ManageCache(g_flags.cache_clear);
   }
-  if (g_flags.managed_arg)
+  if (g_flags.managed_arg && g_flags.is_dry_run && !g_flags.is_touch &&
+      !g_flags.is_question) {
+    // Ninja creates missing output parents even with -n. Use the read-only
+    // Make plan here, keeping the managed ban on forced/recursive execution.
+    fprintf(
+        stderr,
+        "omktr --ninja: preview uses Make timestamps and skips "
+        "recursive and '+' recipes. Makefile evaluation may run functions.\n");
+    g_flags.generate_ninja = g_flags.pinned_recipe_dispatch = g_flags.regen =
+        false;
+  } else if (g_flags.managed_arg) {
     return HandleBuild(argc, argv);
+  }
   if (!g_flags.generate_ninja && !g_flags.check_compat)
     ConfigureDirectJobserver();
   const bool capsules = g_flags.GraphOptimizationEnabled("graph_capsules");
@@ -2845,7 +2991,8 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
        std::string_view(route.role) == "update"))
     BuildSession::Current().EnableFactCensus();
   FindFirstMakefile();
-  if ((g_flags.makefiles.empty() || !g_flags.makefiles.front()) &&
+  if (goals.empty() &&
+      (g_flags.makefiles.empty() || !g_flags.makefiles.front()) &&
       g_flags.eval_options.empty() && !getenv("MAKEFILES") &&
       std::none_of(
           g_flags.cl_vars.begin(), g_flags.cl_vars.end(),

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Protect individual grouped files and retain existing intermediates.
 // Track compiler search paths, replaced binaries and ignored errors.
 // Share the original compiler command with subsequent Portage phases.
 // Protect phony names on failure and respect compiler dependency targets.
@@ -355,13 +356,18 @@ static bool ParseCompiler(std::string_view cmd,
     bool started = false;
     for (char c : cmd) {
       if (escaped) {
+        if (quote && c != '"' && c != '\\' && c != '$' && c != '`' && c != '\n')
+          return false;
         if (c != '\n')
           word += c;
         escaped = false;
       } else if (quote) {
         if (c == quote)
           quote = 0;
-        else if (quote == '"' && (c == '$' || c == '`' || c == '\\'))
+        else if (quote == '"' && c == '\\' && g_flags.explain) {
+          // Quoted compiler definitions often contain escaped double quotes.
+          escaped = true;
+        } else if (quote == '"' && (c == '$' || c == '`' || c == '\\'))
           return false;
         else
           word += c;
@@ -773,13 +779,8 @@ static std::string DirectoryMarker(std::string_view output) {
   std::string identity;
   AppendGraphString(g_flags.import_root ? g_flags.import_root : "", &identity);
   AppendGraphString(output, &identity);
-  const std::string suffix = GraphDigest(identity);
-  std::string marker(output);
-  while (!marker.empty() && marker.back() == '/')
-    marker.pop_back();
-  if (marker.empty() || marker == ".")
-    return ".kati-directory-marker-" + suffix;
-  return marker + "/.kati-directory-marker-" + suffix;
+  return GenerationPath(g_flags.ninja_dir ? g_flags.ninja_dir : ".",
+                        ".kati-directory-marker-" + GraphDigest(identity));
 }
 
 static bool RetainedEnvironmentMatches(
@@ -1340,6 +1341,10 @@ class NinjaGenerator {
     return GetFilename(".kati_stamp%s.tmp");
   }
 
+  static std::string IntermediateCheck(Symbol output) {
+    return GetFilename(".kati_intermediate_check-") + GraphDigest(output.str());
+  }
+
   static std::string GetFilename(const char* fmt) {
     return GenerationPath(
         g_flags.ninja_dir ? g_flags.ninja_dir : ".",
@@ -1892,6 +1897,10 @@ class NinjaGenerator {
         FrameType::NINJA, node.lexical_output.str(), node.loc));
 
     // Omit leaves and the Android "out" phony to keep ninja -t clean safe.
+    if (!node.has_rule && !node.is_phony &&
+        std::find(g_flags.targets.begin(), g_flags.targets.end(),
+                  node.output) != g_flags.targets.end())
+      source_goals_.push_back(node.output);
     if ((!node.has_rule && !node.is_phony) ||
         (g_flags.detect_android_echo && node.output.str() == "out")) {
       return;
@@ -2844,16 +2853,22 @@ class NinjaGenerator {
     std::string required_success;
     if (!commands.empty()) {
       bool compiler = false;
+      bool independent = true;
       bool ignores_errors = false;
       if (!node->is_phony && !directory_output && !vpath_output) {
         for (const auto& command : commands) {
           ignores_errors |= command.ignore_error;
-          if (!compiler && command.runtime_sidecar.empty()) {
-            CompileAction action;
+          CompileAction action;
+          if (command.runtime_sidecar.empty())
             ParseCompileAction(command.cmd, &action);
-            compiler = action.driver;
-          }
+          compiler |= action.driver;
+          independent &= action.staging_independent &&
+                         command.shell == "/bin/sh" &&
+                         command.shellflag == "-c";
         }
+        independent &= compiler;
+      } else {
+        independent = false;
       }
       std::string description = "build $out";
       std::string cmd_buf;
@@ -2998,7 +3013,7 @@ class NinjaGenerator {
       // makes its full recipe identity differ. Keep this after depfile
       // inference, which expects a literal compiler command, and before the
       // target-specific export prefixes already present in cmd_buf.
-      if (managed_workspace)
+      if (managed_workspace && !independent)
         cmd_buf = EscapeCommandEnvironment(workspace_environment_) + cmd_buf;
       std::string recipe_state;
       if (!node->is_phony) {
@@ -3025,7 +3040,25 @@ class NinjaGenerator {
         std::string identity = "OMKTR_RECIPE1\n" + node->output.str();
         // Directory markers and VPATH providers are aliases of existing
         // filesystem objects, not ordinary generated file outputs.
-        bool adopt = g_flags.adopt_current || directory_output || vpath_output;
+        // Automake ships maintainer inputs and configure produces the
+        // corresponding Makefile and config.status. Their declared
+        // prerequisites determine when the maintainer tools are needed,
+        // including when the selected goal or installation prefix changes.
+        const auto base = Basename(node->output.str());
+        const bool distributed =
+            ev_->PeekVar(Intern("am__configure_deps"))->IsDefined() &&
+            !node->deps.empty() &&
+            (base == "aclocal.m4" || base == "configure" ||
+             base == "Makefile.in" || base == "config.h.in" ||
+             base == "config.in" ||
+             (base == "config.status" &&
+              Basename(node->deps.front().first.str()) == "configure") ||
+             (base == "Makefile" &&
+              Basename(node->deps.front().first.str()) == "Makefile.in") ||
+             (HasSuffix(base, ".h") &&
+              HasSuffix(node->deps.front().first.str(), ".gperf")));
+        bool adopt = g_flags.adopt_current || directory_output ||
+                     vpath_output || distributed;
         // -o explicitly trusts this consumer's timestamps with that input
         // omitted, even on first use. Keep an existing normal receipt in
         // its original format so -o alone cannot force a rebuild. The
@@ -3048,6 +3081,11 @@ class NinjaGenerator {
                             &command_identity);
           if (managed_workspace)
             AppendGraphString(workspace_environment_, &command_identity);
+        }
+        if (distributed) {
+          command_identity = "automake-distribution";
+          for (Value* line : node->cmds)
+            AppendGraphString(Value::DebugString(line), &command_identity);
         }
         if (compiler)
           AppendGraphString(CompilerRecord::SearchPathIdentity(),
@@ -3289,8 +3327,9 @@ class NinjaGenerator {
         // after an executed recipe, before the freshness guard can skip it.
         // An unchanged directory retains its timestamp, so consumers stay
         // current even when its recipe ran without changing it.
-        cmd_buf = "( " + cmd_buf + " ) && touch -r " +
-                  ShellQuote(directory_absolute) + " " +
+        const std::string reference =
+            node->is_phony ? "" : "-r " + ShellQuote(directory_absolute) + " ";
+        cmd_buf = "( " + cmd_buf + " ) && touch " + reference +
                   ShellQuote(marker_absolute);
       }
       // Order-only prerequisites may run, but they do not make an existing
@@ -3345,7 +3384,12 @@ class NinjaGenerator {
       // that snapshot inside every recipe so exported make variables have the
       // same visibility in both entry paths.  The guard keeps graphs usable
       // with callers that intentionally provide their own environment.
-      cmd_buf = environment_prefix_ + cmd_buf;
+      // Ninja also hashes the path of the global environment snapshot.
+      // Literal drivers need the effective non-transport exports but must
+      // not acquire a new command hash for a staging-only assignment.
+      cmd_buf = (independent ? EscapeCommandEnvironment(compiler_environment_)
+                             : environment_prefix_) +
+                cmd_buf;
       // GNU make runs each recipe in the directory in which its makefile was
       // read. Ninja runs all recipes from the graph's invocation directory,
       // so recursive graphs otherwise resolve relative paths incorrectly.
@@ -3353,7 +3397,7 @@ class NinjaGenerator {
       // including the graph's environment snapshot.
       cmd_buf = working_prefix_ + cmd_buf;
 
-      if (node->delete_on_error && !node->is_phony && !node->precious) {
+      if (node->delete_on_error && !node->is_phony) {
         // A failed generator may leave existing outputs unchanged.
         std::string before, cleanup;
         size_t index = 0;
@@ -3365,12 +3409,15 @@ class NinjaGenerator {
           cleanup += quoted_binary_ + " --internal-delete-changed-output " +
                      name + " \"$$" + var + "\"; ";
         };
-        track(node->output);
+        if (!node->precious)
+          track(node->output);
         for (Symbol peer : node->implicit_outputs)
-          track(peer);
-        cmd_buf = before + "( " + cmd_buf +
-                  " ); kati_status=$$?; if [ $$kati_status -ne 0 ]; then " +
-                  cleanup + "fi; exit $$kati_status";
+          if (!node->PreciousPeer(peer))
+            track(peer);
+        if (!cleanup.empty())
+          cmd_buf = before + "( " + cmd_buf +
+                    " ); kati_status=$$?; if [ $$kati_status -ne 0 ]; then " +
+                    cleanup + "fi; exit $$kati_status";
       }
       // The helper forwards one live reservation to indirect child builds.
       const bool token_recipe =
@@ -3555,7 +3602,9 @@ class NinjaGenerator {
         rule_key += depfile;
       rule_key += '\0';
       const bool effective_restat =
-          node->is_restat || preserve_link ||
+          node->is_restat || preserve_link || directory_output ||
+          (make_freshness_guard && !node->is_phony && !has_phony_input &&
+           HasSuffix(node->output.str(), ".h")) ||
           (((!commands.front().runtime_sidecar.empty() &&
              !commands.front().runtime_freshness_only) ||
             !script_path.empty() || !proof_dependency.empty()) &&
@@ -4640,18 +4689,24 @@ class NinjaGenerator {
         directory_output || precious_output ? EmissionIntern(directory_marker)
                                             : node->output);
     out << "build " << target;
-    if (!node->implicit_outputs.empty() || !required_success.empty()) {
+    const bool real_peers = std::any_of(
+        node->implicit_outputs.begin(), node->implicit_outputs.end(),
+        [&](Symbol peer) { return !node->PreciousPeer(peer); });
+    if (real_peers || !required_success.empty()) {
       out << " |";
       // Missing after an ignored failure, even if an old binary remains.
       if (!required_success.empty())
         out << " " << EscapeNinja(required_success);
       for (Symbol output : node->implicit_outputs) {
-        out << " " << EscapeBuildTarget(output);
+        if (!node->PreciousPeer(output))
+          out << " " << EscapeBuildTarget(output);
       }
     }
     out << ": " << rule_name;
-    if (node->is_phony || ForceInput(node) ||
-        (g_flags.always_make && rule_name != "phony")) {
+    // Private markers survive deletion of their real directories. Probe
+    // the directory on every invocation and let the timestamp guard restat it.
+    if (directory_output || node->precious_peers || node->is_phony ||
+        ForceInput(node) || (g_flags.always_make && rule_name != "phony")) {
       out << ' ' << EscapeBuildTarget(EmissionIntern("_kati_always_build_"));
     }
     // Normal phony prerequisites must continue to invalidate their consumers.
@@ -4711,6 +4766,12 @@ class NinjaGenerator {
       has_order_only = true;
       out << " " << EscapeBuildTarget(EmissionIntern(env_snapshot_));
     }
+    if (node->intermediate && !node->precious) {
+      if (!has_order_only)
+        out << " ||";
+      has_order_only = true;
+      out << " " << EscapeNinja(IntermediateCheck(node->output));
+    }
     if (g_flags.import_gate && rule_name != "phony") {
       if (!has_order_only)
         out << " ||";
@@ -4728,15 +4789,6 @@ class NinjaGenerator {
     }
 
     out << "\n";
-
-    // Ninja removes an edge's declared outputs when the edge is interrupted.
-    // A recursive make target can legitimately be an existing directory, so
-    // use the in-directory marker as command output and retain the logical
-    // directory as a phony alias.
-    if (directory_output || precious_output) {
-      out << "build " << EscapeBuildTarget(node->output) << ": phony "
-          << EscapeBuildTarget(EmissionIntern(directory_marker)) << "\n";
-    }
 
     std::string pool;
     if (node->ninja_pool_var) {
@@ -4778,6 +4830,20 @@ class NinjaGenerator {
       if (!edge_depfile.empty())
         out << " omktr_depfile = " << EscapeNinja(edge_depfile) << "\n";
     }
+
+    // Ninja removes an edge's declared outputs when the edge is interrupted.
+    // A recursive make target can legitimately be an existing directory, so
+    // use the private marker as command output and retain the logical
+    // directory as a phony alias.
+    if (directory_output || precious_output) {
+      out << "build " << EscapeBuildTarget(node->output) << ": phony "
+          << EscapeBuildTarget(EmissionIntern(directory_marker)) << "\n";
+    }
+
+    for (Symbol peer : node->implicit_outputs)
+      if (node->PreciousPeer(peer))
+        out << "build " << EscapeBuildTarget(peer) << ": phony " << target
+            << "\n";
   }
 
   const std::string& NormalDependencyFragment(const DepNode* node) {
@@ -5193,6 +5259,11 @@ class NinjaGenerator {
         MakefileCacheManager::Get().AddGeneratedGraphDep(path);
       }
 
+      // Register leaf goals as inputs. They remain safe from ninja -t clean
+      // and Ninja will still diagnose a source removed after generation.
+      for (Symbol source : source_goals_)
+        out << "build .kati_source_goal_" << GraphDigest(source.str())
+            << ": phony " << EscapeBuildTarget(source) << "\n";
       std::string default_targets;
       if (g_flags.targets.empty() || g_flags.gen_all_targets) {
         CHECK(default_target_);
@@ -5216,18 +5287,29 @@ class NinjaGenerator {
           intermediate_outputs.push_back(node->output);
       }
       if (!intermediate_outputs.empty()) {
+        // Sample ownership at build time, including standalone graph reuse.
+        // Both commands run directly under Ninja's /bin/sh, so PPID names
+        // the invoking Ninja. A nested build of the same graph must not
+        // overwrite the outer build's ownership record.
         const std::string cleanup_target = ".kati_intermediate_cleanup";
-        out << "\nrule kati_intermediate_cleanup\n"
-            << " command = " << shell_ << ' ' << shell_flags_ << ' ';
-        std::string cleanup_command = "rm -f --";
+        out << "\nrule kati_intermediate_check\n"
+            << " command = if [ -e $file ] || [ -L $file ]; then "
+               "rm -f -- $out.$$PPID; else : > $out.$$PPID; fi\n";
+        std::string cleanup_command;
         for (Symbol output : intermediate_outputs) {
-          cleanup_command += " ";
-          cleanup_command += ShellQuote(output.str());
+          const auto check = IntermediateCheck(output);
+          const auto name = ShellQuote(output.str());
+          out << "build " << EscapeNinja(check)
+              << ": kati_intermediate_check _kati_always_build_\n"
+              << " file = " << EscapeNinja(name) << "\n";
+          const std::string owner = ShellQuote(check) + ".$PPID";
+          cleanup_command += "if [ -f " + owner + " ]; then rm -f -- " + name +
+                             " " + owner + " || exit 1; fi; ";
         }
-        cleanup_command += " && touch \"$out\"";
-        out << ShellQuote(cleanup_command) << "\n"
+        out << "\nrule kati_intermediate_cleanup\n"
+            << " command = " << EscapeNinja(cleanup_command) << "\n"
             << "build " << cleanup_target << ": kati_intermediate_cleanup | "
-            << default_targets << "\n";
+            << default_targets << " _kati_always_build_\n";
         default_targets = cleanup_target;
       }
       if (!g_flags.import_root)
@@ -5339,8 +5421,15 @@ class NinjaGenerator {
       }
     }
     workspace_environment_.clear();
-    for (const auto& [name, command] : workspace_exports)
+    compiler_environment_.clear();
+    for (const auto& [name, command] : workspace_exports) {
       workspace_environment_ += command;
+      if ((name != "DESTDIR" && name != "PREFIX" && name != "prefix") ||
+          ev_->PeekVar(Intern(name))->Origin() != VarOrigin::COMMAND_LINE)
+        compiler_environment_ += command;
+    }
+    if (compiler_environment_.find('\n') != std::string::npos)
+      compiler_environment_ = EncodeShellScript(compiler_environment_) + "; ";
     if (workspace_environment_.find('\n') != std::string::npos)
       workspace_environment_ = EncodeShellScript(workspace_environment_) + "; ";
 
@@ -5724,7 +5813,7 @@ class NinjaGenerator {
   std::vector<std::string> import_inputs_;
   std::vector<std::string> import_artifacts_;
   std::string workspace_recipe_dir_;
-  std::string workspace_environment_, shared_setup_;
+  std::string workspace_environment_, compiler_environment_, shared_setup_;
   std::string env_snapshot_, env_bytes_, launch_environment_id_;
   std::string generation_id_;
   std::string pinned_recipes_;
@@ -5790,6 +5879,7 @@ class NinjaGenerator {
 
   std::mutex mu_;
   const DepNode* default_target_;
+  std::vector<Symbol> source_goals_;
 };
 
 std::string GetNinjaFilename() {
