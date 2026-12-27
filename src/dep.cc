@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Revalidate implicit link source searches when reusing a Ninja graph.
 // Keep failed built-in link probes out of the symbol table.
 // Merge pattern appends in order and retain static secondary stem directories.
 // Match implicit member rules and resolve archive providers in Direct mode.
@@ -5495,8 +5496,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       };
       // Compact aggregate traces replay the .o and .c names in this
       // order, including the .c probe with an empty .SUFFIXES list.
-      const bool record = g_flags.generate_ninja || !main_graph_ ||
-                          ObservationLog::Active() || !ev_->vpaths().empty();
+      const bool record =
+          !main_graph_ || ObservationLog::Active() || !ev_->vpaths().empty();
       if ((record || rule_merger) && names(Intern(output.str() + ".o")) &&
           (!suffixes_specified_ || active_suffixes_.count("o")) &&
           std::none_of(irules.begin(), irules.end(), [](const Rule* rule) {
@@ -5511,21 +5512,30 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       // permanent symbol for each unsuccessful probe. Keep the full lookup
       // during trace capture, provider search and include resolution.
       auto available = [&](const std::string& path) {
-        if (record || path.size() >= PATH_MAX)
-          return Exists(Intern(path));
+        if (record || path.size() >= PATH_MAX) {
+          const auto symbol = Intern(path);
+          const bool found = Exists(symbol);
+          if (g_flags.generate_ninja && main_graph_ && ev_->vpaths().empty() &&
+              !rules_.count(symbol) && !phony_.exists(symbol))
+            RecordVpathExists(path, found, found ? 0 : errno);
+          return found;
+        }
         const auto symbol = FindSymbol(path);
-        return symbol.IsValid() ? Exists(symbol) : ::Exists(path);
+        if (symbol.IsValid() && (rules_.count(symbol) || phony_.exists(symbol)))
+          return true;
+        return g_flags.generate_ninja ? NinjaLinkSourceExists(path)
+                                      : ::Exists(path);
       };
       // A recipe-less explicit rule can contribute additional objects
       // without naming the executable's same-stem source.
-      if (available(output.str() + ".c") &&
-          (!suffixes_specified_ || active_suffixes_.count("c"))) {
+      const bool c_active = !suffixes_specified_ || active_suffixes_.count("c");
+      if ((record || c_active) && available(output.str() + ".c") && c_active) {
         select_link("%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@");
         return true;
       }
       auto candidate = output.str() + ".";
       const size_t prefix = candidate.size();
-      for (const char* suffix : {"cc", "cpp", "C", "f", "F", "r"}) {
+      for (const char* suffix : kOtherLinkSuffixes) {
         if (suffixes_specified_ && !active_suffixes_.count(suffix))
           continue;
         candidate.resize(prefix);

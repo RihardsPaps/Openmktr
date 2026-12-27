@@ -565,6 +565,20 @@ class Workflows(unittest.TestCase):
                     self.assertEqual((self.cwd / "result").exists(), optional)
                     self.assertFalse((self.cwd / "cfg.mk").exists())
 
+    def test_vpath_cannot_declare_phony_makefile_during_remake(self):
+        for mode in ENGINES:
+            for optional in ("", "-include missing.mk\n"):
+                with self.subTest(mode=mode, optional=optional):
+                    # Bound the restart even if the phony guard regresses.
+                    self.tree("ifndef MAKE_RESTARTS\ninclude cfg.mk\nendif\n"
+                              + optional + "VPATH = $(eval .PHONY: cfg.mk)\n"
+                              "cfg.mk: input\n\t@cp $< $@\nall: ; @touch built\n",
+                              **{"cfg.mk": "X=old\n", "input": "X=new\n"})
+                    p = self.build(mode, "all", status=1 if mode == EXPORT else 2)
+                    self.assertIn("prerequisites cannot be defined", p.stderr)
+                    self.assertEqual((self.cwd / "cfg.mk").read_text(), "X=old\n")
+                    self.assertFalse((self.cwd / "built").exists())
+
     def test_implicit_link_and_pattern_peer_dependencies(self):
         for mode in ENGINES:
             with self.subTest(mode=mode):
@@ -605,6 +619,23 @@ class Workflows(unittest.TestCase):
         (self.cwd / "result").unlink()
         self.build(DIRECT, "--profile")
         self.assertEqual((self.cwd / "result").read_text(), "new\n")
+
+    def test_ninja_rechecks_missing_link_sources(self):
+        for mode in (MANAGED, EXPORT):
+            for target, suffix in (("app", "f"), ("sub/app", "cpp"),
+                                   (".app", "C")):
+                with self.subTest(mode=mode, target=target):
+                    self.tree(f"all: result\nresult: {target}\n\t@cp $< $@\n"
+                              f"LINK.{suffix} = cp $< $@; :\n", **{target: "old"})
+                    self.build(mode)
+                    result = self.cwd / "result"
+                    self.assertEqual(result.read_text(), "old")
+                    stamp = result.stat().st_mtime_ns
+                    self.build(mode)
+                    self.assertEqual(result.stat().st_mtime_ns, stamp)
+                    (self.cwd / f"{target}.{suffix}").write_text("new")
+                    self.build(mode)
+                    self.assertEqual(result.read_text(), "new")
 
     def test_compiler_after_multiline_message_still_tracks_headers(self):
         self.tree("define MESSAGE :=\nbuilding\nclang -c unit.c -o unit.o\nendef\n"

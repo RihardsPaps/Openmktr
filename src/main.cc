@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Defer indexing phony names until a makefile remake needs them.
 // Expose Direct archive and jobserver support.
 // Handle missing required includes, remake outcomes and fatal diagnostics.
 // Keep Make inputs literal and retain precise timestamps across rebuilds.
@@ -1643,13 +1644,22 @@ static int Run(char** argv,
     {
       std::vector<Symbol> include_targets;
 
-      std::unordered_set<std::string_view> phony_inputs;
-      for (const Rule* rule : ev.rules()) {
-        if (std::find(rule->outputs.begin(), rule->outputs.end(),
-                      Intern(".PHONY")) != rule->outputs.end())
-          for (Symbol input : rule->inputs)
-            phony_inputs.insert(TrimLeadingCurdir(input.str()));
-      }
+      // Most builds have no makefile to remake. Don't index every phony
+      // target a second time just to discard the set on that path.
+      std::optional<std::unordered_set<std::string_view>> phony_inputs;
+      auto phony_makefile = [&](std::string_view name) {
+        if (!phony_inputs) {
+          phony_inputs.emplace();
+          const Symbol phony = Intern(".PHONY");
+          for (const Rule* rule : ev.rules()) {
+            if (std::find(rule->outputs.begin(), rule->outputs.end(), phony) !=
+                rule->outputs.end())
+              for (Symbol input : rule->inputs)
+                phony_inputs->insert(TrimLeadingCurdir(input.str()));
+          }
+        }
+        return phony_inputs->count(TrimLeadingCurdir(name)) != 0;
+      };
       // Only explicit rules can remake a named makefile. Never use .DEFAULT
       // or a catch-all pattern. Scan once even with multiple -f arguments.
       std::unordered_map<std::string_view, bool> named;
@@ -1663,7 +1673,7 @@ static int Run(char** argv,
         if (empty && rule->cmds.empty()) {
           if (!unresolved.empty()) {
             for (Symbol output : rule->outputs)
-              if (!phony_inputs.count(TrimLeadingCurdir(output.str())))
+              if (!phony_makefile(output.str()))
                 unresolved.erase(TrimLeadingCurdir(output.str()));
           }
           continue;
@@ -1690,7 +1700,7 @@ static int Run(char** argv,
       }
 
       for (const auto& include : ev.missing_includes()) {
-        if (phony_inputs.count(TrimLeadingCurdir(include.filename)))
+        if (phony_makefile(include.filename))
           skipped_remakes.insert(TrimLeadingCurdir(include.filename));
         if (has_unconditional_double_colon(include.filename))
           continue;
@@ -1752,8 +1762,7 @@ static int Run(char** argv,
       for (const auto& include : include_nodes) {
         // A phony makefile cannot supply a restart. Leave a missing
         // required input unresolved, and skip optional ones entirely.
-        if (!include.second->has_rule ||
-            phony_inputs.count(TrimLeadingCurdir(include.first.str())))
+        if (!include.second->has_rule || phony_makefile(include.first.str()))
           continue;
         if (!unresolved.empty())
           unresolved.erase(TrimLeadingCurdir(include.first.str()));

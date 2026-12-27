@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track the source directories consulted by implicit link rules.
 // Allow the build supervisor to validate stamps without replaying effects.
 // Expose checked VPATH regeneration proof collection and publication.
 // Fork modifications are covered by MPL-2.0; upstream terms remain below.
@@ -26,6 +27,11 @@
 struct ObservationBlock;
 bool NeedsRegen(double start_time, const std::string& orig_args);
 bool ReuseSimpleStamp(double start_time, const std::string& orig_args);
+
+// C is probed separately to preserve the ordered aggregate trace.
+inline constexpr const char* kOtherLinkSuffixes[] = {"cc", "cpp", "C",
+                                                     "f",  "F",   "r"};
+bool NinjaLinkSourceExists(const std::string& path);
 
 // Record the exact probes used by ordinary VPATH selection. Unknown errors or
 // exhausted bounds mark the proof incomplete and force future evaluation.

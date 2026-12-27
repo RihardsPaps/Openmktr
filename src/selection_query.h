@@ -196,11 +196,18 @@ class SelectionQueryCache {
     if (!g_flags.generate_ninja)
       return true;
     ObservationLog primitive_reads(false);
-    bool saw_provider = false;
+    bool saw_probe = false;
     if (!proof.Visit([&](const auto& record) {
+          // A negative implicit link search without VPATH has no Provider
+          // record. Republish its file probes when skipping rule selection.
+          if (record.kind == ObservationKind::Exists) {
+            saw_probe = true;
+            ObservationLog::Record(record);
+            return primitive_reads.valid();
+          }
           if (record.kind != ObservationKind::Provider)
             return true;
-          saw_provider = true;
+          saw_probe = true;
           RecordStatCounter("selection.provider_regen_rechecks");
           ObservationRecord current;
           std::shared_ptr<const ObservationBlock> reads;
@@ -214,7 +221,7 @@ class SelectionQueryCache {
           return primitive_reads.valid();
         }))
       return false;
-    if (!saw_provider)
+    if (!saw_probe)
       return primitive_reads.valid();
     const auto ordered = primitive_reads.block();
     return ordered && RecordVpathObservationProof(*ordered, epoch);

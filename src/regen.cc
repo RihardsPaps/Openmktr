@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Batch and revalidate implicit link source searches in Ninja builds.
 // Avoid ordinary first-generation noise on the command line.
 // Store validation records in blocks and prefetch independent literal globs.
 // Refresh only the verified stamp and transfer shell output to ordered replay.
@@ -53,16 +54,19 @@
 #include "generation.h"
 #include "session.h"
 
+#include <dirent.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -126,8 +130,61 @@ struct VpathNamespace {
   }
 };
 
+// Scan once per directory instead of statting seven absent link sources
+// for each ordinary leaf. Retain the names in a stable order. A directory
+// entry is only a candidate: a dangling symlink still needs an exact probe.
+struct LinkDirectory {
+  uint64_t token = 0;
+  size_t bytes = 0;
+  std::set<std::string, std::less<>> names;
+
+  bool Read(const std::string& path) {
+    static constexpr auto endings = [] {
+      std::array<bool, 256> result{};
+      result['c'] = true;
+      for (std::string_view suffix : kOtherLinkSuffixes)
+        result[static_cast<unsigned char>(suffix.back())] = true;
+      return result;
+    }();
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()),
+                                                  closedir);
+    if (!dir)
+      return false;
+    for (;;) {
+      errno = 0;
+      const auto* entry = readdir(dir.get());
+      if (!entry)
+        return !errno;
+      const std::string_view name(entry->d_name);
+      if (name.empty() || !endings[static_cast<unsigned char>(name.back())])
+        continue;
+      const auto dot = name.rfind('.');
+      if (dot == name.npos)
+        continue;
+      const auto ext = name.substr(dot + 1);
+      if (ext != "c" && std::find(std::begin(kOtherLinkSuffixes),
+                                  std::end(kOtherLinkSuffixes),
+                                  ext) == std::end(kOtherLinkSuffixes))
+        continue;
+      bytes += name.size() + 96;
+      if (bytes > kVpathProofByteLimit || names.size() >= kVpathProofCountLimit)
+        return false;
+      names.emplace(name);
+    }
+  }
+
+  std::string Encode() const {
+    std::string result;
+    for (const auto& name : names)
+      AppendGraphString(name, &result);
+    return result;
+  }
+};
+
 struct VpathRegenState {
   std::unordered_map<std::string, VpathAnswers> paths;
+  std::unordered_map<std::string, LinkDirectory> link_directories;
+  uint64_t skip_link_scan_token = 0;
   VpathNamespace relative, absolute;
   size_t bytes = 0, count = 0;
   bool complete = true;
@@ -195,6 +252,17 @@ std::string VpathRegenProofPath() {
 
 std::string EncodeVpathProof(VpathRegenState& state) {
   std::string proof;
+  if (!state.link_directories.empty()) {
+    AppendGraphString("link-directories-v1", &proof);
+    std::string entries;
+    for (const auto& [path, directory] : state.link_directories) {
+      AppendGraphString(path, &entries);
+      AppendGraphString(directory.Encode(), &entries);
+    }
+    AppendGraphString(entries, &proof);
+    if (state.paths.empty())
+      return proof;
+  }
   // Keep small, individually inspectable observation records compatible
   // with existing readers. Large sets share both namespace and path bytes.
   if (state.count <= 512) {
@@ -331,6 +399,27 @@ bool ValidateVpathRegenProof(std::string_view bytes) {
   std::string_view schema;
   if (!ConsumeGraphStringView(&bytes, &schema))
     return false;
+  if (schema == "link-directories-v1") {
+    std::string_view entries;
+    if (!ConsumeGraphStringView(&bytes, &entries) || entries.empty())
+      return false;
+    size_t count = 0;
+    while (!entries.empty()) {
+      std::string_view path, names;
+      LinkDirectory directory;
+      if (++count > kVpathProofCountLimit ||
+          !ConsumeGraphStringView(&entries, &path) || path.empty() ||
+          path.size() >= PATH_MAX || path.find('\0') != path.npos ||
+          !ConsumeGraphStringView(&entries, &names) ||
+          !directory.Read(std::string(path)) || names != directory.Encode())
+        return false;
+    }
+    if (bytes.empty())
+      return !FilesystemEffectsActive() &&
+             epoch == FilesystemObservationEpoch();
+    if (!ConsumeGraphStringView(&bytes, &schema))
+      return false;
+  }
   if (schema == "vpath-regen-proof-v2")
     return ValidateGroupedVpathProof(bytes) && !FilesystemEffectsActive() &&
            epoch == FilesystemObservationEpoch();
@@ -591,6 +680,7 @@ class StampChecker {
     // Shell validation and imported graphs may execute effects after the first
     // proof check. Validate again before accepting the retained Ninja graph.
     if (!vpath_proof_.empty() &&
+        (!commands_.empty() || !import_plans_.empty()) &&
         (GetFileIdentity(vpath_proof_path_) != vpath_identity_ ||
          !ValidateVpathRegenProof(vpath_proof_) ||
          GetFileIdentity(vpath_proof_path_) != vpath_identity_)) {
@@ -1344,10 +1434,45 @@ bool RecordVpathObservationProof(const ObservationBlock& expected,
   return true;
 }
 
+bool NinjaLinkSourceExists(const std::string& path) {
+  auto& state = SessionService<VpathRegenState>();
+  const uint64_t token = ActiveFileObservationToken();
+  if (token && state.complete && token != state.skip_link_scan_token &&
+      path.find('\0') == path.npos) {
+    const auto slash = path.rfind('/');
+    const std::string parent =
+        slash == path.npos ? "." : path.substr(0, slash + 1);
+    auto& directories = state.link_directories;
+    auto it = directories.find(parent);
+    if (it == directories.end()) {
+      LinkDirectory directory;
+      if (directory.Read(parent)) {
+        const size_t charge = directory.bytes + 2 * parent.size() + 192;
+        if (state.count < kVpathProofCountLimit &&
+            charge <= kVpathProofByteLimit - state.bytes) {
+          ++state.count;
+          state.bytes += charge;
+          directory.token = token;
+          it = directories.emplace(parent, std::move(directory)).first;
+        }
+      }
+      // Don't reattempt a refused scan for every suffix of every target.
+      if (it == directories.end())
+        state.skip_link_scan_token = token;
+    }
+    if (it != directories.end() && it->second.token == token &&
+        !it->second.names.count(std::string_view(path).substr(slash + 1)))
+      return false;
+  }
+  const bool found = Exists(path);
+  RecordVpathExists(path, found, found ? 0 : errno);
+  return found;
+}
+
 bool PublishVpathRegenProof() {
   auto& state = SessionService<VpathRegenState>();
   if (state.complete) {
-    if (state.paths.empty())
+    if (state.paths.empty() && state.link_directories.empty())
       return true;
     const std::string proof = EncodeVpathProof(state);
     const std::string path = VpathRegenProofPath();

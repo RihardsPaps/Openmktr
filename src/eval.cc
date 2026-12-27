@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Reject rule definitions during deferred VPATH expansion.
 // Retain overridden immediate effects and interleaved pattern appends.
 // Expand archive target lists and preserve member names through VPATH.
 // Retain assignment order, export modifiers and include remake decisions.
@@ -1482,7 +1483,11 @@ void Evaluator::SetVpath(std::string_view pattern,
 }
 
 void Evaluator::RefreshVpath() {
+  // Rule collection is complete. An eval that adds a phony makefile
+  // here would bypass remake classification and could restart forever.
+  SetResolvingPrerequisites(true);
   SetVpath("%", LookupVar(Intern("VPATH"))->Eval(this));
+  SetResolvingPrerequisites(false);
 }
 
 std::string Evaluator::ResolveVpath(Symbol target) const {
