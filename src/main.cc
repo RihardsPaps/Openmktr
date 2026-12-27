@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Commit compiler evidence only for successful Ninja recipes.
+// Fall back to a serial build when the shared jobserver cannot start.
 // Preserve resolver misses from includes and goals in Direct cache checks.
 // Dispatch one literal-goal command and isolate managed Ninja state.
 // Normalize build statuses and support literal Make goals and preflight.
@@ -1431,12 +1433,20 @@ static int Run(char** argv,
       !g_flags.list_targets && !g_flags.explain && g_flags.num_jobs > 1 &&
       !getenv("KATI_JOBSERVER_FIFO")) {
     // GNU submakes read the shared endpoint from MAKEFLAGS during evaluation.
-    if (setenv("KATI_JOBSERVER_RESERVED", "1", 1) ||
-        !jobserver.emplace().Start())
-      ERROR("Cannot initialize Make jobserver");
-    if (!g_flags.pipe_jobserver)
+    if (setenv("KATI_JOBSERVER_RESERVED", "1", 1))
+      PERROR("reserve jobserver slot");
+    if (!jobserver.emplace().Start()) {
+      jobserver.reset();
+      unsetenv("KATI_JOBSERVER_RESERVED");
+      g_flags.jobserver_auth.clear();
+      g_flags.num_jobs = 1;
+      if (setenv("KATI_JOBS", "1", 1))
+        PERROR("set serial job limit");
+      WARN("omktr: cannot start jobserver, using -j1");
+    } else if (!g_flags.pipe_jobserver) {
       g_flags.jobserver_auth =
           std::string("fifo:") + getenv("KATI_JOBSERVER_FIFO");
+    }
   }
   InvocationEnvironmentIdentity();
 
@@ -2648,7 +2658,9 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
           ERROR(
               "invalid successful workspace recipe state; regenerate the "
               "workspace");
-        const bool changed = recorded ? previous != recipe_state
+        const bool changed = recorded ? previous != recipe_state ||
+                                            CompilerRecord::NinjaOutputChanged(
+                                                owner, recipe_state)
                                       : !AdoptsCurrentOutput(recipe_state);
         if (guard_argc) {
           // Use the same checked manifest and timestamp semantics as the
@@ -2705,7 +2717,18 @@ static int Main(int argc, char* argv[], const ConverterRouteStats& route) {
         return 128 + GetBuildSignal();
       if (argc == 7 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         const std::string owner = NinjaRecipeStateOwner(argv[6]);
+        if (HasSuffix(recipe_state, "OMKTR_IGNORE_FAILURE")) {
+          // This receipt is an implicit output. Refresh its timestamp
+          // after a real rebuild, even if the command stayed identical.
+          if (unlink((owner + ".success").c_str()) && errno != ENOENT)
+            PERROR("retire compiler receipt");
+          if (rmdir((owner + ".ignored").c_str()) == 0)
+            return 0;
+          if (errno != ENOENT)
+            PERROR("check ignored compiler error");
+        }
         CommitRuntimeRecipeReads(owner, recipe_state);
+        CompilerRecord::SaveNinjaCompile(owner, recipe_state);
         WriteNinjaRecipeState(owner + ".success", recipe_state);
       }
       return WIFEXITED(status)     ? WEXITSTATUS(status)

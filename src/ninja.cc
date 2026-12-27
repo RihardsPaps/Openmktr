@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Track compiler search paths, replaced binaries and ignored errors.
 // Share the original compiler command with subsequent Portage phases.
 // Protect phony names on failure and respect compiler dependency targets.
 // Share compiler driver recognition without expanding inferred depfiles.
@@ -2137,8 +2138,9 @@ class NinjaGenerator {
                       const std::vector<Command>& commands,
                       std::string* cmd_buf,
                       std::string* description,
-                      bool preserve_newlines = false,
-                      bool include_environment = true) {
+                      bool preserve_newlines,
+                      bool include_environment,
+                      bool track_ignored_failure) {
     bool got_descritpion = false;
     auto command_count = commands.size();
     for (const Command& c : commands) {
@@ -2189,7 +2191,12 @@ class NinjaGenerator {
       }
 
       if (c.ignore_error) {
-        *cmd_buf += " ; true";
+        // Keep Make's success status, but tell the helper that the old
+        // output cannot be certified for this command.
+        *cmd_buf += track_ignored_failure
+                        ? " ; if [ $$? -ne 0 ]; then mkdir -p "
+                          "\"$$KATI_RECIPE_STATE_PATH.ignored\"; fi"
+                        : " ; true";
       }
 
       if (needs_subshell)
@@ -2223,11 +2230,22 @@ class NinjaGenerator {
     if (!emission_enabled_)
       return;
     for (const std::string& part :
-         {std::string("canonical-emission-v2"), std::string(kGitVersion),
-          working_dir_, kati_binary_, GetFileIdentity(kati_binary_),
-          g_flags.GraphOptimizationIdentity(), StableEmissionPath(), shell_,
-          shell_flags_, working_prefix_, environment_prefix_,
-          workspace_environment_, env_snapshot_, path_prefix_, path_variable_,
+         {std::string("canonical-emission-v2"),
+          std::string(kGitVersion),
+          working_dir_,
+          kati_binary_,
+          GetFileIdentity(kati_binary_),
+          g_flags.GraphOptimizationIdentity(),
+          StableEmissionPath(),
+          shell_,
+          shell_flags_,
+          working_prefix_,
+          environment_prefix_,
+          workspace_environment_,
+          CompilerRecord::SearchPathIdentity(),
+          env_snapshot_,
+          path_prefix_,
+          path_variable_,
           std::string(g_flags.default_pool ? "pool-present" : "pool-absent"),
           std::string(g_flags.default_pool ? g_flags.default_pool : ""),
           std::string(getenv("OMKTR_WORKSPACE_BUILD") &&
@@ -2823,7 +2841,20 @@ class NinjaGenerator {
       out << "# " << (node->loc.filename ? node->loc.filename : "(null)") << ':'
           << node->loc.lineno << "\n";
     }
+    std::string required_success;
     if (!commands.empty()) {
+      bool compiler = false;
+      bool ignores_errors = false;
+      if (!node->is_phony && !directory_output && !vpath_output) {
+        for (const auto& command : commands) {
+          ignores_errors |= command.ignore_error;
+          if (!compiler && command.runtime_sidecar.empty()) {
+            CompileAction action;
+            ParseCompileAction(command.cmd, &action);
+            compiler = action.driver;
+          }
+        }
+      }
       std::string description = "build $out";
       std::string cmd_buf;
       const std::string command_shell =
@@ -2898,22 +2929,30 @@ class NinjaGenerator {
       GenShellScript(node->output.c_str(),
                      inferred_depfile_from_recipe ? depfile_commands : commands,
                      &cmd_buf, &description, node->oneshell,
-                     !common_environment);
+                     !common_environment, compiler && ignores_errors);
+      // Ninja records the output mtime with its discovered dependencies.
+      // Request that check for links and one-step compiler commands too.
+      // Direct can replace their output without changing an input or the
+      // Ninja command. An empty stream records no extra dependencies.
+      const bool track_output = compiler && !node->depfile_var &&
+                                g_flags.GraphOptimizationEnabled("depfiles") &&
+                                !g_flags.adopt_current &&
+                                g_flags.old_files.empty() && !node->precious &&
+                                intermediate_proof.empty() &&
+                                consumer_proof.empty();
       std::string depfile;
-      bool has_depfile;
-      if (inferred_depfile_from_recipe) {
-        depfile = inferred_depfile;
+      const bool has_depfile =
+          inferred_depfile_from_recipe || track_output || node->depfile_var;
+      if (inferred_depfile_from_recipe || track_output) {
+        depfile = inferred_depfile_from_recipe ? inferred_depfile
+                                               : DependencyStream(node);
         // Every executed branch contributes its dependencies to one fresh
         // stream. An unexecuted compiler contributes nothing, including after
         // an earlier failed build left a partial depfile behind.
         cmd_buf = "rm -f " + EscapeNinja(ShellQuote(depfile)) + " && ( " +
                   cmd_buf + " )";
-        has_depfile = true;
       } else if (node->depfile_var) {
         node->depfile_var->Eval(ev_, &depfile);
-        has_depfile = true;
-      } else {
-        has_depfile = false;
       }
       if (has_depfile)
         RecordDepfile(depfile);
@@ -2978,6 +3017,8 @@ class NinjaGenerator {
           emission_capture_->recipe_owner = recipe_state;
         if (recipe_state.front() != '/')
           recipe_state = working_dir_ + "/" + recipe_state;
+        if (compiler && ignores_errors)
+          required_success = recipe_state + ".success";
         // Full bytes, including the output name, are compared at execution.
         // Filename hashes only select storage; collisions can cause extra
         // rebuilds across graph reordering, never identity equality.
@@ -3008,14 +3049,22 @@ class NinjaGenerator {
           if (managed_workspace)
             AppendGraphString(workspace_environment_, &command_identity);
         }
+        if (compiler)
+          AppendGraphString(CompilerRecord::SearchPathIdentity(),
+                            &command_identity);
         for (const std::string& part :
              {command_shell, command_shellflag, has_depfile ? depfile : "",
               command_identity}) {
           identity += '\0';
           identity += part;
         }
-        if (managed_workspace)
-          CompilerRecord::AppendPortageCommand(commands, &identity);
+        if (compiler && ignores_errors) {
+          identity += '\0';
+          identity += "OMKTR_IGNORE_FAILURE";
+        }
+        if (compiler && !adopt && !ignores_errors)
+          CompilerRecord::AppendNinjaCommand(commands, inferred_depfile,
+                                             track_output, &identity);
         // Include remaking may already have executed this exact dynamic
         // recipe before the evaluator restarted. Preserve that successful
         // observation instead of running the bootstrap tool a second time.
@@ -3049,9 +3098,15 @@ class NinjaGenerator {
       // or regenerate unrelated files when the next graph is emitted.
       if (!intermediate_proof_nodes_.empty())
         cmd_buf = "unset KATI_NINJA_GOALS KATI_NINJA_DEFAULT_GOALS; " + cmd_buf;
+      // An empty dependency stream checks output replacement, but adds
+      // no hidden prerequisites. Keep the Make guard for these links so
+      // a newly included header list need not relink unchanged objects.
+      const bool has_hidden_inputs = inferred_depfile_from_recipe ||
+                                     node->depfile_var ||
+                                     (has_depfile && ignores_errors);
       std::string recipe_unchanged =
           recipe_state.empty() ? ""
-          : has_depfile        ? "false && "
+          : has_hidden_inputs  ? "false && "
                                : "[ \"$${KATI_RECIPE_CHANGED:-0}\" != 1 ] && ";
       // Ninja creates the marker's parent before executing this rule. For
       // a previously missing directory only the marker proves its recipe ran.
@@ -3064,7 +3119,7 @@ class NinjaGenerator {
       // Keep commands stable before/after first output creation and restore.
       const bool make_freshness_guard =
           !g_flags.always_make && !ForceInput(node) &&
-          (recipe_state.empty() || !has_depfile) &&
+          (recipe_state.empty() || !has_hidden_inputs) &&
           std::find(node->DoubleColon().has_prerequisites.begin(),
                     node->DoubleColon().has_prerequisites.end(),
                     false) == node->DoubleColon().has_prerequisites.end();
@@ -3608,7 +3663,7 @@ class NinjaGenerator {
 
     EmitBuild(nn, rule_name, use_local_pool || node->is_notparallel, out,
               edge_command, edge_depfile, script_path, proof_dependency,
-              output_metadata, pinned_command);
+              output_metadata, pinned_command, required_success);
     if (emission_capture_)
       emission_capture_->pinned_command = std::move(pinned_command);
   }
@@ -4542,7 +4597,8 @@ class NinjaGenerator {
                  const std::string& script_path,
                  const std::string& intermediate_proof,
                  OutputMetadata& output_metadata,
-                 const std::string& pinned_command) {
+                 const std::string& pinned_command,
+                 const std::string& required_success) {
     const DepNode* node = nn.node;
     const bool directory_output =
         node->output == EmissionIntern(".") ||
@@ -4584,8 +4640,11 @@ class NinjaGenerator {
         directory_output || precious_output ? EmissionIntern(directory_marker)
                                             : node->output);
     out << "build " << target;
-    if (!node->implicit_outputs.empty()) {
+    if (!node->implicit_outputs.empty() || !required_success.empty()) {
       out << " |";
+      // Missing after an ignored failure, even if an old binary remains.
+      if (!required_success.empty())
+        out << " " << EscapeNinja(required_success);
       for (Symbol output : node->implicit_outputs) {
         out << " " << EscapeBuildTarget(output);
       }
@@ -5182,8 +5241,10 @@ class NinjaGenerator {
         std::vector<Command>().swap(node.commands);
 
     SymbolSet used_env_vars(Vars::used_env_vars());
-    // PATH changes $(shell).
-    used_env_vars.insert(Intern("PATH"));
+    // Track absent paths too. Setting CPATH for the first time can
+    // change an otherwise identical compile. PATH also affects $(shell).
+    for (const char* name : CompilerRecord::kSearchPaths)
+      used_env_vars.insert(Intern(name));
     for (Symbol e : used_env_vars) {
       // MFLAGS is regenerated from this invocation's options, not inherited
       // input. Comparing it with the caller's environment forces false regen.

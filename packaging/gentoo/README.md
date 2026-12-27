@@ -132,8 +132,9 @@ tracking is rejected; other Makefiles must provide complete prerequisites.
 Projects with additional versioned build paths need separate qualification.
 
 In a retained workspace, Direct tests and installation can reuse a successful
-Ninja compile or link when the literal compiler command, shell and tool search
-paths still match. Newer prerequisites and `--no-cache` still force a rebuild.
+Ninja compile or link when the literal compiler command, shell, tool search
+paths, output and compiler-discovered inputs still match. Missing evidence,
+newer prerequisites and `--no-cache` force a rebuild.
 Keep header dependencies up to date and run the compile phase again after
 changing inputs.
 

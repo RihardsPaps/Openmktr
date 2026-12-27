@@ -333,17 +333,19 @@ std::string_view PortageNinjaPhase() {
              : "";
 }
 
+constexpr std::string_view kDriverTag = "OMKTR_DRIVER2=";
+
 std::string PortageCommand(const Command& command) {
-  std::string identity;
+  std::string identity = CompilerRecord::SearchPathIdentity();
   AppendGraphString(command.cmd, &identity);
   AppendGraphString(command.shell, &identity);
   AppendGraphString(command.shellflag, &identity);
   // Portage changes the phase, staging paths and package version. Compare
   // the effective tool search paths, including target-specific exports.
   const auto search_path = [](std::string_view name) {
-    return name == "PATH" || name == "CPATH" || name == "C_INCLUDE_PATH" ||
-           name == "CPLUS_INCLUDE_PATH" || name == "SDKROOT" ||
-           name == "LIBRARY_PATH" || name == "COMPILER_PATH";
+    const auto& kSearchPaths = CompilerRecord::kSearchPaths;
+    return std::find(std::begin(kSearchPaths), std::end(kSearchPaths), name) !=
+           std::end(kSearchPaths);
   };
   for (const auto& entry : command.environment) {
     if (search_path(std::string_view(entry).substr(0, entry.find('='))))
@@ -353,11 +355,13 @@ std::string PortageCommand(const Command& command) {
     if (search_path(name))
       AppendGraphString(name, &identity);
   }
-  return '\0' + std::string("OMKTR_DRIVER1=") + GraphDigest(identity);
+  return '\0' + std::string(kDriverTag) + GraphDigest(identity);
 }
 
-bool MatchesPortageCompile(std::string_view target,
-                           const std::vector<Command>& commands) {
+bool ReadPortageCompile(std::string_view target,
+                        const std::vector<Command>& commands,
+                        std::string* record,
+                        std::string* expected) {
   const auto phase = PortageNinjaPhase();
   if ((phase != "test" && phase != "install") || commands.size() != 1 ||
       commands.front().ignore_error)
@@ -365,12 +369,16 @@ bool MatchesPortageCompile(std::string_view target,
   const auto owner = graph_capsule::ExpectedRetainedEmissionOwner(
       target, ".openmktr/ninja/.recipes", {});
   std::string receipt;
-  return !owner.empty() &&
-         ReadRecipeOutputReceipt(owner + ".success", kMaxCommandRecord,
-                                 &receipt) &&
-         HasPrefix(receipt,
-                   std::string(kCommandHeader) + std::string(target) + '\0') &&
-         HasSuffix(receipt, PortageCommand(commands.front()));
+  if (owner.empty() ||
+      !ReadRecipeOutputReceipt(owner + ".success", kMaxCommandRecord,
+                               &receipt) ||
+      !HasPrefix(receipt,
+                 std::string(kCommandHeader) + std::string(target) + '\0') ||
+      !HasSuffix(receipt, PortageCommand(commands.front())))
+    return false;
+  *expected = std::string(kCommandHeader) + GraphDigest(receipt) + "\n";
+  return ReadRecipeOutputReceipt(owner + ".compiler", kMaxCommandRecord,
+                                 record);
 }
 
 bool ReadCommandCount(uint32_t* count) {
@@ -442,16 +450,96 @@ CompilerRecord::~CompilerRecord() {
     unlink(temporary_.c_str());
 }
 
-void CompilerRecord::AppendPortageCommand(const std::vector<Command>& commands,
-                                          std::string* recipe) {
-  if (PortageNinjaPhase() != "compile" || commands.size() != 1 ||
-      commands.front().ignore_error ||
-      !commands.front().runtime_sidecar.empty())
+std::string CompilerRecord::SearchPathIdentity() {
+  std::string identity;
+  for (const char* name : kSearchPaths) {
+    if (const char* value = getenv(name)) {
+      AppendGraphString(name, &identity);
+      AppendGraphString(value, &identity);
+    }
+  }
+  return GraphDigest(identity);
+}
+
+void CompilerRecord::AppendNinjaCommand(const std::vector<Command>& commands,
+                                        std::string_view depfile,
+                                        bool track_output,
+                                        std::string* recipe) {
+  if (PortageNinjaPhase() == "compile" && commands.size() == 1 &&
+      commands.front().runtime_sidecar.empty()) {
+    CompileAction action;
+    ParseCompileAction(commands.front().cmd, &action);
+    if (action.driver && action.staging_independent) {
+      *recipe += '\0';
+      *recipe += depfile;
+      *recipe += PortageCommand(commands.front());
+      return;
+    }
+  }
+  // An empty driver fingerprint cannot authorize reuse across phases.
+  if (track_output) {
+    *recipe += '\0';
+    *recipe += '\0';
+    *recipe += kDriverTag;
+  }
+}
+
+namespace {
+bool NinjaCompilerFields(std::string_view recipe,
+                         std::string_view* target,
+                         std::string_view* depfile) {
+  const auto tag = recipe.rfind('\0');
+  if (tag == recipe.npos || !HasPrefix(recipe.substr(tag + 1), kDriverTag))
+    return false;
+  const auto start = recipe.rfind('\0', tag - 1);
+  const auto end = recipe.find('\0');
+  if (start == recipe.npos || end <= kCommandHeader.size() || end >= start)
+    return false;
+  *target = recipe.substr(kCommandHeader.size(), end - kCommandHeader.size());
+  *depfile = recipe.substr(start + 1, tag - start - 1);
+  return true;
+}
+
+std::string NinjaCompilerPrefix(std::string_view recipe,
+                                std::string_view target) {
+  return std::string(kCommandHeader) + GraphDigest(recipe) + "\n" +
+         GetFileIdentity(target) + "\n";
+}
+}  // namespace
+
+bool CompilerRecord::NinjaOutputChanged(const std::string& owner,
+                                        const std::string& recipe) {
+  std::string_view target, depfile;
+  if (!NinjaCompilerFields(recipe, &target, &depfile) || !depfile.empty())
+    return false;
+  std::string record;
+  return !ReadRecipeOutputReceipt(owner + ".compiler", kMaxCommandRecord,
+                                  &record) ||
+         !HasPrefix(record, NinjaCompilerPrefix(recipe, target));
+}
+
+// Ninja consumes its private depfile as soon as the helper returns. Save
+// the observed input identities now, bound to this exact recipe and output.
+// Never publish a Direct record for a command executed by another engine.
+void CompilerRecord::SaveNinjaCompile(const std::string& owner,
+                                      const std::string& recipe) {
+  std::string_view target, depfile;
+  if (!NinjaCompilerFields(recipe, &target, &depfile))
     return;
-  CompileAction action;
-  ParseCompileAction(commands.front().cmd, &action);
-  if (action.driver && action.staging_independent)
-    *recipe += PortageCommand(commands.front());
+  std::vector<std::string> discovered;
+  if (!depfile.empty() &&
+      !ReadCompilerDependencies(std::string(depfile), std::string(target),
+                                &discovered))
+    return;
+  std::string inputs;
+  if (!CompilerRecord().Inputs(discovered, &inputs))
+    return;
+  std::string record = NinjaCompilerPrefix(recipe, target);
+  Put(&record, inputs);
+  for (const auto& input : discovered)
+    Put(&record, input);
+  if (record.size() <= kMaxCommandRecord)
+    WriteNinjaRecipeState(owner + ".compiler", record);
 }
 
 bool CompilerRecord::Inputs(const std::vector<std::string>& discovered,
@@ -550,25 +638,22 @@ const char* CompilerRecord::Check(std::string_view target,
     for (const auto& name : command.unset_environment)
       AppendGraphString(name, &identity);
   }
-  for (const char* key :
-       {"PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "SDKROOT"}) {
-    const char* value = getenv(key);
-    AppendGraphString(value ? value : "", &identity);
-  }
+  AppendGraphString(SearchPathIdentity(), &identity);
 
   command_record_ = std::string(kCommandHeader) + GraphDigest(identity) + "\n";
   std::string previous;
-  if (!ReadCommandRecord(target, &previous)) {
-    if (output && S_ISREG(output->st_mode) && staging_independent &&
-        MatchesPortageCompile(target, commands))
-      return nullptr;
+  std::string expected_command = command_record_;
+  const bool direct_record = ReadCommandRecord(target, &previous);
+  if (!direct_record &&
+      !(output && S_ISREG(output->st_mode) && staging_independent &&
+        ReadPortageCompile(target, commands, &previous, &expected_command)))
     return "outdated: compiler command unverified";
-  }
-  if (!HasPrefix(previous, command_record_))
+  if (!HasPrefix(previous, expected_command))
     return "outdated: compiler command or environment changed";
   if (!output)
     return "outdated: compiler output missing";
-  const auto prefix = command_record_ + GetFileIdentityFromStat(*output) + "\n";
+  const auto prefix =
+      expected_command + GetFileIdentityFromStat(*output) + "\n";
   if (!HasPrefix(previous, prefix))
     return "outdated: compiler output changed";
   std::string_view remaining(previous);
@@ -585,6 +670,10 @@ const char* CompilerRecord::Check(std::string_view target,
   }
   std::string inputs;
   const bool needs_discovery = capture_ != std::string::npos;
+  // Ninja copied the explicit depfile into its private stream. Direct
+  // reads the original below, so count that set of inputs only once.
+  if (!direct_record && !explicit_deps_.empty())
+    discovered.clear();
   if ((needs_discovery && discovered.empty()) || !Inputs(discovered, &inputs))
     return "outdated: compiler dependency data unavailable";
   return expected == inputs ? nullptr : "outdated: compiler inputs changed";
@@ -673,9 +762,14 @@ RecursiveCache::RecursiveCache(const std::string& arguments) {
   for (const char* name : g_flags.makefiles)
     if (std::string_view(name) == "-")
       return;
-  for (std::string_view value : g_flags.cl_vars)
-    if (value.find('$') != std::string_view::npos)
+  for (std::string_view value : g_flags.cl_vars) {
+    // A shell assignment executes even when the RHS contains no expansion.
+    // Only the first '=' belongs to the assignment operator.
+    const auto equal = value.find('=');
+    if (value.find('$') != value.npos ||
+        (equal != value.npos && equal && value[equal - 1] == '!'))
       return;
+  }
   char cwd[4096];
   if (!getcwd(cwd, sizeof(cwd)))
     return;

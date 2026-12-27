@@ -524,7 +524,7 @@ class RuntimeQueries(unittest.TestCase):
                                      "--internal-capsule-snapshot=arena", "--internal-capsule-refresh=delta",
                                      f"--stats-json={label}.jsonl"]
                         if root != direct:
-                            flags.append("--emit-ninja=.", "--no-cache")
+                            flags.extend(("--emit-ninja=.", "--no-cache"))
                         run([str(BINARY), "-r", "-j1", *flags, *goals], cwd=root)
                         if root != direct:
                             run(["ninja", "-j1", *goals], cwd=root)
@@ -620,7 +620,7 @@ class RuntimeQueries(unittest.TestCase):
                         environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
                         environment.pop("r", None)
                     if root != direct:
-                        options.append("--emit-ninja=.", "--no-cache")
+                        options.extend(("--emit-ninja=.", "--no-cache"))
                     run([str(BINARY), "-r", "-j1", *options, *goals],
                         cwd=root, env=environment)
                     if owned:
@@ -958,7 +958,7 @@ class RuntimeQueries(unittest.TestCase):
                                  "--internal-capsule-validation=scan",
                                  f"--stats-json={label}.jsonl"]
                     if root != direct:
-                        flags.append("--emit-ninja=.", "--no-cache")
+                        flags.extend(("--emit-ninja=.", "--no-cache"))
                     run([str(BINARY), "-r", "-j1", *flags, "result.cap"], cwd=root)
                     if root != direct:
                         command = run(["ninja", "-t", "commands", "-s",
@@ -1080,7 +1080,7 @@ class RuntimeQueries(unittest.TestCase):
                         else:
                             options = ["--internal-graph-capsules=off"]
                         if root != direct:
-                            options.append("--emit-ninja=.", "--no-cache")
+                            options.extend(("--emit-ninja=.", "--no-cache"))
                         run([str(BINARY), "-r", "-j1", *options, *goals], cwd=root)
                         if root != direct:
                             run(["ninja", "-j1", *goals], cwd=root)
@@ -1277,7 +1277,7 @@ class RuntimeQueries(unittest.TestCase):
                         environment = dict(os.environ, OMKTR_WORKSPACE_BUILD="1")
                         environment.pop("r", None)
                     if root != direct:
-                        options.append("--emit-ninja=.", "--no-cache")
+                        options.extend(("--emit-ninja=.", "--no-cache"))
                     run([str(BINARY), "-r", "-j1", *options, *goals],
                         cwd=root, env=environment)
                     if owned:
@@ -1491,7 +1491,7 @@ class RuntimeQueries(unittest.TestCase):
                     flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
                              f"--stats-json={label}.jsonl"]
                 if root != direct:
-                    flags.append("--emit-ninja=.", "--no-cache")
+                    flags.extend(("--emit-ninja=.", "--no-cache"))
                 run([str(BINARY), "-r", "-j1", *flags, "result.cap"], cwd=root)
                 if root != direct:
                     run(["ninja", "-j1"], cwd=root)
@@ -1581,7 +1581,7 @@ class RuntimeQueries(unittest.TestCase):
                         flags = ["--internal-graph-capsules=reuse", "--internal-capsule-engine=arena",
                                  "--internal-capsule-validation=scan"]
                     if name != "direct":
-                        flags.append("--emit-ninja=.", "--no-cache")
+                        flags.extend(("--emit-ninja=.", "--no-cache"))
                     run([str(BINARY), "-r", "-j1", *flags,
                          f"--stats-json={stats}", "result.cap"], cwd=root)
                     if name != "direct":
@@ -1624,7 +1624,7 @@ class RuntimeQueries(unittest.TestCase):
                                  "--internal-capsule-validation=scan"]
                     flags.append("--use-ninja-validations")
                     if mode != "direct":
-                        flags.append("--emit-ninja=.", "--no-cache")
+                        flags.extend(("--emit-ninja=.", "--no-cache"))
                     for step in range(3):
                         if step == 2:
                             for name in ("normal", "order", "check"):

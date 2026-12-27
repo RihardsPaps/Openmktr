@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Check whether a relink needs its missing intermediate before skipping it.
 // Keep phony targets independent of same-named files during execution.
 // Reuse proven compiler recipe purity across equivalent live bindings.
 // Reuse observed metadata and collect dependencies only on real compiles.
@@ -267,6 +268,27 @@ class Executor {
     fflush(stdout);
   }
 
+  const char* CheckCompiler(const DepNode& node,
+                            FileStamp stamp,
+                            const struct stat* output,
+                            CompilerRecord* record,
+                            std::vector<Command>* commands,
+                            bool* expanded) {
+    std::lock_guard<std::mutex> lock(eval_mu_);
+    // Never run a Make function just to inspect a current recipe.
+    if (!graph_capsule::CanInspectCompilerRecipe(node, ce_.evaluator()))
+      return nullptr;
+    *commands = ce_.Eval(node, stamp);
+    *expanded = true;
+    ScopedFileObservations observations(true, &ce_.observations());
+    const char* reason = record->Check(
+        node.output.str(), *commands, output,
+        !node.depfile_var && g_flags.GraphOptimizationEnabled("depfiles"));
+    if (record->tracked())
+      ++compiler_checks_;
+    return reason;
+  }
+
   bool DependenciesAreCurrent(const DepNode& root,
                               FileStamp target,
                               const DepNode& skipped) {
@@ -319,6 +341,21 @@ class Executor {
         stamp = Resolution(child, stamp);
       }
       stack.push_back({&child, stamp, 0});
+    }
+    // A changed command or an unverified output can force the consumer
+    // even when every source timestamp is current. Both traversals must
+    // retain the producer in that case.
+    if (MayCompile(root)) {
+      struct stat st;
+      if (stat(root.output.c_str(), &st))
+        return false;
+      CompilerRecord record;
+      std::vector<Command> commands;
+      bool expanded = false;
+      if (!S_ISDIR(st.st_mode) &&
+          CheckCompiler(root, FileStamp::FromStat(st), &st, &record, &commands,
+                        &expanded))
+        return false;
     }
     return true;
   }
@@ -671,21 +708,10 @@ class Executor {
     bool expanded = false;
     std::vector<Command> commands;
     CompilerRecord record;
-    if (!output_is_directory && MayCompile(n)) {
-      std::lock_guard<std::mutex> lock(eval_mu_);
-      // Use the same effect analysis as graph reuse. Never run a Make
-      // function just to find out whether a current target is a compiler.
-      if (graph_capsule::CanInspectCompilerRecipe(n, ce_.evaluator())) {
-        commands = ce_.Eval(n, output_ts);
-        expanded = true;
-        ScopedFileObservations observations(true, &ce_.observations());
-        compiler_reason = record.Check(
-            n.output.str(), commands, have_output ? &output_stat : nullptr,
-            !n.depfile_var && g_flags.GraphOptimizationEnabled("depfiles"));
-        if (record.tracked())
-          ++compiler_checks_;
-      }
-    }
+    if (!output_is_directory && MayCompile(n))
+      compiler_reason =
+          CheckCompiler(n, output_ts, have_output ? &output_stat : nullptr,
+                        &record, &commands, &expanded);
     const bool command_changed = compiler_reason != nullptr;
     const bool forced =
         (command_changed || g_flags.always_make) && !n.cmds.empty();

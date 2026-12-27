@@ -14,6 +14,7 @@ import tempfile
 
 
 COMMANDS = ("bin/omktr",)
+LEGACY_HELPERS = ("bin/omktr-compare", "bin/omktr-workspace")
 HELPERS = ("libexec/openmktr/compare.py", "libexec/openmktr/workspace.py")
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 MARKER = "Openmktr versioned install 1\n"
@@ -28,8 +29,17 @@ def verify(tree):
             raise ValueError(f"Unexpected release entry: {file}")
         entries.add(file.relative_to(tree).as_posix())
     index = json.loads((tree / "files.json").read_text())
-    if not isinstance(index, dict) or not set((*COMMANDS, *HELPERS, "README.txt", "NOTICE", "LICENSE")) <= index.keys():
+    if not isinstance(index, dict) or not {*COMMANDS, "README.txt", "NOTICE", "LICENSE"} <= index.keys():
         raise ValueError("Release file inventory is incomplete")
+    # Versions through v0.15.0 shipped both helpers as commands. Never
+    # accept a partial or mixed layout as a complete verified release.
+    helpers = index.keys() & {*HELPERS, *LEGACY_HELPERS}
+    if helpers == set(LEGACY_HELPERS):
+        commands = COMMANDS + LEGACY_HELPERS
+    elif helpers == set(HELPERS):
+        commands = COMMANDS
+    else:
+        raise ValueError("Release helper inventory is incomplete or mixed")
     # Only remove directories whose *entire* contents still match the archive.
     expected = {"files.json", *index}
     for name in index:
@@ -42,27 +52,26 @@ def verify(tree):
     for name, digest in index.items():
         if hashlib.sha256((tree / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"Modified file: {tree / name}")
-    for name in COMMANDS:
+    for name in commands:
         if not os.access(tree / name, os.X_OK):
             raise ValueError(f"Missing executable permission: {name}")
     words = (tree / "README.txt").read_text().split()
     if len(words) < 2 or words[0] != "Openmktr" or not VERSION.fullmatch(words[1]):
         raise ValueError("Cannot identify release from README.txt")
-    return words[1]
+    return words[1], commands
 
 
 def manage(prefix, source, action, version):
     registry = prefix / "lib/openmktr"
     current = registry / "current"
     marker = registry / "layout-v1"
-    links = {prefix / name: "../lib/openmktr/current/" + name for name in COMMANDS}
-    links[prefix / "share/openmktr"] = "../lib/openmktr/current"
+    commands = COMMANDS
     if not prefix.is_absolute():
         raise ValueError("Supply an absolute prefix")
     if action == "versioned":
         if prefix.resolve().is_relative_to(source.resolve()):
             raise ValueError("Install outside the extracted archive")
-        version = verify(source)
+        version, commands = verify(source)
         prefix.mkdir(parents=True, exist_ok=True)
     if not version or not VERSION.fullmatch(version):
         raise ValueError("Specify a release version such as v1.0.0")
@@ -77,6 +86,12 @@ def manage(prefix, source, action, version):
         if not new_install and (marker.is_symlink() or not marker.is_file()
                                 or marker.read_text() != MARKER):
             raise ValueError(f"Unrecognized installation: {registry}")
+        if action != "versioned":
+            installed, commands = verify(target)
+            if installed != version:
+                raise ValueError("Installed release does not match its directory")
+        links = {prefix / name: "../lib/openmktr/current/" + name for name in commands}
+        links[prefix / "share/openmktr"] = "../lib/openmktr/current"
         for link, destination in links.items():
             if link.is_symlink():
                 if new_install or os.readlink(link) != destination:
@@ -94,8 +109,6 @@ def manage(prefix, source, action, version):
         elif current.exists():
             raise ValueError(f"Unrecognized installation: {current}")
         if action == "remove":
-            if verify(target) != version:
-                raise ValueError("Installed release does not match its directory")
             if version == active:
                 if any(VERSION.fullmatch(p.name) and p != target for p in registry.iterdir()):
                     raise ValueError("Switch to another version before removing the active version")
@@ -113,19 +126,27 @@ def manage(prefix, source, action, version):
                 if target.exists() or target.is_symlink():
                     raise ValueError(f"{version} already exists. Use --switch to activate it.")
                 shutil.copytree(source, stage / version)
-                if verify(stage / version) != version:
+                if verify(stage / version) != (version, commands):
                     raise ValueError("Staged version changed")
                 (stage / version).rename(target)
-            if verify(target) != version:
-                raise ValueError("Installed release does not match its directory")
-            for link, destination in links.items():
-                if not link.is_symlink():
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(destination)
-            # A failed activation leaves the previous command and helpers
-            # available together. --switch can retry without copying again.
-            (stage / "current").symlink_to(version)
-            os.replace(stage / "current", current)
+            created = []
+            try:
+                for link, destination in links.items():
+                    if not link.is_symlink():
+                        link.parent.mkdir(parents=True, exist_ok=True)
+                        link.symlink_to(destination)
+                        created.append(link)
+                (stage / "current").symlink_to(version)
+                os.replace(stage / "current", current)
+            except OSError:
+                for link in created:
+                    link.unlink()
+                raise
+            if not new_install and commands == COMMANDS:
+                for name in LEGACY_HELPERS:
+                    link = prefix / name
+                    if link.is_symlink() and os.readlink(link) == "../lib/openmktr/current/" + name:
+                        link.unlink()
         print(f"Active {version} in {prefix / 'bin'}")
     finally:
         os.close(lock)

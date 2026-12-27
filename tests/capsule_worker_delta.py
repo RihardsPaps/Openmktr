@@ -1458,14 +1458,15 @@ class WorkerDelta(unittest.TestCase):
                     os.utime(root / "output", (1, 1))
                     (root / "Makefile").write_text(
                         ".SUFFIXES:\n.PHONY: all\nall: output\n"
+                        "SIDECAR_DEFAULT := four\n"
                         f"output: export ALPHA := {label}\n"
                         "output: unexport BETA := two\n"
                         "output: export GAMMA := three\n"
                         "output: source\n"
-                        "\t@set -x; printf '%s|%s|%s|%s|%s|%s' "
+                        "\t@set -x; printf '%s|%s|%s|%s|%s|%s|%s' "
                         "'$(ALPHA)' '$(BETA)' '$(GAMMA)' "
                         "\"$${ALPHA-unset}\" \"$${BETA-unset}\" "
-                        "\"$${GAMMA-unset}\" > $@; printf x >> actions\n")
+                        "\"$${GAMMA-unset}\" \"$${SIDECAR_DEFAULT-unset}\" > $@; printf x >> actions\n")
                     args = ["--emit-ninja=.", "--no-cache", "-j1", "--internal-graph-capsules=reuse",
                             "--internal-capsule-engine=arena", "--internal-capsule-snapshot=arena",
                             "--internal-capsule-refresh=delta", "--internal-emission-shards=force",
@@ -1542,9 +1543,9 @@ class WorkerDelta(unittest.TestCase):
                 subprocess.run(["sh", "./ninja.sh", "-j1", "all"], cwd=root,
                                env=env, check=True, capture_output=True,
                                timeout=120)
-                expected = ("first|two|three|first|two|three"
-                            if mode == "export-all" else
-                            "first|two|three|first|unset|three")
+                # Explicit unexport wins even under .EXPORT_ALL_VARIABLES.
+                default = "four" if mode == "export-all" else "unset"
+                expected = f"first|two|three|first|unset|three|{default}"
                 self.assertEqual((root / "output").read_text(), expected)
                 if mode == "export-all":
                     reference = parent / "ordinary"
@@ -1629,7 +1630,7 @@ class WorkerDelta(unittest.TestCase):
                     (reference / "source").write_text("source")
                     args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--emit-ninja=.", "--no-cache")
+                        args.extend(("--emit-ninja=.", "--no-cache"))
                     result = subprocess.run([*args, "all"], cwd=reference, env=env,
                                             check=True, text=True, capture_output=True,
                                             timeout=120)
@@ -1830,7 +1831,7 @@ class WorkerDelta(unittest.TestCase):
                     (reference / "source").write_text("source")
                     args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--emit-ninja=.", "--no-cache")
+                        args.extend(("--emit-ninja=.", "--no-cache"))
                     subprocess.run([*args, "all", "observe"], cwd=reference,
                                    env=env, check=True, capture_output=True,
                                    timeout=120)
@@ -1878,7 +1879,7 @@ class WorkerDelta(unittest.TestCase):
                               "--internal-capsule-snapshot=arena"] if mode == "reuse"
                              else ["--internal-graph-capsules=off"])
                     if mode != "direct":
-                        flags.append("--emit-ninja=.", "--no-cache")
+                        flags.extend(("--emit-ninja=.", "--no-cache"))
                     subprocess.run([str(BINARY), "-j1", *flags,
                                     f"--stats-json={stats}", *goals], cwd=root,
                                    check=True, capture_output=True, timeout=120)
@@ -2621,7 +2622,7 @@ class WorkerDelta(unittest.TestCase):
                     (reference / "source").write_text("source")
                     args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--emit-ninja=.", "--no-cache")
+                        args.extend(("--emit-ninja=.", "--no-cache"))
                     subprocess.run([*args, "all", "observe"], cwd=reference,
                                    env=env, check=True, capture_output=True,
                                    timeout=120)
@@ -2874,7 +2875,7 @@ class WorkerDelta(unittest.TestCase):
                         (reference / path).write_text(value)
                     args = [str(BINARY), "-j1", "--internal-graph-capsules=off"]
                     if not direct:
-                        args.append("--emit-ninja=.", "--no-cache")
+                        args.extend(("--emit-ninja=.", "--no-cache"))
                     subprocess.run([*args, *order, "observe"], cwd=reference,
                                    env=env, check=True, capture_output=True,
                                    timeout=120)

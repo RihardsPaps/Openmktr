@@ -25,8 +25,23 @@ int ManageCache(bool clear);
 class CompilerRecord {
  public:
   ~CompilerRecord();
-  static void AppendPortageCommand(const std::vector<Command>& commands,
-                                   std::string* recipe);
+  static constexpr const char* kSearchPaths[] = {"PATH",
+                                                 "CPATH",
+                                                 "C_INCLUDE_PATH",
+                                                 "CPLUS_INCLUDE_PATH",
+                                                 "OBJC_INCLUDE_PATH",
+                                                 "SDKROOT",
+                                                 "LIBRARY_PATH",
+                                                 "COMPILER_PATH"};
+  static std::string SearchPathIdentity();
+  static void AppendNinjaCommand(const std::vector<Command>& commands,
+                                 std::string_view depfile,
+                                 bool track_output,
+                                 std::string* recipe);
+  static bool NinjaOutputChanged(const std::string& owner,
+                                 const std::string& recipe);
+  static void SaveNinjaCompile(const std::string& owner,
+                               const std::string& recipe);
   const char* Check(std::string_view target,
                     const std::vector<Command>& commands,
                     const struct stat* output,
