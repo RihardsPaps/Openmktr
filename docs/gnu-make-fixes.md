@@ -80,6 +80,12 @@ Git and Lua exported 407 and 34 compile actions respectively.
 - On the original revision, 24 of 25 test methods exposed failures covering
   all 21 findings. The local compiler wrapper was a positive control. All
   seven high-priority tests passed first, followed by the complete 25.
+- PR review added two more tests. The first checks staging variables in
+  compiler wrappers selected through an exported `PATH`, including a bare
+  Ninja invocation. The second checks that touch mode skips ordinary
+  recipe expansion, including Make functions with side effects. Both
+  reproduced on the first PR commit and passed after the follow-up fixes.
+  The focused suite now has 27 tests.
 - The optimized Chimera build passed 244 recorded release phases. Separate
   probes checked 220 observations at one and four jobs, including expected
   failures. A failed required include, for example, must stop the build

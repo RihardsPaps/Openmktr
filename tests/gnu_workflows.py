@@ -293,6 +293,25 @@ class Workflows(unittest.TestCase):
         self.build(MANAGED, "DESTDIR=stage", "a.o")
         self.assertEqual((self.cwd / "seen").read_text(), "stage\n")
 
+    def test_17_exported_path_wrapper(self):
+        for mode in (DIRECT, MANAGED, EXPORT):
+            with self.subTest(mode=mode):
+                self.tree("export PATH := $(CURDIR)/tools:$(PATH)\n"
+                          "a.o: a.c\n\tclang -c a.c -o a.o\n",
+                          **{"a.c": "int a;",
+                             "tools/clang": "#!/bin/sh\n"
+                             'echo "$DESTDIR $PREFIX $prefix" > seen\n'
+                             'PATH="${PATH#*:}" exec clang "$@"\n'})
+                (self.cwd / "tools/clang").chmod(0o755)
+                for value in ("stage", "other"):
+                    args = ("DESTDIR=" + value, "PREFIX=top", "prefix=sub", "a.o")
+                    if mode == EXPORT:
+                        self.invoke(BINARY, *mode, *args)
+                        self.invoke("ninja", "-f", "graph/build.ninja")
+                    else:
+                        self.build(mode, *args)
+                    self.assertEqual((self.cwd / "seen").read_text(), value + " top sub\n")
+
     def test_17_archive_staging(self):
         self.tree("all install: lib.a static.a\n"
                   "lib.a: a.o\n\trm -f $@\n\tar rc $@ $(wildcard *.o)\n\tranlib $@\n"
@@ -402,6 +421,23 @@ class Workflows(unittest.TestCase):
         self.assertEqual((self.cwd / "sub").read_text(), "")
         self.assertTrue((self.cwd / "forced").exists())
         self.assertFalse((self.cwd / "skipped").exists())
+
+    def test_21_touch_skips_ordinary_expansion(self):
+        for flags in ("-t", "-nt"):
+            with self.subTest(flags=flags):
+                self.tree("app:\n\t@echo $(shell touch shell-ran)\n"
+                          "\t$(file >file-ran,wrong)\n\t$(error skipped recipe)\n"
+                          "\t@+echo $(WORD) > forced\n")
+                self.build(DIRECT, flags, "WORD=yes", "app")
+                self.assertEqual((self.cwd / "app").exists(), flags == "-t")
+                self.assertEqual((self.cwd / "forced").read_text(), "yes\n")
+                for name in ("file-ran", "shell-ran"):
+                    self.assertFalse((self.cwd / name).exists())
+        self.tree(".ONESHELL:\napp:\n\techo skipped\n\t$(error skipped script)\n"
+                  "run:\n\t+echo $(WORD) > ran\n\techo second >> ran\n")
+        self.build(DIRECT, "-t", "WORD=first", "app", "run")
+        self.assertTrue((self.cwd / "app").is_file())
+        self.assertEqual((self.cwd / "ran").read_text(), "first\nsecond\n")
 
 
 if __name__ == "__main__":

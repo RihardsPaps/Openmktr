@@ -505,7 +505,7 @@ void CompilerRecord::AppendNinjaCommand(const std::vector<Command>& commands,
   if (PortageNinjaPhase() == "compile" && commands.size() == 1 &&
       commands.front().runtime_sidecar.empty()) {
     CompileAction action;
-    ParseCompileAction(commands.front().cmd, &action);
+    ParseCompileAction(commands.front(), &action);
     if (action.driver && action.staging_independent) {
       *recipe += '\0';
       *recipe += depfile;
@@ -633,7 +633,7 @@ const char* CompilerRecord::Check(std::string_view target,
   for (size_t i = 0; i < commands.size(); ++i) {
     const auto& command = commands[i];
     CompileAction action;
-    const bool compile = ParseCompileAction(command.cmd, &action);
+    const bool compile = ParseCompileAction(command, &action);
     tracked_ |= action.driver;
     staging_independent &= action.staging_independent;
     if (!compile)

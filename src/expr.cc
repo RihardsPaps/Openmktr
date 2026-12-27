@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose the unexpanded literal prefix for touch-mode recipe selection.
 // Identify explicit recursive recipe references before expansion.
 // Follow live global bindings in target appends and reject stale identities.
 // Check parsed recipe functions without evaluating their arguments.
@@ -164,6 +165,14 @@ bool TryEvalLiteralAssignment(Evaluator* ev, std::string_view text) {
 class ValueList : public Value {
  public:
   bool IsEmptyDefinition() const override { return vals_.empty(); }
+  std::string_view LeadingLiteral() const override {
+    std::string_view prefix;
+    VisitLeaves([&](const Value* child) {
+      prefix = child->LeadingLiteral();
+      return false;
+    });
+    return prefix;
+  }
   bool ReferencesMake() const override {
     return !VisitLeaves(
         [](const Value* child) { return !child->ReferencesMake(); });
@@ -600,6 +609,9 @@ class LazyRuntimeExpression : public Value {
     return Value::DebugString(Decode());
   }
   bool ReferencesMake() const override { return Decode()->ReferencesMake(); }
+  std::string_view LeadingLiteral() const override {
+    return Decode()->LeadingLiteral();
+  }
 
  private:
   Value* Decode() const {

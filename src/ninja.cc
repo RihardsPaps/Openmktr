@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve the full environment for compiler wrappers found through PATH.
 // Protect individual grouped files and retain existing intermediates.
 // Track compiler search paths, replaced binaries and ignored errors.
 // Share the original compiler command with subsequent Portage phases.
@@ -335,6 +336,53 @@ bool CompileAction::Produces(std::string_view target) const {
 
 bool ParseCompileAction(const std::string& command, CompileAction* action) {
   return ParseCompiler(command, nullptr, true, action);
+}
+
+// A program called clang on the recipe PATH may be a project wrapper
+// reading DESTDIR. Only elide staging exports for the system driver.
+// Compare file identities so symlinked toolchain directories still work.
+static bool UsesSystemDriver(const Command& command) {
+  const auto line = TrimSpace(command.cmd);
+  const auto tool = line.substr(0, line.find_first_of(" \t"));
+  if (tool.empty() || tool.find_first_of("'\"\\") != tool.npos)
+    return false;
+  const std::string system_path = "/usr/bin/" + std::string(Basename(tool));
+  struct stat system;
+  if (stat(system_path.c_str(), &system) || !S_ISREG(system.st_mode))
+    return false;
+  if (tool.find('/') != tool.npos)
+    return tool == system_path;
+  const char* inherited = getenv("PATH");
+  std::string_view path = inherited ? inherited : "";
+  if (std::find(command.unset_environment.begin(),
+                command.unset_environment.end(),
+                "PATH") != command.unset_environment.end())
+    return false;
+  for (const auto& value : command.environment)
+    if (HasPrefix(value, "PATH="))
+      path = std::string_view(value).substr(5);
+  while (!path.empty()) {
+    const auto end = path.find(':');
+    const auto dir = path.substr(0, end);
+    if (dir.empty() || dir.front() != '/')
+      return false;
+    const std::string candidate = std::string(dir) + "/" + std::string(tool);
+    struct stat found;
+    if (!stat(candidate.c_str(), &found) && S_ISREG(found.st_mode) &&
+        !access(candidate.c_str(), X_OK))
+      return found.st_dev == system.st_dev && found.st_ino == system.st_ino;
+    if (end == path.npos)
+      break;
+    path.remove_prefix(end + 1);
+  }
+  return false;
+}
+
+bool ParseCompileAction(const Command& command, CompileAction* action) {
+  const bool compile = ParseCompileAction(command.cmd, action);
+  if (action->driver && action->staging_independent)
+    action->staging_independent = UsesSystemDriver(command);
+  return compile;
 }
 
 std::string CompileAction::DependencyFlags(const std::string& file) {
@@ -2860,7 +2908,7 @@ class NinjaGenerator {
           ignores_errors |= command.ignore_error;
           CompileAction action;
           if (command.runtime_sidecar.empty())
-            ParseCompileAction(command.cmd, &action);
+            ParseCompileAction(command, &action);
           compiler |= action.driver;
           independent &= action.staging_independent &&
                          command.shell == "/bin/sh" &&

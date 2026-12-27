@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip ordinary recipe expansion in touch mode and retain wrapper exports.
 // Identify explicit recursive recipe references before expansion.
 // Use all normal prerequisites for $? on phony targets in both modes.
 // Reuse proven compiler recipe purity across equivalent live bindings.
@@ -4053,13 +4054,9 @@ static bool StageIndependent(const Command& command) {
   if (command.shell != "/bin/sh" || command.shellflag != "-c")
     return false;
   CompileAction action;
-  ParseCompileAction(command.cmd, &action);
-  if (action.staging_independent) {
-    // A project-local executable may be a wrapper named after its driver.
-    const auto command_line = TrimSpace(command.cmd);
-    const auto tool = command_line.substr(0, command_line.find_first_of(" \t"));
-    return tool.find('/') == tool.npos || HasPrefix(tool, "/usr/bin/");
-  }
+  ParseCompileAction(command, &action);
+  if (action.driver || action.staging_independent)
+    return action.staging_independent;
   // Also cover static archive recipes with a conditional ranlib and
   // simple header generation. Reject substitutions and unknown executables.
   std::string text(TrimSuffix(TrimSpace(command.cmd), ">/dev/null 2>&1"));
@@ -4862,13 +4859,41 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
   bool recursive_script = false;
   std::string script;
   const auto& groups = n.DoubleColon().for_cmd;
+  auto selected = [&](size_t i) {
+    return double_colon_group == static_cast<size_t>(-1) ||
+           (i < groups.size() && groups[i] == double_colon_group);
+  };
+  auto forced = [](Value* value) {
+    CommandPrefixes prefixes;
+    prefixes.Parse(value->LeadingLiteral());
+    return prefixes.force_run || value->ReferencesMake();
+  };
+  // A single shell runs the entire script. Only its first prefix applies,
+  // but an explicit MAKE reference anywhere marks the script recursive.
+  bool run_script = false;
+  if (g_flags.is_touch && n.oneshell) {
+    bool first = true;
+    for (size_t i = 0; i < n.cmds.size(); ++i) {
+      if (!selected(i))
+        continue;
+      if (first ? forced(n.cmds[i]) : n.cmds[i]->ReferencesMake()) {
+        run_script = true;
+        break;
+      }
+      first = false;
+    }
+  }
+  bool touch = false;
   for (size_t i = 0; i < n.cmds.size(); ++i) {
     const size_t group =
         i < groups.size() ? groups[i] : static_cast<size_t>(-1);
-    if (double_colon_group != static_cast<size_t>(-1) &&
-        group != double_colon_group)
+    if (!selected(i))
       continue;
     Value* v = n.cmds[i];
+    if (g_flags.is_touch && !(n.oneshell ? run_script : forced(v))) {
+      touch |= !v->IsEmptyDefinition();
+      continue;
+    }
     const bool recursive =
         (g_flags.is_dry_run || g_flags.is_touch) && v->ReferencesMake();
     recursive_script |= recursive;
@@ -4951,6 +4976,11 @@ std::vector<Command> CommandEvaluator::Eval(const DepNode& n,
               std::back_inserter(result));
     ev_->clear_delayed_output_commands();
   }
+
+  // The executor touches once after any forced commands succeed. Keep
+  // this marker out of export expansion and recursive command detection.
+  if (touch)
+    result.emplace_back(n.output).double_colon_group = double_colon_group;
 
   ev_->set_current_scope(NULL);
   ev_->SetEvaluatingCommand(false);
