@@ -579,6 +579,46 @@ class Workflows(unittest.TestCase):
                 self.build(mode, "all")
                 self.assertEqual((self.cwd / "data.c").read_text(), "ok\n")
 
+    def test_builtin_link_source_probes(self):
+        for mode in ENGINES:
+            for suffix in ("c", "cc", "cpp", "C", "f", "F", "r"):
+                with self.subTest(mode=mode, suffix=suffix):
+                    source = "app." + suffix
+                    self.tree(f"LINK.{suffix} = cp $< $@; :\nall: app\n",
+                              **{source: "payload"})
+                    self.build(mode)
+                    self.assertEqual((self.cwd / "app").read_text(), "payload")
+            with self.subTest(mode=mode, generated=True):
+                self.tree("LINK.c = cp $< $@; :\nall: app\n"
+                          "app.c: ; @echo generated > $@\n", **{"app.cpp": "wrong"})
+                self.build(mode)
+                self.assertEqual((self.cwd / "app").read_text(), "generated\n")
+
+    def test_cache_rechecks_missing_link_sources(self):
+        self.tree("all: result\nresult: app\n\t@cp $< $@\n"
+                  "FC = sh link.sh\n", app="old\n", **{"link.sh": "cp app.f app\n"})
+        self.build(DIRECT, "--profile")
+        self.assertIn("Validated graph reused", self.build(DIRECT, "--profile").stderr)
+        (self.cwd / "app.f").write_text("new\n")
+        self.assertNotIn("Validated graph reused", self.build(DIRECT, "--profile").stderr)
+        self.assertEqual((self.cwd / "result").read_text(), "new\n")
+        (self.cwd / "result").unlink()
+        self.build(DIRECT, "--profile")
+        self.assertEqual((self.cwd / "result").read_text(), "new\n")
+
+    def test_compiler_after_multiline_message_still_tracks_headers(self):
+        self.tree("define MESSAGE :=\nbuilding\nclang -c unit.c -o unit.o\nendef\n"
+                  "unit.o: unit.c\n\t@echo $(MESSAGE)\n",
+                  **{"unit.c": '#include "local.h"\nint value = N;\n',
+                     "local.h": "#define N 1\n"})
+        self.build(DIRECT)
+        output = self.cwd / "unit.o"
+        before = output.read_bytes()
+        self.assertNotIn("building", self.build(DIRECT).stdout)
+        (self.cwd / "local.h").write_text("#define N 2\n")
+        self.assertIn("building", self.build(DIRECT).stdout)
+        self.assertNotEqual(output.read_bytes(), before)
+
     def test_literal_checkout_and_goals(self):
         for mode in ENGINES:
             with self.subTest(mode=mode):
@@ -938,7 +978,9 @@ class Workflows(unittest.TestCase):
                     self.assertFalse((self.cwd / "app.o").exists())
 
     def test_automake_template_guard_is_distinct_from_unknown_submake(self):
-        for goal, expected in (("am--refresh", 0), ("build-child", 2)):
+        for goal, expected in (("am--refresh", 0), ("build-child", 2),
+                               ("am--refresh build-child", 2), ("am--refresh-x", 2),
+                               ("am--refresh);; *) ($(MAKE) build-child", 2)):
             with self.subTest(goal=goal):
                 self.tree("am__configure_deps = configure.ac\nall: Makefile.in app.o\n"
                           "Makefile.in: configure.ac\n"

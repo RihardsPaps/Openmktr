@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep failed built-in link probes out of the symbol table.
 // Merge pattern appends in order and retain static secondary stem directories.
 // Match implicit member rules and resolve archive providers in Direct mode.
 // Check deferred candidates, directory aliases and grouped entries.
@@ -5492,8 +5493,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         *out_selected_implicit_rule = link.get();
         *pattern_rule = std::move(link);
       };
-      const Symbol object = Intern(output.str() + ".o");
-      if (names(object) &&
+      if (rule_merger && names(Intern(output.str() + ".o")) &&
           (!suffixes_specified_ || active_suffixes_.count("o")) &&
           std::none_of(irules.begin(), irules.end(), [](const Rule* rule) {
             return rule->output_patterns == std::vector<Symbol>{Intern("%")} &&
@@ -5503,19 +5503,26 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         select_link("%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@");
         return true;
       }
+      // Most leaf targets have no same-stem source. Avoid allocating a
+      // permanent symbol for each unsuccessful probe. Keep the full lookup
+      // during trace capture, provider search and include resolution.
+      auto available = [&](const std::string& path) {
+        if (!main_graph_ || ObservationLog::Active() || !ev_->vpaths().empty() ||
+            path.size() >= PATH_MAX)
+          return Exists(Intern(path));
+        const auto symbol = FindSymbol(path);
+        return symbol.IsValid() ? Exists(symbol) : ::Exists(path);
+      };
       // A recipe-less explicit rule can contribute additional objects
       // without naming the executable's same-stem source.
-      const Symbol source = Intern(output.str() + ".c");
-      if (Exists(source) &&
-          (!suffixes_specified_ || active_suffixes_.count("c"))) {
-        select_link("%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@");
-        return true;
-      }
-      for (const char* suffix : {"cc", "cpp", "C", "f", "F", "r"}) {
+      auto candidate = output.str() + ".";
+      const size_t prefix = candidate.size();
+      for (const char* suffix : {"c", "cc", "cpp", "C", "f", "F", "r"}) {
         if (suffixes_specified_ && !active_suffixes_.count(suffix))
           continue;
-        const Symbol cpp = Intern(output.str() + "." + suffix);
-        if (Exists(cpp)) {
+        candidate.resize(prefix);
+        candidate += suffix;
+        if (available(candidate)) {
           const auto recipe = Intern(std::string("$(LINK.") + suffix +
                                      ") $^ $(LOADLIBES) $(LDLIBS) -o $@");
           select_link(std::string("%.") + suffix, recipe.str());

@@ -1172,14 +1172,31 @@ void InspectNode(const DepNode& node,
         // them as if they were unconditional compilation subtrees.
         const auto target = Basename(node.output.str());
         const auto line = TrimSpace(command.display_cmd);
-        const bool refresh = line.find(" am--refresh") != line.npos;
-        const bool template_refresh = target == "Makefile.in" && refresh &&
-                                      HasPrefix(line, "for dep in ") &&
-                                      line.find("case ") != line.npos &&
-                                      line.find("$dep") != line.npos;
-        const bool configuration_refresh =
-            (target == "Makefile" || target == "config.status") && refresh &&
-            (HasPrefix(line, "case ") || HasPrefix(line, "cd "));
+        const auto& make = g_flags.executable_path;
+        const auto pos = line.find(make);
+        if (!make.empty() && pos != line.npos && pos == line.rfind(make)) {
+          const auto before = TrimSpace(line.substr(0, pos));
+          const auto args = TrimSpace(line.substr(pos + make.size()));
+          // An extra goal or a second submake might produce objects.
+          constexpr std::string_view refresh = "am--refresh";
+          if (HasSuffix(before, "&&") && HasPrefix(args, refresh)) {
+            const auto rest = TrimLeftSpace(args.substr(refresh.size()));
+            if ((target == "Makefile.in" && HasPrefix(before, "for dep in ") &&
+                 before.find("case ") != before.npos &&
+                 before.find("$dep") != before.npos && HasPrefix(rest, ")")) ||
+                (target == "Makefile" && HasPrefix(before, "case ") &&
+                 HasPrefix(rest, ";;")) ||
+                ((target == "Makefile" || target == "config.status") &&
+                 HasPrefix(before, "cd ") && rest.empty()))
+              continue;
+          }
+          if (HasSuffix(args, "/.dirstamp") &&
+              args.find_first_not_of(
+                  "abcdefghijklmnopqrstuvwxyz"
+                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-") == args.npos &&
+              before == "test -f " + std::string(args) + " ||")
+            continue;
+        }
         bool header_refresh = false;
         if (target == "config.h" && node.actual_inputs.size() == 1) {
           // Automake can place both files under a subdirectory. Match
@@ -1194,8 +1211,7 @@ void InspectNode(const DepNode& node,
               HasPrefix(line, guard) &&
               TrimSpace(line.substr(guard.size())) == stamp;
         }
-        if (template_refresh || configuration_refresh || header_refresh ||
-            (HasPrefix(line, "test -f ") && HasSuffix(line, "/.dirstamp")))
+        if (header_refresh)
           continue;
       }
       // Retain an unresolved loop in the coverage count if any of its

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Skip compiler inspection for provably single-line file and text commands.
 // Use member names in automatic prerequisite lists and compare member dates.
 // Use group timestamps and archive names, and reuse literal staged recipes.
 // Check archive tools on the effective PATH before reusing staging results.
@@ -7612,12 +7613,67 @@ static bool ScopedInspectionAllowed(Evaluator* evaluator) {
          !evaluator->HasAnyRecipeTargetUpdates() && !FilesystemEffectsActive();
 }
 
+// These literal tools cannot be compiler drivers. A Make expansion can
+// introduce a second command, so require a single line even after expanding
+// automatic variables and simple globals. Decline deferred assignments too.
+static bool SingleLineFileCommand(const DepNode& node, Evaluator* ev) {
+  if (node.cmds.size() != 1 || node.rule_vars || ev->current_scope() ||
+      node.vpath_provider.IsValid() || node.grouped ||
+      !node.DoubleColon().inputs.empty())
+    return false;
+  const auto* command = node.cmds.front();
+  const auto line = CommandPrefixes{}.Parse(command->LeadingLiteral());
+  const auto end = line.find_first_of(" \t");
+  if (end == line.npos)
+    return false;
+  const auto tool = line.substr(0, end);
+  if (tool != "printf" && tool != "echo" && tool != "cp" && tool != "cat" &&
+      tool != "touch")
+    return false;
+  auto safe = [](std::string_view text) {
+    return text.find_first_of("\n\r$") == text.npos;
+  };
+  if (command->IsLiteral())
+    return safe(line);
+  auto list = command->IncrementalIdentity();
+  std::string_view kind, item, value;
+  if (!ConsumeGraphStringView(&list, &kind) || kind != "list")
+    return false;
+  while (!list.empty()) {
+    if (!ConsumeGraphStringView(&list, &item) ||
+        !ConsumeGraphStringView(&item, &kind) ||
+        !ConsumeGraphStringView(&item, &value) || !item.empty())
+      return false;
+    if (kind == "reference") {
+      if (value == "@") {
+        value = node.output.str();
+      } else if (value == "<" && !node.actual_inputs.empty()) {
+        value = node.actual_inputs.front().str();
+      } else {
+        const auto name = FindSymbol(value);
+        if (!name.IsValid())
+          return false;
+        const auto* var = dynamic_cast<const SimpleVar*>(ev->PeekVar(name));
+        if (!var || var->Private())
+          return false;
+        value = var->String();
+      }
+    } else if (kind != "literal") {
+      return false;
+    }
+    if (!safe(value))
+      return false;
+  }
+  return true;
+}
+
 // The executor only needs the strict purity decision. Retain one successful
 // inspection, never an expansion or a freshness result. Exact scope bytes
 // cover target-local overrides even when the pattern has many instances.
 bool CanInspectCompilerRecipe(const DepNode& node, Evaluator* ev) {
   if (!ev || !node.lexical_output.IsValid() ||
-      ev->HasRecipeTargetUpdates(node.lexical_output))
+      ev->HasRecipeTargetUpdates(node.lexical_output) ||
+      SingleLineFileCommand(node, ev))
     return false;
   struct CompilerInspection {
     StaticInspection checked;
