@@ -1,5 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
-// Check the effective compiler search path before omitting staging exports.
+// Check the effective tool search path before omitting staging exports.
 // Keep the dependency rule target separate from the compiler output.
 // Capture missing user-header dependencies during literal compilation.
 // Share literal driver recognition with opt-in Direct command tracking.
@@ -109,6 +109,7 @@ struct CompileAction {
 bool ParseCompileAction(const std::string& command, CompileAction* action);
 // Include the recipe environment when deciding staging independence.
 bool ParseCompileAction(const Command& command, CompileAction* action);
+bool UsesSystemTool(const Command& command, std::string_view tool);
 
 bool GetDepfileFromCommand(std::string_view cmd,
                            std::string* out,

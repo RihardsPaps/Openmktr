@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Check archive tools on the effective PATH before reusing staging results.
 // Skip ordinary recipe expansion in touch mode and retain wrapper exports.
 // Identify explicit recursive recipe references before expansion.
 // Use all normal prerequisites for $? on phony targets in both modes.
@@ -3409,6 +3410,8 @@ static std::string ArchiveRecipe(const std::vector<Command>& commands) {
     else if (!HasPrefix(line, "rm -f ") && !HasPrefix(line, "ranlib ") &&
              !HasPrefix(line, "llvm-ranlib "))
       return {};
+    if (!UsesSystemTool(command, line.substr(0, line.find_first_of(" \t"))))
+      return {};
     AppendGraphString(line, &key);
     for (const auto& value : command.environment) {
       if (!HasPrefix(value, "PREFIX=") && !HasPrefix(value, "DESTDIR=") &&
@@ -4073,12 +4076,16 @@ static bool StageIndependent(const Command& command) {
       if (HasPrefix(statement, keyword))
         statement = TrimSpace(statement.substr(strlen(keyword)));
     const auto tool = statement.substr(0, statement.find_first_of(" \t"));
-    if (!tool.empty() && tool != "ar" && tool != "ranlib" &&
-        tool != "llvm-ar" && tool != "llvm-ranlib" && tool != "rm" &&
-        tool != "cp" && tool != "sed" && tool != "test" && tool != "echo" &&
-        tool != "fi" && tool != "if" && tool != "then" && tool != "mkdir" &&
-        tool != "true")
+    if (tool == "ar" || tool == "ranlib" || tool == "llvm-ar" ||
+        tool == "llvm-ranlib" || tool == "rm" || tool == "cp" ||
+        tool == "sed" || tool == "mkdir") {
+      if (!UsesSystemTool(command, tool))
+        return false;
+    } else if (!tool.empty() && tool != "test" && tool != "echo" &&
+               tool != "fi" && tool != "if" && tool != "then" &&
+               tool != "true") {
       return false;
+    }
     if (end == text.npos)
       break;
     begin = end + 1;

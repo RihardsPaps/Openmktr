@@ -1,5 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
-// Preserve the full environment for compiler wrappers found through PATH.
+// Preserve the full environment for wrappers found through PATH.
 // Protect individual grouped files and retain existing intermediates.
 // Track compiler search paths, replaced binaries and ignored errors.
 // Share the original compiler command with subsequent Portage phases.
@@ -338,12 +338,10 @@ bool ParseCompileAction(const std::string& command, CompileAction* action) {
   return ParseCompiler(command, nullptr, true, action);
 }
 
-// A program called clang on the recipe PATH may be a project wrapper
-// reading DESTDIR. Only elide staging exports for the system driver.
+// A program called clang or ar on the recipe PATH may be a project wrapper
+// reading DESTDIR. Only elide staging exports for the system tool.
 // Compare file identities so symlinked toolchain directories still work.
-static bool UsesSystemDriver(const Command& command) {
-  const auto line = TrimSpace(command.cmd);
-  const auto tool = line.substr(0, line.find_first_of(" \t"));
+bool UsesSystemTool(const Command& command, std::string_view tool) {
   if (tool.empty() || tool.find_first_of("'\"\\") != tool.npos)
     return false;
   const std::string system_path = "/usr/bin/" + std::string(Basename(tool));
@@ -380,8 +378,12 @@ static bool UsesSystemDriver(const Command& command) {
 
 bool ParseCompileAction(const Command& command, CompileAction* action) {
   const bool compile = ParseCompileAction(command.cmd, action);
-  if (action->driver && action->staging_independent)
-    action->staging_independent = UsesSystemDriver(command);
+  if (action->staging_independent) {
+    const auto line = TrimSpace(command.cmd);
+    const auto tool = line.substr(0, line.find_first_of(" \t"));
+    action->staging_independent =
+        tool == "echo" || tool == "printf" || UsesSystemTool(command, tool);
+  }
   return compile;
 }
 

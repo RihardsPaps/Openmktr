@@ -312,6 +312,25 @@ class Workflows(unittest.TestCase):
                         self.build(mode, *args)
                     self.assertEqual((self.cwd / "seen").read_text(), value + " top sub\n")
 
+    def test_17_archive_path_wrappers(self):
+        for mode in (MANAGED, EXPORT):
+            for tool in ("ar", "ranlib"):
+                for inputs in ("$(wildcard *.o)", "a.o"):
+                    with self.subTest(mode=mode, tool=tool, inputs=inputs):
+                        wrapper = "tools/" + tool
+                        self.tree("export PATH := $(CURDIR)/tools:$(PATH)\n"
+                                  "lib.a: a.o\n\trm -f $@\n\tar rc $@ " + inputs +
+                                  "\n\tranlib $@\n",
+                                  **{"a.o": "member", wrapper: "#!/bin/sh\n"
+                                     'echo "$DESTDIR $PREFIX $prefix" > seen\n'
+                                     'PATH="${PATH#*:}" exec ' + tool + ' "$@"\n'})
+                        (self.cwd / wrapper).chmod(0o755)
+                        for value in ("stage", "other"):
+                            self.build(mode, "DESTDIR=" + value, "PREFIX=top",
+                                       "prefix=sub", "lib.a")
+                            self.assertEqual((self.cwd / "seen").read_text(),
+                                             value + " top sub\n")
+
     def test_17_archive_staging(self):
         self.tree("all install: lib.a static.a\n"
                   "lib.a: a.o\n\trm -f $@\n\tar rc $@ $(wildcard *.o)\n\tranlib $@\n"
