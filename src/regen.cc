@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep failed link directory scans local to the affected paths.
 // Validate literal includes in the supervisor and retain generation leases.
 // Share implicit link source probes between Direct and Ninja.
 // Batch and revalidate implicit link source searches in Ninja builds.
@@ -59,6 +60,7 @@
 #include <dirent.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,6 +73,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -186,6 +189,7 @@ struct LinkDirectory {
 struct VpathRegenState {
   std::unordered_map<std::string, VpathAnswers> paths;
   std::unordered_map<std::string, LinkDirectory> link_directories;
+  std::unordered_set<std::string> unreadable_link_directories;
   uint64_t skip_link_scan_token = 0;
   VpathNamespace relative, absolute;
   size_t bytes = 0, count = 0;
@@ -1450,21 +1454,27 @@ bool ImplicitLinkSourceExists(const std::string& path) {
         slash == path.npos ? "." : path.substr(0, slash + 1);
     auto& directories = state.link_directories;
     auto it = directories.find(parent);
-    if (it == directories.end()) {
+    if (it == directories.end() &&
+        !state.unreadable_link_directories.count(parent)) {
       LinkDirectory directory;
-      if (directory.Read(parent)) {
-        const size_t charge = directory.bytes + 2 * parent.size() + 192;
-        if (state.count < kVpathProofCountLimit &&
-            charge <= kVpathProofByteLimit - state.bytes) {
-          ++state.count;
-          state.bytes += charge;
+      const bool scanned = directory.Read(parent);
+      const size_t charge =
+          (scanned ? directory.bytes : 0) + 2 * parent.size() + 192;
+      if (state.count < kVpathProofCountLimit &&
+          charge <= kVpathProofByteLimit - state.bytes) {
+        ++state.count;
+        state.bytes += charge;
+        if (scanned) {
           directory.token = token;
           it = directories.emplace(parent, std::move(directory)).first;
+        } else {
+          // A missing output directory must not disable batching in the
+          // source tree. Only exact probes are published for this path.
+          state.unreadable_link_directories.insert(parent);
         }
-      }
-      // Don't reattempt a refused scan for every suffix of every target.
-      if (it == directories.end())
+      } else {
         state.skip_link_scan_token = token;
+      }
     }
     if (it != directories.end() && it->second.token == token &&
         !it->second.names.count(std::string_view(path).substr(slash + 1))) {

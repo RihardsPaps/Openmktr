@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Republish implicit source observations on resolved-subgraph reuse.
 // Batch negative link probes in Direct as well as Ninja.
 // Revalidate implicit link source searches when reusing a Ninja graph.
 // Keep failed built-in link probes out of the symbol table.
@@ -8406,14 +8407,27 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
   bool ValidateResolvedPlan(const resolved_graph::Node& node,
                             std::string* failure) {
-    if (ev_->vpaths().empty())
-      return node.Validate(
-          [&](const auto& read) {
-            return read.kind == ObservationKind::SelectionMembership &&
-                   CurrentMembership(read);
-          },
-          failure, &resolved_facts_);
     const uint64_t epoch = FilesystemObservationEpoch();
+    if (ev_->vpaths().empty()) {
+      if (!node.Validate(
+              [&](const auto& read) {
+                return read.kind == ObservationKind::SelectionMembership &&
+                       CurrentMembership(read);
+              },
+              failure, &resolved_facts_))
+        return false;
+      if (!g_flags.generate_ninja || !node.searched)
+        return true;
+      // Replaying the node skips link selection. Preserve its file checks
+      // for the next stamp validation even in the absence of VPATH.
+      ObservationLog primitives(false);
+      for (const auto& read : node.observations)
+        if (read.kind == ObservationKind::Exists)
+          ObservationLog::Record(read);
+      const auto proof = primitives.block();
+      return proof &&
+             (!proof->records || RecordVpathObservationProof(*proof, epoch));
+    }
     const auto& output = node.names[0];
     ObservationRecord current;
     std::shared_ptr<const ObservationBlock> output_reads;
