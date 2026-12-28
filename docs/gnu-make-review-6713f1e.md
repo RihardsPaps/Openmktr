@@ -1,6 +1,11 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # Openmktr code review against GNU Make workflows
 
+This report describes the reviewed revision. For the results after the
+fixes, see [workflow corrections](gnu-workflow-verification.md),
+[harness and tar coverage](gnu-parity-verification.md), and
+[archive and shell checks](gnu-archive-shell-verification.md).
+
 27 December 2026 · [6713f1e](https://github.com/RihardsPaps/Openmktr/commit/6713f1e1e718170171a5b2860f3d71584d706d84) · Linux x86-64 · GNU Make 4.4.1 reference
 
 **Use this revision of Openmktr only for workflows you have verified individually.** A build can exit successfully with the wrong compiler settings, an installation outside the requested staging directory, missing generated files or stale configuration. Resolve findings 01–13 before expanding deployment. The project's existing workflow tests passed despite these failures. This review covers the checkout after the [previous fixes](gnu-make-fixes.md).

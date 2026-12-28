@@ -1,6 +1,9 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # GNU Make compatibility follow-up
 
+The [archive and shell follow-up](gnu-archive-shell-verification.md) covers
+the 18 checks excluded during this run.
+
 The [previous comparison](gnu-workflow-verification.md) recorded **302 of
 664** passing checks in Direct mode. After the fixes, the same 60 GNU Make
 4.4.1 test scripts produced **664 of 664 on three consecutive runs**. Every

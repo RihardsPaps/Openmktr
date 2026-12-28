@@ -1,6 +1,11 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 # Openmktr review against GNU Make workflows
 
+This report describes the reviewed revision. The
+[later review](gnu-make-review-6713f1e.md) and
+[workflow corrections](gnu-workflow-verification.md) track the subsequent
+changes and comparisons.
+
 27 December 2026 · [f69eb78](https://github.com/RihardsPaps/Openmktr/commit/f69eb78ecf21f789d057f2fa304f821a87870a9f) · Linux x86-64
 
 **Resolve findings 01–07 before recommending Openmktr as a general replacement for GNU Make.** They can produce a successful build with stale configuration or wrong compiler options, run commands during preview, or remove an output the caller needs. Each has a small reproducer. For an individual trusted release, try Direct in a disposable tree, verify the installed product and compare a repeat build after a real change. Check the complete staged file list when packaging with Ninja.
