@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Return a pinned generation and share implicit link probes across engines.
 // Track the source directories consulted by implicit link rules.
 // Allow the build supervisor to validate stamps without replaying effects.
 // Expose checked VPATH regeneration proof collection and publication.
@@ -21,17 +22,21 @@
 #define REGEN_H_
 
 #include <stdint.h>
+#include <memory>
 #include <string>
 #include <string_view>
 
+class GenerationReader;
 struct ObservationBlock;
 bool NeedsRegen(double start_time, const std::string& orig_args);
-bool ReuseSimpleStamp(double start_time, const std::string& orig_args);
+std::unique_ptr<GenerationReader> ReuseSimpleStamp(
+    double start_time,
+    const std::string& orig_args);
 
 // C is probed separately to preserve the ordered aggregate trace.
 inline constexpr const char* kOtherLinkSuffixes[] = {"cc", "cpp", "C",
                                                      "f",  "F",   "r"};
-bool NinjaLinkSourceExists(const std::string& path);
+bool ImplicitLinkSourceExists(const std::string& path);
 
 // Record the exact probes used by ordinary VPATH selection. Unknown errors or
 // exhausted bounds mark the proof incomplete and force future evaluation.

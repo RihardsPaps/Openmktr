@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Validate literal includes in the supervisor and retain generation leases.
+// Share implicit link source probes between Direct and Ninja.
 // Batch and revalidate implicit link source searches in Ninja builds.
 // Avoid ordinary first-generation noise on the command line.
 // Store validation records in blocks and prefetch independent literal globs.
@@ -669,11 +671,15 @@ class StampChecker {
     if (CheckStep1(orig_args, stamp_filename, fp))
       RETURN_TRUE;
 
-    // These observations must run exactly once, in the same session that
-    // can evaluate a dirty Makefile and consume its validated shell prefix.
-    if (probe_ &&
-        (!commands_.empty() || !globs_.empty() || !import_plans_.empty()))
-      return true;
+    if (probe_) {
+      // A literal include is an existence check. Keep expansions and effects
+      // in the isolated session that can consume a validated shell prefix.
+      if (!commands_.empty() || !import_plans_.empty())
+        return true;
+      for (const auto& glob : globs_)
+        if (strcspn(glob.pat.c_str(), "?*[\\(") != glob.pat.size())
+          return true;
+    }
     if (CheckStep2())
       RETURN_TRUE;
 
@@ -1298,7 +1304,7 @@ class StampChecker {
           break;
         }
     }
-    if (needs_regen_) {
+    if (needs_regen_ && !probe_) {
       fprintf(stderr, "%s", msg_.c_str());
     }
     return needs_regen_;
@@ -1434,7 +1440,7 @@ bool RecordVpathObservationProof(const ObservationBlock& expected,
   return true;
 }
 
-bool NinjaLinkSourceExists(const std::string& path) {
+bool ImplicitLinkSourceExists(const std::string& path) {
   auto& state = SessionService<VpathRegenState>();
   const uint64_t token = ActiveFileObservationToken();
   if (token && state.complete && token != state.skip_link_scan_token &&
@@ -1461,8 +1467,13 @@ bool NinjaLinkSourceExists(const std::string& path) {
         state.skip_link_scan_token = token;
     }
     if (it != directories.end() && it->second.token == token &&
-        !it->second.names.count(std::string_view(path).substr(slash + 1)))
-      return false;
+        !it->second.names.count(std::string_view(path).substr(slash + 1))) {
+      // Direct cache reuse checks individual negative observations. Ninja
+      // instead revalidates this directory as part of the generation.
+      if (g_flags.generate_ninja ||
+          ScopedFileObservations::RecordMissing(path, token))
+        return false;
+    }
   }
   const bool found = Exists(path);
   RecordVpathExists(path, found, found ? 0 : errno);
@@ -1497,8 +1508,12 @@ bool NeedsRegen(double start_time, const std::string& orig_args) {
   return StampChecker().NeedsRegen(start_time, orig_args);
 }
 
-bool ReuseSimpleStamp(double start_time, const std::string& orig_args) {
-  GenerationReader generation;
-  return generation.valid() &&
-         !StampChecker().NeedsRegen(start_time, orig_args, true);
+std::unique_ptr<GenerationReader> ReuseSimpleStamp(
+    double start_time,
+    const std::string& orig_args) {
+  auto generation = std::make_unique<GenerationReader>();
+  if (!generation->valid() ||
+      StampChecker().NeedsRegen(start_time, orig_args, true))
+    return nullptr;
+  return generation;
 }

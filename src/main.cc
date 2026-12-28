@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Hold the validated generation lease until managed Ninja finishes.
 // Defer indexing phony names until a makefile remake needs them.
 // Expose Direct archive and jobserver support.
 // Handle missing required includes, remake outcomes and fatal diagnostics.
@@ -322,7 +323,8 @@ static void AppendInvocationArgument(std::string_view arg, std::string* args) {
   *args += arg;
 }
 
-static bool ReuseBuildGraph(const std::vector<char*>& generation) {
+static bool ReuseBuildGraph(const std::vector<char*>& generation,
+                            std::unique_ptr<GenerationReader>* reader) {
   if (g_flags.import_root || g_flags.enable_stat_logs || g_flags.stats_json ||
       g_flags.print_database || g_flags.regen_debug ||
       g_flags.diagnostic_arg_indices.size() != g_flags.timeline_args.size() ||
@@ -350,10 +352,10 @@ static bool ReuseBuildGraph(const std::vector<char*>& generation) {
   const std::string saved = prior ? prior : "";
   if (setenv("KATI_JOBS", std::to_string(g_flags.num_jobs).c_str(), 1))
     return false;
-  const bool reused = ReuseSimpleStamp(GetWallTime(), args);
+  *reader = ReuseSimpleStamp(GetWallTime(), args);
   if (had_jobs ? setenv("KATI_JOBS", saved.c_str(), 1) : unsetenv("KATI_JOBS"))
     PERROR("restore KATI_JOBS");
-  return reused;
+  return *reader != nullptr;
 }
 
 static void PrintDirectory(const char* action) {
@@ -484,6 +486,7 @@ static int HandleBuild(int argc, char** argv) {
   CheckManagedOutputs();
   InstallBuildSignals("build");
 
+  std::unique_ptr<GenerationReader> reader;
   int status;
   {
     ScopedTimeReporter tr("graph validation and generation time");
@@ -492,7 +495,7 @@ static int HandleBuild(int argc, char** argv) {
     const BuildGeneration child{static_cast<int>(generation.size()),
                                 lock_fd.get(),
                                 g_flags.working_dir ? invocation_dir : nullptr};
-    if (existing && ReuseBuildGraph(generation)) {
+    if (existing && ReuseBuildGraph(generation, &reader)) {
       fprintf(stderr, "No need to regenerate ninja file\n");
       status = build_signal ? 128 + build_signal : 0;
     } else {
@@ -521,25 +524,29 @@ static int HandleBuild(int argc, char** argv) {
     if (g_flags.keep_going)
       ninja.push_back(const_cast<char*>("-k0"));
     ScopedTimeReporter tr("Ninja execution time");
-    GenerationReader reader(CurrentGenerationPointer(),
-                            GenerationReader::EmissionValidation::kOwnedLoader);
-    if (!reader.valid())
+    // A successful stamp check already pinned and validated the bundle.
+    // Only resolve current again when the child published a generation.
+    if (!reader)
+      reader = std::make_unique<GenerationReader>(
+          CurrentGenerationPointer(),
+          GenerationReader::EmissionValidation::kOwnedLoader);
+    if (!reader->valid())
       ERROR("invalid generation; regenerate the Ninja graph");
     if (timeline)
       timeline->StartNinja(GenerationPath(
           g_flags.ninja_dir ? g_flags.ninja_dir : ".", ".ninja_log"));
     status = RunGeneratedNinja(
-        reader, std::string(Basename(GetNinjaShellScriptFilename())),
+        *reader, std::string(Basename(GetNinjaShellScriptFilename())),
         ninja.size(), ninja.data());
     if (timeline)
-      timeline->EndNinja(reader.directory() + "/" +
+      timeline->EndNinja(reader->directory() + "/" +
                          std::string(Basename(GetNinjaFilename())));
     if (status && !build_signal) {
       fprintf(stderr, "omktr: Ninja failed with status %d\n", status);
       status = 2;
     }
     if (status == 0 && g_flags.AdaptiveRecursiveImport())
-      RecordRecursiveBuild(Basename(reader.directory()));
+      RecordRecursiveBuild(Basename(reader->directory()));
     const std::string dirty_marker =
         GenerationPath(g_flags.ninja_dir ? g_flags.ninja_dir : ".",
                        ".kati_recursive_source_dirty");

@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep batched directory misses in the active file observation scope.
 // Expand archive path and member patterns together for Direct queries.
 // Treat an overlong lookup as an unsuccessful filesystem probe.
 // Track writes through symbolic links during failed recipe cleanup.
@@ -207,6 +208,7 @@ ScopedFilesystemEffect::~ScopedFilesystemEffect() {
 }
 
 struct FileObservationState {
+  static constexpr size_t kFileLimit = 100000;
   struct Observation {
     struct stat metadata;
     int error;
@@ -279,6 +281,18 @@ bool ScopedFileObservations::valid() const {
          SessionService<FilesystemSession>().effects.load(
              std::memory_order_acquire) == 0;
 }
+bool ScopedFileObservations::RecordMissing(const std::string& path,
+                                           uint64_t token) {
+  // Refuse a stale scan or an incompatible prior answer. The caller then
+  // uses the ordinary probe, including any active observation capture.
+  if (!token || token != ActiveFileObservationToken() ||
+      active_->files.size() >= FileObservationState::kFileLimit ||
+      ObservationLog::Active() || FactCensusEnabled())
+    return false;
+  auto entry = active_->files.try_emplace(
+      path, FileObservationState::Observation{{}, ENOENT});
+  return entry.first->second.error == ENOENT;
+}
 bool ScopedFileObservations::CollectMissing(
     std::unordered_set<std::string>* paths) const {
   if (!valid())
@@ -340,7 +354,7 @@ bool ObserveFileImpl(const std::string& name, struct stat* st, bool capture) {
     }
     auto found = state->files.find(name);
     if (found == state->files.end()) {
-      if (state->files.size() >= 100000) {
+      if (state->files.size() >= FileObservationState::kFileLimit) {
         state->valid = false;
         return stat(path, st) == 0;
       }

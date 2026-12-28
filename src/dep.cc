@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Batch negative link probes in Direct as well as Ninja.
 // Revalidate implicit link source searches when reusing a Ninja graph.
 // Keep failed built-in link probes out of the symbol table.
 // Merge pattern appends in order and retain static secondary stem directories.
@@ -5523,8 +5524,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         const auto symbol = FindSymbol(path);
         if (symbol.IsValid() && (rules_.count(symbol) || phony_.exists(symbol)))
           return true;
-        return g_flags.generate_ninja ? NinjaLinkSourceExists(path)
-                                      : ::Exists(path);
+        return ImplicitLinkSourceExists(path);
       };
       // A recipe-less explicit rule can contribute additional objects
       // without naming the executable's same-stem source.

@@ -620,6 +620,35 @@ class Workflows(unittest.TestCase):
         self.build(DIRECT, "--profile")
         self.assertEqual((self.cwd / "result").read_text(), "new\n")
 
+    def test_managed_literal_include_reuse_and_fallback(self):
+        self.tree("VALUE = default\n-include optional.mk\n"
+                  ".PHONY: all\nall: ; @echo $(VALUE) > result\n")
+        optional = self.cwd / "optional.mk"
+        for content, expected in ((None, "default"), ("VALUE = set\n", "set"),
+                                  ("VALUE := $(shell echo ran >> calls; echo shell)\n",
+                                   "shell"), (None, "default")):
+            if content is not None:
+                optional.write_text(content)
+            elif optional.exists():
+                optional.unlink()
+            for _ in range(2):
+                self.build(MANAGED)
+                self.assertEqual((self.cwd / "result").read_text(), expected + "\n")
+        self.assertEqual((self.cwd / "calls").read_text(), "ran\nran\n")
+
+    def test_dangling_link_source_becomes_available(self):
+        for mode in ENGINES:
+            with self.subTest(mode=mode):
+                self.tree("all: result\nresult: sub/app\n\t@cp $< $@\n"
+                          "LINK.c = cp $< $@; :\n", **{"sub/app": "old"})
+                (self.cwd / "sub/app.c").symlink_to("../payload")
+                self.build(mode)
+                self.assertEqual((self.cwd / "result").read_text(), "old")
+                # The list of names under sub/ stays identical.
+                (self.cwd / "payload").write_text("new")
+                self.build(mode)
+                self.assertEqual((self.cwd / "result").read_text(), "new")
+
     def test_ninja_rechecks_missing_link_sources(self):
         for mode in (MANAGED, EXPORT):
             for target, suffix in (("app", "f"), ("sub/app", "cpp"),
