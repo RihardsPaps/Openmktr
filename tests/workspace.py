@@ -266,6 +266,8 @@ class Workspace(unittest.TestCase):
         storage("--collect-review", review, success=False)
 
     def test_recipe_collection_accepts_only_regular_lookup_proofs(self):
+        with (self.source / "Makefile").open("a") as makefile:
+            makefile.write("VPATH = inputs\n")
         subprocess.run([TOOL, "--ninja", "all"], cwd=self.source, check=True,
                        capture_output=True, timeout=20)
         graph = self.source / ".openmktr/ninja"

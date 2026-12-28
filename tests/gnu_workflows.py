@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -609,8 +610,10 @@ class Workflows(unittest.TestCase):
                 self.assertEqual((self.cwd / "app").read_text(), "generated\n")
 
     def test_cache_rechecks_missing_link_sources(self):
-        self.tree("all: result\nresult: app\n\t@cp $< $@\n"
-                  "FC = sh link.sh\n", app="old\n", **{"link.sh": "cp app.f app\n"})
+        # Visit enough inputs to exercise the batched directory search.
+        self.tree("all: one two three four five result\nresult: app\n\t@cp $< $@\n"
+                  "FC = sh link.sh\n", app="old\n", one="", two="", three="",
+                  four="", five="", **{"link.sh": "cp app.f app\n"})
         self.build(DIRECT, "--profile")
         self.assertIn("Validated graph reused", self.build(DIRECT, "--profile").stderr)
         (self.cwd / "app.f").write_text("new\n")
@@ -619,6 +622,28 @@ class Workflows(unittest.TestCase):
         (self.cwd / "result").unlink()
         self.build(DIRECT, "--profile")
         self.assertEqual((self.cwd / "result").read_text(), "new\n")
+
+    def test_exported_timestamp_check_runs_in_recipe_helper(self):
+        self.tree("output: in\\ file\n\t@cat 'in file' > output\n",
+                  **{"in file": "before", "output": "existing"})
+        output = self.cwd / "output"
+        self.build(EXPORT, "--adopt-current")
+        self.assertEqual(output.read_text(), "existing")
+        command = self.invoke("ninja", "-f", "graph/build.ninja", "-t",
+                              "commands", "output").stdout
+        args = shlex.split(command)
+        self.assertEqual(args[-5:], ["--internal-low-resolution-up-to-date",
+                                    "output", "1", "0", "in file"])
+        (self.cwd / "in file").write_text("changed")
+        self.invoke("ninja", "-f", "graph/build.ninja", "output")
+        self.assertEqual(output.read_text(), "changed")
+        output.unlink()
+        self.invoke("sh", "graph/ninja.sh", "-j4")
+        self.assertEqual(output.read_text(), "changed")
+        (self.cwd / "Makefile").write_text(
+            "output: in\\ file\n\t@echo replacement > output\n")
+        self.build(EXPORT, "--adopt-current")
+        self.assertEqual(output.read_text(), "replacement\n")
 
     def test_managed_literal_include_reuse_and_fallback(self):
         self.tree("VALUE = default\n-include optional.mk\n"
@@ -648,6 +673,21 @@ class Workflows(unittest.TestCase):
                 (self.cwd / "payload").write_text("new")
                 self.build(mode)
                 self.assertEqual((self.cwd / "result").read_text(), "new")
+
+    def test_single_link_search_tracks_only_literal_candidates(self):
+        for mode in (MANAGED, EXPORT):
+            with self.subTest(mode=mode):
+                self.tree(".PHONY: all\nall: app\nLINK.f = cp $< $@; :\n", app="old")
+                self.build(mode)
+                graph = "graph" if mode == EXPORT else ".openmktr/ninja"
+                published = self.cwd / graph / "build.ninja"
+                original = published.resolve()
+                (self.cwd / "unrelated.c").write_text("other")
+                self.build(mode)
+                self.assertEqual(published.resolve(), original)
+                (self.cwd / "app.f").write_text("new")
+                self.build(mode)
+                self.assertEqual((self.cwd / "app").read_text(), "new")
 
     def test_ninja_rechecks_missing_link_sources(self):
         for mode in (MANAGED, EXPORT):

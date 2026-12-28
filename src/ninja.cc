@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Check ordinary exported recipe timestamps in the existing supervisor.
 // Keep pre-existing leaves of inputless implicit rules current.
 // Order wait branches and share group, staging and toolchain checks.
 // Preserve the full environment for wrappers found through PATH.
@@ -3533,9 +3534,15 @@ class NinjaGenerator {
       // output stale. Ninja has no prior build-log entry for such an output.
       if (make_freshness_guard && !vpath_output && !node->is_phony &&
           !has_phony_input && node->validations.empty()) {
+        // Standalone graphs also launch a helper for recipe state. Give it
+        // the operands directly for ordinary file updates. Keep deferred
+        // evaluation, staged input restats and cleanup wrappers unchanged.
+        const bool standalone_guard =
+            !node->deps.empty() && !runtime && !node->precious &&
+            !node->delete_on_error && !RestatGeneratedInput(node->output.str());
         const bool supervise =
-            g_flags.pinned_recipe_dispatch && !g_flags.import_root &&
-            !emission_capture_ && !emission_shards_ &&
+            (g_flags.pinned_recipe_dispatch || standalone_guard) &&
+            !g_flags.import_root && !emission_capture_ && !emission_shards_ &&
             !graph_capsule::Enabled() && !directory_output &&
             !recipe_state.empty() && intermediate_proof.empty() &&
             consumer_proof.empty() && command_shell == "/bin/sh" &&

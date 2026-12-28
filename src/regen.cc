@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep small ordinary link searches in the stamp's literal file checks.
 // Keep failed link directory scans local to the affected paths.
 // Validate literal includes in the supervisor and retain generation leases.
 // Share implicit link source probes between Direct and Ninja.
@@ -190,6 +191,8 @@ struct VpathRegenState {
   std::unordered_map<std::string, VpathAnswers> paths;
   std::unordered_map<std::string, LinkDirectory> link_directories;
   std::unordered_set<std::string> unreadable_link_directories;
+  std::vector<std::string> literal_link_misses;
+  size_t literal_link_probes = 0;
   uint64_t skip_link_scan_token = 0;
   VpathNamespace relative, absolute;
   size_t bytes = 0, count = 0;
@@ -1450,6 +1453,21 @@ bool ImplicitLinkSourceExists(const std::string& path) {
   if (token && state.complete && token != state.skip_link_scan_token &&
       path.find('\0') == path.npos) {
     const auto slash = path.rfind('/');
+    // A few sources can feed thousands of outputs in the same directory.
+    // Allow four full suffix searches before paying for a directory scan.
+    constexpr size_t kLiteralLimit = 4 * (1 + std::size(kOtherLinkSuffixes));
+    if (state.literal_link_probes < kLiteralLimit && slash == path.npos &&
+        path.find_first_of("?*[\\(") == path.npos) {
+      ++state.literal_link_probes;
+      const bool found = Exists(path);
+      if (!g_flags.generate_ninja)
+        return found;
+      if (!found && errno == ENOENT)
+        state.literal_link_misses.push_back(path);
+      else
+        RecordVpathExists(path, found, found ? 0 : errno);
+      return found;
+    }
     const std::string parent =
         slash == path.npos ? "." : path.substr(0, slash + 1);
     auto& directories = state.link_directories;
@@ -1492,6 +1510,32 @@ bool ImplicitLinkSourceExists(const std::string& path) {
 
 bool PublishVpathRegenProof() {
   auto& state = SessionService<VpathRegenState>();
+  if (!state.literal_link_misses.empty()) {
+    // Ordinary literal globs are checked directly from the stamp. Imports
+    // and shell effects need the stronger post-effect proof. A name that
+    // appeared since selection must never certify a missing candidate.
+    auto misses = std::move(state.literal_link_misses);
+    const auto directory = state.link_directories.find(".");
+    if (directory != state.link_directories.end()) {
+      // The validated directory covers the initial misses too. Keep exact
+      // checks for entries that might have been dangling symbolic links.
+      for (const auto& path : misses) {
+        if (directory->second.names.count(path))
+          RecordVpathExists(path, false, ENOENT);
+        if (!state.complete)
+          break;
+      }
+    } else if (!g_flags.ignore_dirty_pattern &&
+               GetShellCommandResults().empty() &&
+               ImportValidationPlans().empty()) {
+      for (const auto& path : misses)
+        if (!Glob(path).empty())
+          state.Refuse();
+    } else {
+      for (const auto& path : misses)
+        RecordVpathExists(path, false, ENOENT);
+    }
+  }
   if (state.complete) {
     if (state.paths.empty() && state.link_directories.empty())
       return true;
