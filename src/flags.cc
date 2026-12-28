@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Use mode-specific features for command-line inspection.
+// Distinguish explicit MAKEFLAGS from synthesized jobserver options.
 // Reject query and touch requests during standalone graph export.
 // Unify command parsing, automatic jobs and cache policy.
 // Group help by build mode and share option parsing with MAKEFLAGS.
@@ -942,9 +944,10 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     }
     if (!options || arg[0] != '-') {
       if (const char* equal = strchr(arg, '=')) {
-        // These transport variables must not become recursive overrides.
+        // An explicit MAKEFLAGS is a binding in this invocation. The
+        // recursive override list omits it when preparing child options.
         const auto name = CommandLineVariableName(arg);
-        if (name == "MAKEFLAGS" || name == "MAKEOVERRIDES")
+        if (name == "MAKEOVERRIDES")
           continue;
         // Only replacements on argv supersede earlier assignments. Inherited
         // assignments, += and ?= otherwise retain their evaluation order.
@@ -963,7 +966,7 @@ std::vector<std::string_view> Flags::Parse(int argc, char** argv) {
     if (!strcmp(arg, "--features-json")) {
       printf("{\"schema\":1,\"make_features\":[");
       bool first = true;
-      for (auto feature : WordScanner(kMakeFeatures)) {
+      for (auto feature : WordScanner(MakeFeatures(generate_ninja))) {
         printf("%s\"%.*s\"", first ? "" : ",", SPF(feature));
         first = false;
       }

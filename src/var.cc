@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Stabilize variable listing order across live and replayed builds.
 // Share automatic path definitions and restore temporary bindings by name.
 // Initialize private binding state.
 // Insert recursive append separators only between nonempty definitions.
@@ -36,6 +37,7 @@
 
 #include "var.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <limits>
@@ -340,6 +342,9 @@ void VariableNamesVar::ConcatVariableNames(Evaluator* ev,
         }
         return true;
       });
+  // Unrelated strings interned while selecting or replaying rules can
+  // rehash the global table. Keep that detail out of recipe output.
+  std::sort(symbols.begin(), symbols.end());
   for (auto entry : symbols) {
     ww.Write(entry);
   }

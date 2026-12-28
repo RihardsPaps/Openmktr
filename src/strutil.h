@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose shared percent unquoting for static pattern rules.
+// Represent escaped percent signs separately from the pattern wildcard.
 // Share goal path handling between execution and target inspection.
 // Support single-pattern exclusion without constructing a pattern list.
 // Expose single-pattern filtering with a literal prefix search.
@@ -100,9 +102,14 @@ std::string_view TrimPrefix(std::string_view str, std::string_view prefix);
 
 std::string_view TrimSuffix(std::string_view str, std::string_view suffix);
 
+// Unquote through the first unescaped percent and return its new offset.
+size_t UnquotePattern(std::string_view pat, std::string* out);
+
 class Pattern {
  public:
   explicit Pattern(std::string_view pat);
+  Pattern(std::string_view pat, size_t wildcard)
+      : pat_(pat), percent_index_(wildcard) {}
 
   // Text functions allow empty stems; implicit rules and pattern-specific
   // variables require at least one character to match '%'.

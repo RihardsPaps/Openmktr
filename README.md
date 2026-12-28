@@ -158,7 +158,7 @@ printf 'updated\n' > input
 | Read a particular Makefile | `omktr -C src -f Rules.mk all` |
 | List goals or show documented public targets | `omktr --targets` or `omktr --describe --public` |
 | Preview commands | `omktr -n test` |
-| Check if work is pending | `omktr -q app` returns 0 for current, 1 for pending, 2 for errors |
+| Check if work is pending | `omktr -q app` returns 0 for current, 1 for pending, 2 for errors. Forced `+` lines can run. |
 | Force a rebuild or keep going after errors | `omktr -B all` or `omktr -k test` |
 | Check ordering assumptions | `omktr --shuffle=reverse all` |
 | Show the reason for each decision | `omktr --trace all` |
@@ -228,8 +228,9 @@ dry run. Makefile evaluation can still run functions. See
 [Make option behavior](docs/make-semantics.md#ordering-and-status).
 
 On Automake release trees, managed builds can reuse current distributed
-inputs such as `aclocal.m4`, `Makefile.in` and headers generated from
-`.gperf` files. Changing their prerequisites can require maintainer tools.
+inputs such as `aclocal.m4`, `Makefile.in`, `config_h.in`, `config.hin`
+and headers generated from `.gperf` files. Changing their prerequisites
+can require maintainer tools.
 Ordinary generated outputs still use the first-build checks. Use Direct
 when a release expects other prebuilt inputs to be trusted by timestamp.
 

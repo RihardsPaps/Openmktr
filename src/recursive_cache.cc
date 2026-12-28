@@ -395,16 +395,20 @@ std::string PortageCommand(const Command& command) {
   return '\0' + std::string(kDriverTag) + GraphDigest(identity);
 }
 
-bool ReadPortageCompile(std::string_view target,
-                        const std::vector<Command>& commands,
-                        std::string* record,
-                        std::string* expected) {
+bool ReadNinjaCompile(std::string_view target,
+                      const std::vector<Command>& commands,
+                      std::string* record,
+                      std::string* expected) {
   const auto phase = PortageNinjaPhase();
-  if ((phase != "test" && phase != "install") || commands.size() != 1 ||
-      commands.front().ignore_error)
+  const bool preview = g_flags.managed_arg && g_flags.is_dry_run;
+  if ((!preview && phase != "test" && phase != "install") ||
+      commands.size() != 1 || commands.front().ignore_error)
     return false;
   const auto owner = graph_capsule::ExpectedRetainedEmissionOwner(
-      target, ".openmktr/ninja/.recipes", {});
+      target,
+      preview && phase.empty() ? ".openmktr/ninja/.kati_recipes"
+                               : ".openmktr/ninja/.recipes",
+      {});
   std::string receipt;
   if (owner.empty() ||
       !ReadRecipeOutputReceipt(owner + ".success", kMaxCommandRecord,
@@ -502,8 +506,10 @@ void CompilerRecord::AppendNinjaCommand(const std::vector<Command>& commands,
                                         std::string_view depfile,
                                         bool track_output,
                                         std::string* recipe) {
-  if (PortageNinjaPhase() == "compile" && commands.size() == 1 &&
-      commands.front().runtime_sidecar.empty()) {
+  // Keep the original invocation alongside the depfile evidence for a
+  // managed preview, before Ninja adds flags and shell wrappers.
+  if ((track_output || PortageNinjaPhase() == "compile") &&
+      commands.size() == 1 && commands.front().runtime_sidecar.empty()) {
     CompileAction action;
     ParseCompileAction(commands.front(), &action);
     if (action.driver && action.staging_independent) {
@@ -688,10 +694,11 @@ const char* CompilerRecord::Check(std::string_view target,
   command_record_ = std::string(kCommandHeader) + GraphDigest(identity) + "\n";
   std::string previous;
   std::string expected_command = command_record_;
-  const bool direct_record = ReadCommandRecord(target, &previous);
+  const bool preview = g_flags.managed_arg && g_flags.is_dry_run;
+  const bool direct_record = !preview && ReadCommandRecord(target, &previous);
   if (!direct_record &&
       !(output && S_ISREG(output->st_mode) && staging_independent &&
-        ReadPortageCompile(target, commands, &previous, &expected_command)))
+        ReadNinjaCompile(target, commands, &previous, &expected_command)))
     return "outdated: compiler command unverified";
   if (!HasPrefix(previous, expected_command))
     return "outdated: compiler command or environment changed";

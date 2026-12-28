@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Identify the recursion level when an inherited pipe is unavailable.
 // Keep FIFO credentials a single word in recursive Make flags.
 // Take ready tokens directly and poll only while the jobserver is empty.
 // Join validated GNU pipe and FIFO budgets and return borrowed token bytes.
@@ -226,9 +227,12 @@ void ConfigureDirectJobserver() {
   if (path.empty() || stat(path.c_str(), &st) || !S_ISFIFO(st.st_mode) ||
       setenv("KATI_JOBSERVER_FIFO", path.c_str(), 1) ||
       !IsKatiJobserverAvailable()) {
+    const auto level =
+        flags.make_level ? "[" + std::to_string(flags.make_level) + "]" : "";
     WARN(
-        "omktr: jobserver unavailable, using -j1. Prefix recursive recipes "
-        "with '+'.");
+        "omktr%s: warning: jobserver unavailable: using -j1.  Add '+' to "
+        "parent make rule.",
+        level.c_str());
     flags.num_jobs = 1;
     flags.jobserver_read = flags.jobserver_write = -1;
     auth.clear();

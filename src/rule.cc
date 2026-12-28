@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expand archive lists and match member patterns inside the archive.
+// Parse deferred input names and quoted static pattern wildcards.
+// Expand archive member lists and deferred stem-dependent inputs.
 // Split prerequisites at the first unquoted order-only separator.
 // Parse the complete second expansion in its original prerequisite order.
 // Handle escaped spaces and colons in ordinary and deferred path lists.
@@ -115,6 +118,42 @@ std::vector<std::string> Rule::QuotedPaths(std::string_view text,
   return result;
 }
 
+// Preserve quoted spaces before splitting archive(member1 member2).
+// Only a final ')' ends a group. Embedded or unmatched parentheses can
+// be part of an ordinary filename.
+std::vector<std::string> Rule::ArchivePaths(std::string_view text) {
+  auto words = QuotedPaths(text);
+  std::vector<std::string> result;
+  for (size_t i = 0; i < words.size(); ++i) {
+    std::string_view first = words[i];
+    size_t open = first.find('(');
+    if (!open || open == first.npos || first.find(')') != first.npos) {
+      result.push_back(std::move(words[i]));
+      continue;
+    }
+    size_t end = i + 1;
+    while (end < words.size() && words[end].find_first_of("()") == first.npos)
+      ++end;
+    if (end == words.size() || !HasSuffix(words[end], ")") ||
+        words[end].find('(') != first.npos) {
+      result.push_back(std::move(words[i]));
+      continue;
+    }
+    auto prefix = words[i].substr(0, open + 1);
+    for (size_t j = i; j <= end; ++j) {
+      std::string_view member = words[j];
+      if (i == j)
+        member.remove_prefix(open + 1);
+      if (j == end)
+        member.remove_suffix(1);
+      if (!member.empty())
+        result.push_back(prefix + std::string(member) + ")");
+    }
+    i = end;
+  }
+  return result;
+}
+
 Rule::Rule()
     : is_double_colon(false),
       is_suffix_rule(false),
@@ -122,7 +161,40 @@ Rule::Rule()
       has_wait(false),
       cmd_lineno(0) {}
 
-void Rule::ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const {
+void Rule::ParseSecondaryInputs(Evaluator* ev,
+                                Rule* expanded,
+                                bool expand_stem) const {
+  // Only substitute a stem within a deferred variable name. Function
+  // arguments such as $$(addsuffix /%.c,foo bar) still produce patterns
+  // which must undergo the normal directory-aware input substitution.
+  if (expand_stem && secondary_prerequisites.find('%') != std::string::npos) {
+    if (!secondary_pattern_expr_) {
+      std::string expression(secondary_prerequisites);
+      if (!outputs.empty()) {
+        auto colon = RuleColon(expression);
+        if (colon != expression.npos)
+          expression.erase(0, colon + 1);
+      }
+      for (size_t i = 0; i + 1 < expression.size(); ++i) {
+        if (expression[i] != '$')
+          continue;
+        const auto open = expression[++i];
+        if (open != '(' && open != '{')
+          continue;
+        const auto end = expression.find_first_of(" \t,():{}$", i + 1);
+        if (end == expression.npos ||
+            expression[end] != (open == '(' ? ')' : '}'))
+          continue;
+        const auto percent = expression.find('%', i + 1);
+        if (percent < end)
+          expression.replace(percent, 1, "$*");
+      }
+      Loc where = outputs.empty() ? Loc{} : loc;
+      secondary_pattern_expr_ = ParseExpr(&where, Intern(expression).str());
+    }
+    expanded->ParseInputs(secondary_pattern_expr_->Eval(ev));
+    return;
+  }
   // A deferred list is one expression. Parsing its words independently
   // loses the positions of literal inputs, separators and .WAIT barriers.
   if (!secondary_expr_) {
@@ -132,8 +204,12 @@ void Rule::ParseSecondaryInputs(Evaluator* ev, Rule* expanded) const {
       if (colon != prerequisites.npos)
         prerequisites.remove_prefix(colon + 1);
     }
-    Loc secondary_loc = loc;
-    secondary_expr_ = ParseExpr(&secondary_loc, Intern(prerequisites).str());
+    std::string unescaped(prerequisites);
+    for (size_t at = 0; (at = unescaped.find("\\:", at)) != unescaped.npos;
+         ++at)
+      unescaped.erase(at, 1);
+    Loc secondary_loc = outputs.empty() ? Loc{} : loc;
+    secondary_expr_ = ParseExpr(&secondary_loc, Intern(unescaped).str());
   }
   expanded->ParseInputs(secondary_expr_->Eval(ev));
 }
@@ -211,7 +287,10 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
     unquoted.append(word);
     parse_path(unquoted);
   };
-  if (inputs_str.find('\\') != inputs_str.npos) {
+  if (!secondary_expansion && inputs_str.find('(') != inputs_str.npos) {
+    for (const auto& word : ArchivePaths(inputs_str))
+      parse(word);
+  } else if (inputs_str.find('\\') != inputs_str.npos) {
     for (const auto& word : QuotedPaths(inputs_str, secondary_expansion))
       parse(word);
   } else if (secondary_expansion) {
@@ -274,8 +353,12 @@ void Rule::ParsePrerequisites(const std::string_view& line,
   for (std::string_view target_pattern : WordScanner(target_prereq)) {
     std::string normalized_target_pattern(TrimLeadingCurdir(target_pattern));
     NormalizePath(&normalized_target_pattern);
+    std::string literal;
+    const size_t wildcard = UnquotePattern(normalized_target_pattern, &literal);
+    if (wildcard == literal.npos)
+      ERROR_LOC(loc, "*** target pattern contains no '%%'.");
     for (Symbol target : outputs) {
-      if (!Pattern(normalized_target_pattern).Match(target.str())) {
+      if (!Pattern(literal, wildcard).Match(target.str())) {
         WARN_LOC(loc, "target `%s' doesn't match the target pattern",
                  target.c_str());
       }

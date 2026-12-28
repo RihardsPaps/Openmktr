@@ -265,6 +265,21 @@ class Workspace(unittest.TestCase):
         self.assertIn("collection_unavailable", storage())
         storage("--collect-review", review, success=False)
 
+    def test_recipe_collection_accepts_only_regular_lookup_proofs(self):
+        with (self.source / "Makefile").open("a") as makefile:
+            makefile.write("VPATH = inputs\n")
+        subprocess.run([TOOL, "--ninja", "all"], cwd=self.source, check=True,
+                       capture_output=True, timeout=20)
+        graph = self.source / ".openmktr/ninja"
+        proof = (graph / "build.ninja").resolve().with_name(".kati_stamp.vpath")
+        self.assertTrue(proof.is_file())
+        self.assertIn("collection", self.auxiliary("tree-storage", "--source", self.source))
+        saved = self.root / "saved"
+        proof.rename(saved)
+        proof.symlink_to(saved)
+        self.assertIn("collection_unavailable",
+                      self.auxiliary("tree-storage", "--source", self.source))
+
     def test_nonregular_workspace_metadata_is_rejected_without_waiting(self):
         self.build(self.source)
         base = self.profile().parent

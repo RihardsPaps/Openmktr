@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Expose shell assignment evaluation separately from shell function evaluation.
 // Transfer validated command output into the replay queue.
 // Classify incremental evaluation once in the built-in function table.
 // Share immediate shell expansion, captured environments and ordered replay.
@@ -79,6 +80,7 @@ struct CommandResult : public SessionAllocated<CommandResult> {
 };
 
 const std::vector<CommandResult*>& GetShellCommandResults();
+void EvalShellAssignment(Value* rhs, Evaluator* ev, std::string* result);
 void ResetValidatedShellResults();
 bool HasValidatedEvaluationPrefix();
 void RememberValidatedShellResult(const std::string& shell,

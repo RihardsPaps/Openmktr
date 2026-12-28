@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Record directory-proven misses for Direct graph reuse.
 // Expose missing rule candidates for Direct cache validation.
 // Reuse metadata without capturing stronger evidence during projection
 // validation. Batch independent literal wildcard probes during graph
@@ -123,6 +124,7 @@ class ScopedFileObservations {
                                   FileObservationCache* cache = nullptr);
   ~ScopedFileObservations();
   bool valid() const;
+  static bool RecordMissing(const std::string& path, uint64_t token);
   bool CollectMissing(std::unordered_set<std::string>* paths) const;
   std::unordered_map<std::string, std::string> Identities() const;
   ScopedFileObservations(const ScopedFileObservations&) = delete;

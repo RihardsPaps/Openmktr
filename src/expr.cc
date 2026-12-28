@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve caller locations and recognize diagnostic-only recipe expressions.
 // Expose the unexpanded literal prefix for touch-mode recipe selection.
 // Identify explicit recursive recipe references before expansion.
 // Follow live global bindings in target appends and reject stale identities.
@@ -439,6 +440,7 @@ class VarSubst : public Value {
 
 class Func : public Value {
  public:
+  bool IsInfo() const override { return std::string_view(fi_->name) == "info"; }
   bool SupportsFingerprintMemoization() const override {
     for (const Value* argument : args_)
       if (!argument->SupportsFingerprintMemoization())
@@ -485,7 +487,13 @@ class Func : public Value {
     ev->CheckStack();
     LOG("Invoke func %s(%s)", name(), JoinValues(args_, ",").c_str());
     ev->IncrementEvalDepth();
+    const auto previous = ev->loc();
+    const std::string_view function = fi_->name;
+    if (Location().filename && (function == "word" || function == "wordlist" ||
+                                function == "intcmp" || function == "file"))
+      ev->set_loc(Location());
     fi_->func(args_, ev, s);
+    ev->set_loc(previous);
     if (barrier)
       InvalidateFileObservations();
     ev->DecrementEvalDepth();
@@ -822,7 +830,7 @@ void ParseFunc(Loc* loc,
 
   if (nargs <= f->min_arity()) {
     ERROR_LOC(start_loc,
-              "*** insufficient number of arguments (%d) to function `%s'.",
+              "*** insufficient number of arguments (%d) to function '%s'.",
               nargs - 1, f->name());
   }
 

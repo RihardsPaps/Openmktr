@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Identify diagnostic-only recipes without evaluating user variables.
 // Expose the unexpanded literal prefix for touch-mode recipe selection.
 // Identify explicit recursive recipe references before expansion.
 // Follow live global bindings in target appends and reject stale identities.
@@ -126,6 +127,7 @@ class Value : public Evaluable, public SessionAllocated<Value> {
   virtual std::string_view LeadingLiteral() const {
     return IsLiteral() ? GetLiteralValueUnsafe() : std::string_view{};
   }
+  virtual bool IsInfo() const { return false; }
   virtual bool ContainsEval() const { return false; }
   virtual bool IsLiteral() const { return false; }
   // Only safe after IsLiteral() returns true.

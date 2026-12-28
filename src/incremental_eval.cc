@@ -341,6 +341,8 @@ std::string IncrementalEvaluator::StatementIdentity(const Stmt* statement) {
   } else if (const auto* s = dynamic_cast<const RuleStmt*>(statement)) {
     text("rule");
     expression(s->lhs);
+    if (s->assignment_name)
+      expression(s->assignment_name);
     expression(s->rhs);
     key += static_cast<char>(s->sep);
     key += s->has_literal_colon ? '1' : '0';

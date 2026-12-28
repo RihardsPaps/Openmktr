@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share staging inputs and literal progress messages with tool analysis.
 // Check the effective tool search path before omitting staging exports.
 // Keep the dependency rule target separate from the compiler output.
 // Capture missing user-header dependencies during literal compilation.
@@ -109,6 +110,12 @@ struct CompileAction {
 bool ParseCompileAction(const std::string& command, CompileAction* action);
 // Include the recipe environment when deciding staging independence.
 bool ParseCompileAction(const Command& command, CompileAction* action);
+// Preserve a current generated input if restaging rewrites identical bytes.
+bool RestatGeneratedInput(std::string_view output);
+
+// Return the literal command following a recognized build progress message.
+std::string_view StripBuildProgress(std::string_view text,
+                                    const std::string& output);
 bool UsesSystemTool(const Command& command, std::string_view tool);
 
 bool GetDepfileFromCommand(std::string_view cmd,

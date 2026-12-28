@@ -1,8 +1,8 @@
 # Makefile evaluation and option compatibility
 
 Run `omktr --features-json` for a machine-readable list of supported probes,
-mode differences and jobserver styles. Makefiles can use `$(.FEATURES)` for the
-common feature names. The compatibility banner remains available for configure
+mode differences and jobserver styles. Makefiles can use `$(.FEATURES)` to check the
+active mode. Run `omktr --ninja --features-json` to inspect the Ninja probes. The compatibility banner remains available for configure
 scripts. For repeatable coverage see `tests/semantics_compat.py` and the
 [external comparison matrix](tested-features.md).
 
@@ -38,13 +38,39 @@ new rules names the file and stops. For always-checked files such as
 `VERSION: FORCE`, an inspection or preview can use an existing copy with a
 warning. Run a normal build to evaluate the generator.
 
+Openmktr skips phony makefiles during automatic remaking. A missing
+required phony include therefore fails before any ordinary goal runs.
+Declare generated configuration files as real targets. A change to their
+modification time, even by one nanosecond, triggers a fresh evaluation.
+
 An explicit goal can start implicit rule search without a Makefile. For
 example, `omktr hello` can link `hello.c`. The C and C++ suffix recipes
 honor `COMPILE.c`, `COMPILE.cc`, `COMPILE.cpp`, `COMPILE.C` and `OUTPUT_OPTION`.
 For a recipe-less rule such as `lib.a: lib.a(one.o) lib.a(two.o)`, Openmktr
-updates the archive in one invocation of `$(AR) $(ARFLAGS)`. This form uses
-the archive timestamp. Use explicit rules for per-member timestamps, mixed
-prerequisite lists or custom member recipes.
+updates the archive in one invocation of `$(AR) $(ARFLAGS)`. The shorthand
+`lib.a: lib.a(one.o two.o)` works too. This form uses the archive timestamp.
+In a custom member recipe, `$@` names the archive and `$%` the member.
+Direct also supports standalone member prerequisites such as
+`all: lib.a(one.o *.obj)`. It matches the wildcard against existing members
+of the archive and reads timestamps from portable ar headers, including
+System V and BSD long names. The built-in `(%): %` recipe runs
+`$(AR) $(ARFLAGS) $@ $<`. With an archiver that writes deterministic zero
+dates, set `ARFLAGS=rcU` to retain input timestamps when available. Archive
+dates have whole-second resolution. For a custom rule, an empty `(%): % ;`
+can defer the write to an archive recipe that uses `$?`. Direct serializes
+member writers for each archive in one build. Ninja supports the aggregate
+form above and explicit recipes. Use a single writer in a Ninja graph.
+
+With `.SECONDEXPANSION`, implicit search checks the expanded inputs before
+accepting a candidate. An unavailable prerequisite can leave another recipe
+eligible. For static patterns the stem includes the target's directory.
+For instance, `src/file.o: %.o: generated/%.c` needs `generated/src/file.c`.
+
+Each double-colon entry has its own prerequisite list. In a serial Direct
+build the prerequisites and recipe of an entry can finish before the next
+entry is visited. For overlapping grouped rules such as `a b &::` and
+`b c &::`, requesting `b` selects both entries. Requesting just `a` selects
+the first entry. Each selected grouped recipe runs at most once.
 
 ## Variables and paths
 
@@ -118,15 +144,19 @@ Inspection commands and standalone generators have their own status conventions.
 For Direct queries, a phony goal with a recipe usually has work. A phony
 alias with only current prerequisites does not. Literal submakes can propagate
 a child's status. Compound recursive shell commands count as pending without
-running them. Managed Ninja rejects `-q` and `-t` with status 2.
+running them. **A line prefixed with `+` can execute during a Direct `-q`
+query**, including its writes to the filesystem. Managed Ninja rejects
+`-q` and `-t` with status 2.
 
 - Direct `-n` previews the chain of actions. A literal `$(MAKE)` or `${MAKE}`
   reference or a `+` prefix can still cause execution. Direct `-t` runs those
   lines and touches real targets in place of ordinary commands. Combining
   `-n` and `-t` previews the touch. `-B` forces a rebuild.
 - `.WAIT` and target-specific `.NOTPARALLEL` order work without adding a
-  timestamp dependency. A consumer of a grouped rule compares the named
-  file's age. Failure cleanup respects `.PRECIOUS` separately for each file.
+  timestamp dependency. The next branch waits for earlier prerequisites to
+  finish. With `-k`, an independent branch can proceed after a failure.
+  A grouped recipe computes `$?` against the oldest member, including a
+  missing member. Cleanup checks prior existence and `.PRECIOUS` per file.
 - Cleanup retains an explicitly requested intermediate and any intermediate
   present before the build. Normal cleanup still removes temporary outputs
   created for another goal.
@@ -141,8 +171,11 @@ running them. Managed Ninja rejects `-q` and `-t` with status 2.
 
 Openmktr uses automatic parallelism. A fixed `-jN` or `--jobs=N` overrides
 inherited `MAKEFLAGS` job counts, which override `KATI_JOBS`. Bare `-j`
-requests the automatic limit. In direct builds with automatic jobs, goals
-run in command-line order and independent prerequisites run concurrently.
+requests the automatic limit. In Direct builds with automatic jobs, goals
+run in command-line order and independent prerequisites can run concurrently.
+Direct can use a serial walk for small graphs dominated by messages or
+implicit intermediates. Use `-j1` when a script needs serial traversal.
+Declare dependencies between recipes that consume one another's outputs.
 This order survives restarts after remaking included Makefiles.
 Use two invocations for destructive and constructive phases when a fixed
 budget or Ninja could allow goals to overlap. CPU affinity and visible Linux cgroup quotas cap that
@@ -179,7 +212,10 @@ For other build tools, mark the recursive recipe with `+`, as in
 `+gmake -C child`. Only recursive recipes receive the pipe
 descriptors. On Linux the pipe client needs `/proc/self/fd`. Unavailable
 inherited endpoints trigger a warning and serial fallback. Omit explicit
-job counts on submakes to share the parent's budget.
+job counts on submakes to share the parent's budget. A submake run by
+`$(shell ...)` sees the incremented `MAKELEVEL` and can reopen a FIFO.
+Pipe descriptors stay closed in this context, so the submake reports the
+missing jobserver and runs serially.
 
 Ninja can share an inherited FIFO when there is no explicit job option.
 Use the generated launcher for standalone graphs. It restores the recorded

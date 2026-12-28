@@ -208,12 +208,21 @@ while retaining the original `@file` argument. Use only on trusted inputs.
 under their working directories without running the recipes. Dynamic child
 commands are reported as skipped. Child evaluation can run Make functions.
 
-The exporter recognizes literal `cd src && $(MAKE) all` calls, simple quiet
-`echo` prefixes and Automake's temporary dependency file convention. It can
-inspect the local `all-am` branch of a recognized Automake loop. Other branches
-remain in the skipped count. Consult the coverage summary before relying on
-the result. Recursive export exits 2 when it encounters probable actions
-but cannot resolve any of them. Inspect the build subdirectory or provide
+The exporter recognizes literal `cd src && $(MAKE) all` calls, quiet
+`echo` and `printf` progress messages, and Automake's source selection and
+temporary dependency file conventions. For recognized Automake loops it
+inspects `all-am` and the literal subdirectory list without executing the
+shell loop. A distributed parser can also have a guarded repair rule
+such as `{ test -f out.c && test ! out.c -ot in.y; } || $(MAKE) generate`.
+The inspector follows the literal fallback without running the guard.
+The two output paths must agree. Computed shell paths and arbitrary guard
+commands remain unresolved and count against strict coverage.
+
+An unbuilt child that needs another directory's output can
+still fail inspection. Run the build first and repeat the export. Consult
+the coverage summary before relying on the result. Recursive export exits
+2 when it encounters probable actions but cannot resolve any of them.
+Inspect the build subdirectory or provide
 the specific compile goals to narrow the request.
 
 `--min-coverage=90` requires at least 90 percent coverage of probable
@@ -306,5 +315,9 @@ in the external comparison environment.
 
 **`-i` executes recipes and ignores errors.** Change older preview scripts to
 `-n`. Direct previews can still run recursive and `+` lines. Managed previews
-skip those lines. Both paths may run Make functions. See [ordering and status](make-semantics.md#ordering-and-status)
-for exit codes, timestamps and inherited options.
+skip those lines. A managed preview can check the recorded command and
+discovered inputs from a literal compiler invocation. Without usable evidence
+it can list extra work. A managed `--why` query skips Ninja's own dry run
+if an output directory is missing. Both paths may run Make functions.
+See [ordering and status](make-semantics.md#ordering-and-status) for exit
+codes, timestamps and inherited options.

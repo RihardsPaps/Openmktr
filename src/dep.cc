@@ -1,4 +1,12 @@
 // FORK MODIFICATION NOTICE (2026)
+// Republish implicit source observations on resolved-subgraph reuse.
+// Batch negative link probes in Direct as well as Ninja.
+// Revalidate implicit link source searches when reusing a Ninja graph.
+// Keep failed built-in link probes out of the symbol table.
+// Merge pattern appends in order and retain static secondary stem directories.
+// Match implicit member rules and resolve archive providers in Direct mode.
+// Check deferred candidates, directory aliases and grouped entries.
+// Order prerequisite branches and resolve grouped, implicit and VPATH inputs.
 // Retain requested intermediates and honor protected peer outputs.
 // Preserve each double-colon entry's independent .WAIT barriers.
 // Follow live global bindings in target appends and reject stale identities.
@@ -155,6 +163,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "archive.h"
 #include "eval.h"
 #include "expr.h"
 #include "fact_stats.h"
@@ -286,6 +295,9 @@ static Symbol ReplaceSuffix(Symbol s, Symbol newsuf) {
 // component. GNU make puts the target's directory in front of prerequisites
 // whose stems were substituted by the rule.
 static std::string_view ImplicitMatchTarget(Symbol output, Symbol pattern) {
+  if (!pattern.str().empty() && pattern.str().front() == '(')
+    if (auto ref = ArchiveMember::Parse(output.str()))
+      return std::string_view(output.str()).substr(ref.archive.size());
   if (pattern.str().find('/') == std::string_view::npos)
     return Basename(output.str());
   return output.str();
@@ -298,6 +310,9 @@ static std::string SubstituteImplicitPrerequisite(Symbol output,
   std::string result;
   std::string_view match_target = ImplicitMatchTarget(output, pattern);
   pat.AppendSubst(match_target, input, &result);
+  if (!match_target.empty() && match_target.front() == '(' &&
+      pattern.str().front() == '(')
+    return result;
   if (input.find('%') != std::string_view::npos &&
       pattern.str().find('/') == std::string_view::npos) {
     std::string_view dir = Dirname(output.str());
@@ -347,9 +362,26 @@ void ApplyOutputPattern(const Rule& r,
   }
   CHECK(r.output_patterns.size() == 1);
   Symbol output_pattern = r.output_patterns[0];
+  // A static target pattern matches the entire name. Only implicit
+  // search strips the directory and prefixes it to the finished result.
+  std::string static_stem;
+  if (!r.outputs.empty()) {
+    std::string literal;
+    const size_t wildcard = UnquotePattern(output_pattern.str(), &literal);
+    Pattern pattern(literal, wildcard);
+    if (!pattern.Match(output.str()))
+      return;
+    static_stem = pattern.Stem(output.str());
+  }
   for (Symbol input : inputs) {
-    std::string buf =
-        SubstituteImplicitPrerequisite(output, output_pattern, input.str());
+    std::string buf;
+    if (r.outputs.empty()) {
+      buf = SubstituteImplicitPrerequisite(output, output_pattern, input.str());
+    } else {
+      const size_t wildcard = UnquotePattern(input.str(), &buf);
+      if (wildcard != buf.npos)
+        buf.replace(wildcard, 1, static_stem);
+    }
     // Keep the lexical spelling through rule lookup and command expansion.
     // GNU make permits a rule to publish a target as `dir/../child`, and a
     // recursive rule may be registered under that exact spelling.  The graph
@@ -431,7 +463,10 @@ class RuleTrie {
 
   // Existence checks need neither a candidate list nor its definition order.
   bool Get(Symbol output, Matches* matches = nullptr) const {
-    const bool found = GetMatches(output.str(), matches);
+    bool found = GetMatches(output.str(), matches);
+    if (auto ref = ArchiveMember::Parse(output.str()))
+      found |= GetMatches(
+          std::string_view(output.str()).substr(ref.archive.size()), matches);
     if (found && !matches)
       return true;
     const auto base = Basename(output.str());
@@ -508,6 +543,12 @@ static bool HasRuleRecipe(const Rule* rule) {
 
 static bool IsImplicitRuleCancellation(Symbol output,
                                        const std::vector<const Rule*>& rules) {
+  // Empty declarations suppress match-anything fallback, but a distinct
+  // recipe-bearing pattern for this suffix can still win.
+  for (const Rule* rule : rules)
+    if (HasRuleRecipe(rule) && (rule->output_patterns.size() != 1 ||
+                                rule->output_patterns[0].str() != "%"))
+      return false;
   for (const Rule* rule : rules) {
     const bool has_recipe = HasRuleRecipe(rule);
     if (has_recipe || !rule->inputs.empty() || !rule->order_only_inputs.empty())
@@ -660,7 +701,7 @@ struct RuleMerger {
     InputLayout layout;
     const Rule* recipe = primary_rule ? primary_rule : pattern_rule;
     if (recipe) {
-      n->grouped = recipe->is_grouped;
+      n->grouped = recipe->is_grouped && !recipe->is_double_colon;
       FillDepNodeLoc(recipe, n);
       if (!is_double_colon) {
         FillDepNodeFromRule(output, recipe, n, &layout);
@@ -738,6 +779,19 @@ void CollectInputs(std::vector<Prerequisite>& inputs, DepNode* node) {
       it->second->order_only = input.order_only = false;
     }
   }
+  if ((g_flags.num_jobs == 1 || g_flags.automatic_jobs) &&
+      node->wait_groups.empty()) {
+    bool order_first = false;
+    bool mixed = false;
+    for (const auto& input : inputs) {
+      mixed |= order_first && !input.order_only;
+      order_first |= input.order_only;
+    }
+    if (mixed)
+      for (const auto& input : inputs)
+        if (first.at(input.name) == &input)
+          node->wait_groups.push_back({input.name});
+  }
   if (reordered)
     node->first_mentions = std::make_unique<std::vector<Symbol>>();
   for (auto& input : inputs) {
@@ -784,12 +838,47 @@ bool IsSuffixRule(Symbol output) {
   return dot_index != std::string_view::npos;
 }
 
+size_t DepPlan::ArchiveOpen() const {
+  const auto& name = lexical_output.str();
+  auto member = ArchiveMember::Parse(name);
+  // A literal Make reference is a member of the archive named '$'
+  // only when the execution mode advertises archive support.
+  if (!member || (g_flags.generate_ninja && member.archive.back() == '$'))
+    return name.npos;
+  return member.archive.size();
+}
+
+void WarnRecipeAlias(Symbol alias, Symbol provider, const Loc& loc) {
+  WARN_LOC(loc, "Recipe was specified for file '%s' at %s:%d,", alias.c_str(),
+           LOCF(loc));
+  WARN_LOC(loc, "but '%s' is now considered the same file as '%s'.",
+           alias.c_str(), provider.c_str());
+  WARN_LOC(loc, "Recipe for '%s' will be ignored in favor of the one for '%s'.",
+           alias.c_str(), provider.c_str());
+}
+
 std::string DepPlan::Stem() const {
+  const auto& name = lexical_output.str();
+  const size_t member = ArchiveOpen();
+  if (member != name.npos) {
+    auto value =
+        std::string_view(name).substr(member + 1, name.size() - member - 2);
+    if (!output_pattern.IsValid() || output_pattern.empty())
+      return archive_suffix ? std::string(StripExt(value)) : std::string();
+    if (HasPrefix(output_pattern.str(), "(")) {
+      auto match = std::string_view(name).substr(member);
+      Pattern pattern(output_pattern.str());
+      return pattern.Match(match) ? std::string(pattern.Stem(match))
+                                  : std::string();
+    }
+  }
   if (!output_pattern.IsValid() || output_pattern.empty())
     return {};
   const std::string_view target = lexical_output.str();
   const auto match = ImplicitMatchTarget(lexical_output, output_pattern);
-  const Pattern pattern(output_pattern.str());
+  std::string literal;
+  const size_t wildcard = UnquotePattern(output_pattern.str(), &literal);
+  const Pattern pattern(literal, wildcard);
   if (!pattern.Match(match))
     return {};
   std::string result(target.substr(0, target.size() - match.size()));
@@ -1699,8 +1788,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
 
     // A goal may already have been resolved as another goal's dependency.
-    for (const auto& root : *nodes)
-      root.second->intermediate = false;
+    for (const auto& root : *nodes) {
+      auto* node = root.second;
+      if (root.first == node->output || root.first == node->lexical_output)
+        node->intermediate = false;
+      if (node->intermediate_peers) {
+        auto& peers = *node->intermediate_peers;
+        peers.erase(std::remove(peers.begin(), peers.end(), root.first),
+                    peers.end());
+      }
+    }
 
     if (capsules && capsules->admission.active()) {
       capsules->admission.EndResolution();
@@ -3502,6 +3599,20 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       ObservationLog::Record({ObservationKind::SelectionMembership,
                               {target.str(), membership ? "1" : "0"}});
     }
+    if (!membership && !g_flags.generate_ninja) {
+      if (auto member = ArchiveMember::Parse(target.str())) {
+        if (ObservationLog::Active())
+          ObservationLog::Invalidate();
+        if (archive_index_.Timestamp(member).exists())
+          return true;
+        if (ev_->vpaths().empty())
+          return false;
+        auto provider = ev_->ResolveVpath(target);
+        return !provider.empty() &&
+               archive_index_.Timestamp(ArchiveMember::Parse(provider))
+                   .exists();
+      }
+    }
     return membership || ::Exists(target.str()) ||
            (NeedsProviderProbe(target) && !ev_->ResolveVpath(target).empty());
   }
@@ -3577,6 +3688,33 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     return resolved;
   }
 
+  // Check declared candidates in the same order as filesystem providers.
+  // A generated file may not exist until its own rule has run.
+  Symbol DeclaredProvider(Symbol input) {
+    if (ev_->vpaths().empty() || input.empty() || ::Exists(input.str()) ||
+        input.str().front() == '/')
+      return Symbol();
+    for (bool directive : {true, false}) {
+      for (const auto& search : ev_->vpaths()) {
+        if (search.from_vpath != directive ||
+            !Pattern(search.pattern).Match(input.str()))
+          continue;
+        for (const auto& dir : search.directories) {
+          std::string path = ConcatDir(dir, input.str());
+          NormalizeMakePath(&path);
+          const auto name = FindSymbol(path);
+          if (name.IsValid() && rules_.count(name)) {
+            ObservationLog::Invalidate();
+            return name;
+          }
+          if (::Exists(path))
+            return Symbol();
+        }
+      }
+    }
+    return Symbol();
+  }
+
   Symbol ResolveVpathInput(Symbol input, Symbol owner) {
     // Rules and implicit candidates retain their logical target name.
     // Decide that before probing the filesystem: depfiles can mention the
@@ -3588,6 +3726,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                               {"declared", input.str(), declared ? "1" : "0"}});
     if (declared)
       return input;
+    if (const auto provider = DeclaredProvider(input); provider.IsValid())
+      return provider;
     // A matching implicit rule may create this target in the build tree.
     // Replacing it with its source-tree provider would make that rule write
     // back into the source tree and bypass the intended target path.
@@ -3606,7 +3746,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
             {ObservationKind::SelectionMembership,
              {"prerequisite", std::string(TrimLeadingCurdir(provider)),
               explicit_provider ? "1" : "0"}});
-      if (!provider.empty() && explicit_provider &&
+      bool keep_provider = explicit_provider;
+      if (!provider.empty() && !keep_provider) {
+        std::string gpath = ev_->EvalVar(Intern("GPATH"));
+        std::replace(gpath.begin(), gpath.end(), ':', ' ');
+        for (auto directory : WordScanner(gpath)) {
+          if (ConcatDir(directory, input.str()) == provider)
+            keep_provider = true;
+        }
+      }
+      if (!provider.empty() && keep_provider &&
           ObserveVpathKind(provider) == S_IFREG) {
         input = Intern(provider);
       }
@@ -3665,7 +3814,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   }
 
   void PopulateRules(const std::vector<const Rule*>& rules) {
+    for (const Rule* rule : rules)
+      for (Symbol name : rule->outputs)
+        posix_suffixes_ |= name.str() == ".POSIX";
     for (const Rule* rule : rules) {
+      if (g_flags.no_builtin_rules && rule->loc.filename &&
+          std::string_view(rule->loc.filename) == "*bootstrap*")
+        continue;
       if (rule->outputs.empty()) {
         PopulateImplicitRule(rule);
       } else {
@@ -3711,6 +3866,21 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
               .first;
       implicit_rules_->Add(rule->output_patterns.front().str(), rule.get(),
                            order->second, false);
+    }
+    // Add the built-in only after user rules, respecting a cancellation.
+    // It must not appear in the user's rule list: that would disable
+    // recursive graph reuse and trigger --werror-implicit-rules.
+    if (!g_flags.generate_ninja && !g_flags.no_builtin_rules) {
+      archive_rule_ = std::make_unique<Rule>();
+      archive_rule_->loc = Loc("*bootstrap*", 0);
+      archive_rule_->output_patterns.push_back(Intern("(%)"));
+      archive_rule_->inputs.push_back(Intern("%"));
+      archive_rule_->cmds.push_back(ParseExpr(&archive_rule_->loc,
+                                              "$(AR) $(ARFLAGS) $@ $<",
+                                              ParseExprOpt::COMMAND));
+      const auto order = implicit_rule_order_.size();
+      implicit_rule_order_.emplace(archive_rule_.get(), order);
+      implicit_rules_->Add("(%)", archive_rule_.get(), order, false);
     }
     // Most builds have neither attribute. Otherwise preserve lexical
     // evaluation order, including bindings added by an earlier expansion
@@ -3781,6 +3951,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     const size_t dot_index = FindSuffixRuleBoundary(output);
     if (dot_index == std::string_view::npos)
       return;
+    if (!rule->inputs.empty() || !rule->order_only_inputs.empty()) {
+      if (posix_suffixes_)
+        return;
+      WARN_LOC(rule->loc,
+               "warning: ignoring prerequisites on suffix rule definition");
+    }
     if (g_flags.werror_suffix_rules) {
       ERROR_LOC(rule->loc, "*** suffix rules are obsolete: %s", output.c_str());
     } else if (g_flags.warn_suffix_rules) {
@@ -3804,6 +3980,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     // without moving it behind unrelated candidates.
     for (std::shared_ptr<Rule>& candidate : candidates) {
       if (candidate->inputs == r->inputs) {
+        if (r->cmds.empty() && !candidate->cmds.empty())
+          return;
         candidate = std::move(r);
         return;
       }
@@ -3839,7 +4017,11 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         empty_declarations_.insert(output);
       }
       auto& merger = rules_[output];
-      if (rule->is_grouped) {
+      if (rule->is_grouped && rule->is_double_colon) {
+        has_groups_ = true;
+        if (rule->cmds.empty())
+          ERROR_LOC(rule->loc, "*** grouped targets must provide a recipe");
+      } else if (rule->is_grouped) {
         has_groups_ = true;
         if (rule->cmds.empty())
           ERROR_LOC(rule->loc, "*** grouped targets must provide a recipe");
@@ -3918,7 +4100,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   Vars* LookupRuleVars(Symbol o) {
     if (rule_vars_.empty())
       return nullptr;
-    auto found = rule_vars_.find(o);
+    auto found = rule_vars_.find(ev_->LiteralScope(o));
 
     if (found != rule_vars_.end())
       return found->second;
@@ -3978,6 +4160,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         symbols(r->output_patterns);
         symbols(r->inputs);
         symbols(r->order_only_inputs);
+        text(r->is_double_colon ? "terminal" : "ordinary");
         text(r->cmds.empty() ? "no-recipe" : "recipe");
         text(r->secondary_expansion ? "secondary" : "ordinary");
       };
@@ -4517,8 +4700,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       const Rule* rule = *iter;
       if (rule->secondary_expansion)
         ObservationLog::Invalidate();
-      if (!HasRuleRecipe(rule) && rule->output_patterns.size() == 1 &&
-          rule->output_patterns.front() == Intern("%"))
+      if (!HasRuleRecipe(rule) ||
+          (!rule->is_double_colon && rule->output_patterns.size() == 1 &&
+           rule->output_patterns.front() == Intern("%")))
         continue;
 
       // GNU make does not allow an implicit rule to be used more than once
@@ -4591,7 +4775,16 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           prerequisites = ExpandImplicitPrerequisite(buf);
         }
         for (Symbol prerequisite : prerequisites) {
-          if (!CanBuildImplicit(prerequisite, rule, used_rules)) {
+          if (explicit_prerequisites_.exists(prerequisite) &&
+              std::any_of(
+                  current_rule->output_patterns.begin(),
+                  current_rule->output_patterns.end(), [&](Symbol pattern) {
+                    return Pattern(pattern.str()).Match(prerequisite.str(), 1);
+                  }))
+            continue;
+          if (rule->is_double_colon
+                  ? !Exists(prerequisite)
+                  : !CanBuildImplicit(prerequisite, rule, used_rules)) {
             ok = false;
             break;
           }
@@ -4635,7 +4828,20 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     return false;
   }
 
-  Symbol MatchImplicitRuleUncached(const Rule* rule, Symbol output) {
+  bool DeclaredInput(Symbol output, Symbol input) const {
+    auto found = rules_.find(output);
+    if (found == rules_.end())
+      return false;
+    for (auto* rule : found->second.rules)
+      for (auto* inputs : {&rule->inputs, &rule->order_only_inputs})
+        if (std::find(inputs->begin(), inputs->end(), input) != inputs->end())
+          return true;
+    return false;
+  }
+
+  Symbol MatchImplicitRuleUncached(const Rule* rule,
+                                   Symbol output,
+                                   bool compatibility = false) {
     RecordStatCounter("selection_pick_computed");
     if (rule->secondary_expansion)
       ObservationLog::Invalidate();
@@ -4661,6 +4867,20 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
               break;
             }
             if (!Exists(prerequisite)) {
+              if (done_.count(prerequisite))
+                continue;
+              if (DeclaredInput(output, prerequisite) ||
+                  (compatibility &&
+                   explicit_prerequisites_.exists(prerequisite))) {
+                if (rule->is_double_colon && !default_rule_)
+                  ERROR("*** No rule to make target '%s', needed by '%s'.",
+                        prerequisite.c_str(), output.c_str());
+                continue;
+              }
+              if (rule->is_double_colon) {
+                ok = false;
+                break;
+              }
               std::unordered_set<const Rule*> used_rules;
               used_rules.insert(rule);
 
@@ -4791,8 +5011,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   bool CanPickImplicitRule(const Rule* rule,
                            Symbol output,
                            DepNode* n,
-                           std::shared_ptr<Rule>* out_rule) {
-    const Symbol matched = MatchImplicitRule(rule, output);
+                           std::shared_ptr<Rule>* out_rule,
+                           Vars* vars,
+                           bool compatibility = false) {
+    const Symbol matched = compatibility
+                               ? MatchImplicitRuleUncached(rule, output, true)
+                               : MatchImplicitRule(rule, output);
     if (!matched.IsValid())
       return false;
 
@@ -4800,7 +5024,51 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         (rule->output_patterns.size() != 1 || rule->secondary_expansion ||
          rule->has_wait || rule->is_double_colon || rule->is_suffix_rule))
       throw PrivateProducerRefused{};
-    *out_rule = std::make_shared<Rule>(*rule);
+    auto candidate = std::make_shared<Rule>(*rule);
+    const RuleMerger* explicit_rules =
+        rule->NeedsSecondExpansion() ? LookupRuleMerger(output) : nullptr;
+    // A shared implicit recipe for :: has no single prerequisite context.
+    // ResolveDoubleColon expands it against each entry's own $<, $+ and $|.
+    if (rule->NeedsSecondExpansion() && HasRuleRecipe(rule) &&
+        !(explicit_rules && explicit_rules->is_double_colon)) {
+      // Try the expanded prerequisites before committing a producer or
+      // any of its peers. A missing input rejects this candidate, leaving
+      // less specific recipes eligible. Retain the expansion on success
+      // so user functions run once, in the target's own scope.
+      DepNode trial(output, false, false);
+      trial.loc = rule->loc;
+      trial.output_pattern = matched;
+      auto frame = ev_->Enter(FrameType::DEPENDENCY, output.str(), trial.loc);
+      std::vector<std::unique_ptr<ScopedVar>> scope, local;
+      BindResolvedScope(&trial, vars, frame.Current(), &scope, &local);
+      RuleMerger::InputLayout layout;
+      // Previously declared explicit inputs supply $<, $+, $^ and $|.
+      // Their deferred portions are expanded separately after selection.
+      if (explicit_rules) {
+        for (auto* named : explicit_rules->rules)
+          if (!named->NeedsSecondExpansion())
+            explicit_rules->FillDepNodeFromRule(output, named, &trial, &layout);
+        trial.output_pattern = matched;
+      }
+      layout.deferred.push_back({rule, 0});
+      ExpandSecondary(&trial, rule, frame.Current(), layout, candidate.get());
+      std::unordered_set<const Rule*> used{rule};
+      for (auto* list : {&candidate->inputs, &candidate->order_only_inputs}) {
+        for (Symbol input : *list) {
+          const auto substituted =
+              SubstituteImplicitPrerequisite(output, matched, input.str());
+          for (Symbol name : ExpandImplicitPrerequisite(substituted)) {
+            if (Exists(name) || DeclaredInput(output, name) ||
+                done_.count(name))
+              continue;
+            if (rule->is_double_colon || !CanBuildImplicit(name, rule, &used))
+              return false;
+          }
+        }
+      }
+      n->expansion_messages = std::move(trial.expansion_messages);
+    }
+    *out_rule = std::move(candidate);
     if ((*out_rule)->output_patterns.size() > 1) {
       // GNU make treats a multi-target implicit pattern rule as one recipe
       // for all matching outputs.  Record its peers so Ninja runs the recipe
@@ -4827,7 +5095,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
   Vars* MergeImplicitRuleVars(Symbol output, Vars* vars) {
     COLLECT_STATS("pattern variable merge");
-    auto exact = rule_vars_.find(output);
+    auto exact = rule_vars_.find(ev_->LiteralScope(output));
     if (exact != rule_vars_.end() && exact->second != vars) {
       if (!vars) {
         vars = exact->second;
@@ -4850,7 +5118,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       size_t count = 0;
       for (const auto& entry : rule_vars_) {
         const auto& key = entry.first.str();
-        if (key.find('%') == std::string::npos)
+        if (key.find('%') == std::string::npos ||
+            !ev_->IsVariablePattern(entry.first))
           continue;
         // The first percent is the wildcard. A final percent can also be
         // literal, so leave that bucket unfiltered and check Pattern below.
@@ -4867,7 +5136,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
     auto consider = [&](const auto& p) {
       std::string_view key = p.first.str();
-      if (key.find('%') == std::string_view::npos)
+      if (key.find('%') == std::string_view::npos ||
+          !ev_->IsVariablePattern(p.first))
         return;
       Pattern pat(key);
       if (!pat.Match(target, 1))
@@ -4917,45 +5187,75 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                                         definition_order.at(b.first);
         });
     Vars* result = new Vars;
-    auto merge = [&](Vars* additions) {
-      if (!additions)
+    auto merge = [&](const auto& entry) {
+      Var* value = entry.second;
+      auto previous = result->find(entry.first);
+      if (value->op() == AssignOp::QUESTION_EQ && !value->TargetAppend() &&
+          (previous != result->end() ||
+           ev_->LookupVar(entry.first)->IsDefined()))
         return;
-      result->MergeExportStateFrom(*additions);
-      for (const auto& entry : *additions) {
-        Var* value = entry.second;
-        if (value->op() == AssignOp::QUESTION_EQ &&
-            ev_->LookupVar(entry.first)->IsDefined())
-          continue;
-        auto previous = result->find(entry.first);
-        if (previous != result->end() && value->TargetAppend()) {
-          Var* base = previous->second;
-          Value* base_value = base->TargetAppend();
-          if (!base_value) {
-            if (const auto* recursive = dynamic_cast<const RecursiveVar*>(base))
-              base_value = recursive->Expression();
-            else
-              base_value = Value::NewLiteral(Intern(base->String()).str());
-          }
-          Value* combined = new TargetAppendValue(value->Location(), base_value,
-                                                  value->TargetAppend());
-          // Evaluating a SimpleVar here would freeze references before the
-          // target's own variable scope is installed. Resolve the complete
-          // append at BuildPlan/recipe time instead.
-          value = new RecursiveVar(combined, value->Origin(),
-                                   value->Definition(), value->Location(),
-                                   std::string_view("*pattern append*"));
-          value->SetPrivate(entry.second->Private());
-          if (base->TargetAppend()) {
-            value->SetAssignOp(AssignOp::PLUS_EQ);
-            value->SetTargetAppend(combined);
+      if (previous != result->end() && value->TargetAppend()) {
+        Var* base = previous->second;
+        Value* base_value = base->TargetAppend();
+        if (!base_value) {
+          if (const auto* recursive = dynamic_cast<const RecursiveVar*>(base))
+            base_value = recursive->Expression();
+          else
+            base_value = Value::NewLiteral(Intern(base->String()).str());
+        }
+        Value* combined = new TargetAppendValue(value->Location(), base_value,
+                                                value->TargetAppend());
+        // Evaluating a SimpleVar here would freeze references before the
+        // target's own variable scope is installed. Resolve the complete
+        // append at BuildPlan/recipe time instead.
+        value = new RecursiveVar(combined, value->Origin(), value->Definition(),
+                                 value->Location(),
+                                 std::string_view("*pattern append*"));
+        value->SetPrivate(entry.second->Private());
+        if (base->TargetAppend()) {
+          value->SetAssignOp(AssignOp::PLUS_EQ);
+          value->SetTargetAppend(combined);
+        }
+      }
+      result->Set(entry.first, value);
+    };
+    // Equally specific patterns can have interleaved assignments. The
+    // first declaration of a pattern does not order all of its variables.
+    for (size_t i = 0; i < patterns.size();) {
+      size_t end = i + 1;
+      while (end < patterns.size() &&
+             patterns[end].first.str().size() == patterns[i].first.str().size())
+        ++end;
+      std::vector<std::pair<size_t, std::pair<Symbol, Var*>>> bindings;
+      for (size_t j = i; j < end; ++j) {
+        const auto& [target_pattern, scope] = patterns[j];
+        result->MergeExportStateFrom(*scope);
+        for (const auto& entry : *scope) {
+          if (end == i + 1) {
+            merge(entry);
+          } else if (const auto* history =
+                         ev_->PatternAssignments(target_pattern, entry.first)) {
+            for (const auto& assignment : *history)
+              bindings.emplace_back(
+                  assignment.first,
+                  std::make_pair(entry.first, assignment.second));
+          } else {
+            bindings.emplace_back(0, entry);
           }
         }
-        result->Set(entry.first, value);
       }
-    };
-    for (const auto& pattern : patterns)
-      merge(pattern.second);
-    merge(vars);
+      std::stable_sort(
+          bindings.begin(), bindings.end(),
+          [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& binding : bindings)
+        merge(binding.second);
+      i = end;
+    }
+    if (vars) {
+      result->MergeExportStateFrom(*vars);
+      for (const auto& entry : *vars)
+        merge(entry);
+    }
     return result;
   }
 
@@ -5026,6 +5326,24 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                           implicit_rules_used, out_selected_implicit_rule);
   }
 
+  // A pattern with the same target and prerequisite as a suffix
+  // conversion and no recipe cancels that conversion.
+  bool CancelsSuffix(const Rule* rule, Symbol output) const {
+    if (HasRuleRecipe(rule) || rule->output_patterns.size() != 1 ||
+        rule->inputs.size() != 1 || !rule->order_only_inputs.empty())
+      return false;
+    const auto ext = GetExt(output.str());
+    if (ext.empty() || rule->output_patterns[0].str() != "%" + std::string(ext))
+      return false;
+    auto found = suffix_rules_.find(ext.substr(1));
+    return found != suffix_rules_.end() &&
+           std::any_of(found->second.begin(), found->second.end(),
+                       [&](const auto& conversion) {
+                         return rule->inputs.front().str() ==
+                                "%." + conversion->inputs.front().str();
+                       });
+  }
+
   bool PickRuleSearch(
       Symbol output,
       DepNode* n,
@@ -5064,6 +5382,13 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
             }
             return result;
           };
+          if (ArchiveMember::Parse(output.str())) {
+            auto member_only = [](const Rule* r) {
+              return HasPrefix(r->output_patterns.front().str(), "(");
+            };
+            if (member_only(a) != member_only(b))
+              return !member_only(a);
+          }
           return stem_size(a) < stem_size(b);
         });
 
@@ -5072,8 +5397,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     for (auto iter = irules.begin(); iter != irules.end(); ++iter) {
       // A recipe-less catch-all cannot supply the missing link recipe.
       // Preserve narrower prerequisite-only routing patterns.
-      if (!HasRuleRecipe(*iter) && (*iter)->output_patterns.size() == 1 &&
-          (*iter)->output_patterns.front() == Intern("%"))
+      if (!HasRuleRecipe(*iter) &&
+          ((*iter)->inputs.empty() ||
+           ((*iter)->output_patterns.size() == 1 &&
+            (*iter)->output_patterns.front() == Intern("%"))))
+        continue;
+      if (CancelsSuffix(*iter, output))
         continue;
       if (implicit_rules_used != nullptr &&
           implicit_rules_used->find(*iter) != implicit_rules_used->end())
@@ -5081,7 +5410,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       const bool picked =
           private_source_proof_ && !private_selected_proof_
               ? MatchImplicitRule(*iter, output).IsValid()
-              : CanPickImplicitRule(*iter, output, n, pattern_rule);
+              : CanPickImplicitRule(*iter, output, n, pattern_rule, vars);
 
       if (!picked)
         continue;
@@ -5111,10 +5440,31 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       return true;
     }
 
+    // Only retry unrelated explicit prerequisites once normal rule search
+    // has failed. They must not outrank an existing source of another type.
+    if (!private_source_proof_) {
+      for (const auto* rule : irules) {
+        if (!HasRuleRecipe(rule) || rule->secondary_expansion ||
+            (implicit_rules_used && implicit_rules_used->count(rule)))
+          continue;
+        if (CanPickImplicitRule(rule, output, n, pattern_rule, vars, true)) {
+          ObservationLog::Invalidate();
+          *out_selected_implicit_rule = rule;
+          return true;
+        }
+      }
+    }
+
     // A prerequisite-only pattern is still a useful implicit rule when no
     // recipe-bearing alternative applies.  Preserve it as the fallback, as
     // GNU make does for directory-routing and suffix-rule precedence.
-    if (!prerequisite_only_rules.empty()) {
+    if (!prerequisite_only_rules.empty() &&
+        std::any_of(
+            prerequisite_only_rules.begin(), prerequisite_only_rules.end(),
+            [](const auto& candidate) {
+              return candidate.first->output_patterns.front().str().find('/') !=
+                     std::string::npos;
+            })) {
       *out_selected_implicit_rule = prerequisite_only_rules.front().first;
       *pattern_rule = prerequisite_only_rules.front().second;
       return true;
@@ -5146,8 +5496,11 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         *out_selected_implicit_rule = link.get();
         *pattern_rule = std::move(link);
       };
-      const Symbol object = Intern(output.str() + ".o");
-      if (names(object) &&
+      // Compact aggregate traces replay the .o and .c names in this
+      // order, including the .c probe with an empty .SUFFIXES list.
+      const bool record =
+          !main_graph_ || ObservationLog::Active() || !ev_->vpaths().empty();
+      if ((record || rule_merger) && names(Intern(output.str() + ".o")) &&
           (!suffixes_specified_ || active_suffixes_.count("o")) &&
           std::none_of(irules.begin(), irules.end(), [](const Rule* rule) {
             return rule->output_patterns == std::vector<Symbol>{Intern("%")} &&
@@ -5157,20 +5510,38 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         select_link("%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@");
         return true;
       }
-      // A recipe-less explicit executable rule can likewise name its C
-      // source directly. GNU make's built-in link recipe supplies the
-      // command while retaining all explicitly listed prerequisites.
-      const Symbol source = Intern(output.str() + ".c");
-      if ((!rule_merger || names(source)) && Exists(source) &&
-          (!suffixes_specified_ || active_suffixes_.count("c"))) {
+      // Most leaf targets have no same-stem source. Avoid allocating a
+      // permanent symbol for each unsuccessful probe. Keep the full lookup
+      // during trace capture, provider search and include resolution.
+      auto available = [&](const std::string& path) {
+        if (record || path.size() >= PATH_MAX) {
+          const auto symbol = Intern(path);
+          const bool found = Exists(symbol);
+          if (g_flags.generate_ninja && main_graph_ && ev_->vpaths().empty() &&
+              !rules_.count(symbol) && !phony_.exists(symbol))
+            RecordVpathExists(path, found, found ? 0 : errno);
+          return found;
+        }
+        const auto symbol = FindSymbol(path);
+        if (symbol.IsValid() && (rules_.count(symbol) || phony_.exists(symbol)))
+          return true;
+        return ImplicitLinkSourceExists(path);
+      };
+      // A recipe-less explicit rule can contribute additional objects
+      // without naming the executable's same-stem source.
+      const bool c_active = !suffixes_specified_ || active_suffixes_.count("c");
+      if ((record || c_active) && available(output.str() + ".c") && c_active) {
         select_link("%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@");
         return true;
       }
-      for (const char* suffix : {"cc", "cpp", "C"}) {
+      auto candidate = output.str() + ".";
+      const size_t prefix = candidate.size();
+      for (const char* suffix : kOtherLinkSuffixes) {
         if (suffixes_specified_ && !active_suffixes_.count(suffix))
           continue;
-        const Symbol cpp = Intern(output.str() + "." + suffix);
-        if ((!rule_merger || names(cpp)) && Exists(cpp)) {
+        candidate.resize(prefix);
+        candidate += suffix;
+        if (available(candidate)) {
           const auto recipe = Intern(std::string("$(LINK.") + suffix +
                                      ") $^ $(LOADLIBES) $(LDLIBS) -o $@");
           select_link(std::string("%.") + suffix, recipe.str());
@@ -5188,17 +5559,28 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     if (found == suffix_rules_.end())
       return rule_merger != nullptr;
 
+    const std::shared_ptr<Rule>* fallback = nullptr;
     for (const std::shared_ptr<Rule>& irule : found->second) {
+      if (irule->cmds.empty())
+        continue;
       if (implicit_rules_used != nullptr &&
           implicit_rules_used->find(irule.get()) != implicit_rules_used->end())
         continue;
       CHECK(irule->inputs.size() == 1);
+      if (std::any_of(irules.begin(), irules.end(), [&](const Rule* rule) {
+            return CancelsSuffix(rule, output) &&
+                   rule->inputs[0].str() == "%." + irule->inputs[0].str();
+          }))
+        continue;
       Symbol input = ReplaceSuffix(output, irule->inputs[0]);
       if (!Exists(input)) {
         std::unordered_set<const Rule*> used_rules;
         used_rules.insert(irule.get());
-        if (!CanBuildImplicit(input, irule.get(), &used_rules))
+        if (!CanBuildImplicit(input, irule.get(), &used_rules)) {
+          if (!fallback && explicit_prerequisites_.exists(input))
+            fallback = &irule;
           continue;
+        }
       }
 
       *pattern_rule = irule;
@@ -5215,6 +5597,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       return true;
     }
 
+    if (fallback) {
+      ObservationLog::Invalidate();
+      *pattern_rule = *fallback;
+      *out_selected_implicit_rule = fallback->get();
+      return true;
+    }
     return rule_merger != nullptr;
   }
 
@@ -6039,6 +6427,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                    const DepNode* child,
                    size_t kind,
                    DepNode* n) {
+    if (child->directory_alias == *input)
+      *input = child->output;
     Symbol graph_input = CanonicalPrerequisite(*input);
     if (kind < 2 && !(child->output == *input) && !child->has_rule) {
       const std::string provider = ev_->ResolveVpath(*input);
@@ -8017,14 +8407,27 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
 
   bool ValidateResolvedPlan(const resolved_graph::Node& node,
                             std::string* failure) {
-    if (ev_->vpaths().empty())
-      return node.Validate(
-          [&](const auto& read) {
-            return read.kind == ObservationKind::SelectionMembership &&
-                   CurrentMembership(read);
-          },
-          failure, &resolved_facts_);
     const uint64_t epoch = FilesystemObservationEpoch();
+    if (ev_->vpaths().empty()) {
+      if (!node.Validate(
+              [&](const auto& read) {
+                return read.kind == ObservationKind::SelectionMembership &&
+                       CurrentMembership(read);
+              },
+              failure, &resolved_facts_))
+        return false;
+      if (!g_flags.generate_ninja || !node.searched)
+        return true;
+      // Replaying the node skips link selection. Preserve its file checks
+      // for the next stamp validation even in the absence of VPATH.
+      ObservationLog primitives(false);
+      for (const auto& read : node.observations)
+        if (read.kind == ObservationKind::Exists)
+          ObservationLog::Record(read);
+      const auto proof = primitives.block();
+      return proof &&
+             (!proof->records || RecordVpathObservationProof(*proof, epoch));
+    }
     const auto& output = node.names[0];
     ObservationRecord current;
     std::shared_ptr<const ObservationBlock> output_reads;
@@ -8466,6 +8869,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     n->delete_on_error = delete_on_error_;
     n->precious = precious_.exists(special_output);
     n->low_resolution = low_resolution_.exists(special_output);
+    if (auto member = ArchiveMember::Parse(output.str())) {
+      n->low_resolution = true;
+      auto ext = GetExt(member.member);
+      n->archive_suffix =
+          !ext.empty() && ActiveSuffix(std::string(ext.substr(1)));
+    }
     n->intermediate = intermediate_.exists(special_output) && !secondary_all_ &&
                       !secondary_.exists(special_output) && !n->precious;
     n->oneshell = oneshell_;
@@ -8509,7 +8918,8 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   void ExpandSecondary(DepNode* n,
                        const Rule* pattern_rule,
                        Frame* frame,
-                       const RuleMerger::InputLayout& layout) {
+                       const RuleMerger::InputLayout& layout,
+                       Rule* candidate = nullptr) {
     // Make the already resolved lists visible to automatic variables, but
     // never expose the literal portion of the rule being expanded to itself.
     auto inputs = MergeInputs(*n, layout.order_positions);
@@ -8553,16 +8963,32 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         order_words.Write(input.str());
       const auto& output = n->lexical_output.str();
       std::string member;
-      const size_t open = output.find('(');
-      if (open != std::string::npos && output.back() == ')')
+      const size_t open = n->ArchiveOpen();
+      if (open != std::string::npos)
         member = output.substr(open + 1, output.size() - open - 2);
       auto bind = [&](const char* name, std::string value) {
         return ScopedVar(cur_rule_vars_.get(), Intern(name),
                          new SimpleVar(std::move(value), VarOrigin::AUTOMATIC,
                                        frame, n->loc));
       };
+      std::string secondary_stem;
+      if (!secondary_rule->output_patterns.empty()) {
+        if (secondary_rule == pattern_rule) {
+          secondary_stem = n->Stem();
+        } else {
+          const auto pattern = secondary_rule->output_patterns.front();
+          std::string literal;
+          const auto wildcard = UnquotePattern(pattern.str(), &literal);
+          Pattern pat(literal, wildcard);
+          auto match = secondary_rule->outputs.empty()
+                           ? ImplicitMatchTarget(n->lexical_output, pattern)
+                           : std::string_view(output);
+          if (pat.Match(match))
+            secondary_stem = std::string(pat.Stem(match));
+        }
+      }
       ScopedVar automatic[] = {
-          bind("@", output),
+          bind("@", output.substr(0, open)),
           bind("%", std::move(member)),
           bind("<",
                n->actual_inputs.empty() ? "" : n->actual_inputs.front().str()),
@@ -8570,9 +8996,33 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           bind("+", std::move(all)),
           bind("|", std::move(order)),
           bind("?", ""),
-          bind("*", secondary_rule->output_patterns.empty() ? "" : n->Stem())};
+          bind("*", std::move(secondary_stem))};
       Rule expanded;
-      secondary_rule->ParseSecondaryInputs(ev_, &expanded);
+      // Planning precedes execution. Emit Direct's secondary $(info)
+      // when visiting the corresponding prerequisite, before its recipe.
+      std::string messages;
+      const bool defer = !g_flags.generate_ninja && !g_flags.compdb &&
+                         !g_flags.check_compat && !g_flags.describe_targets &&
+                         !g_flags.print_database && !g_flags.list_targets;
+      ev_->SetResolvingPrerequisites(true, defer ? &messages : nullptr);
+      secondary_rule->ParseSecondaryInputs(
+          ev_, &expanded,
+          !secondary_rule->output_patterns.empty() && !n->Stem().empty());
+      ev_->SetResolvingPrerequisites(false);
+      if (!messages.empty()) {
+        if (!n->expansion_messages)
+          n->expansion_messages =
+              std::make_unique<DepNode::ExpansionMessages>();
+        n->expansion_messages->before += messages;
+      }
+      if (candidate) {
+        candidate->inputs = std::move(expanded.inputs);
+        candidate->order_only_inputs = std::move(expanded.order_only_inputs);
+        candidate->wait_groups = std::move(expanded.wait_groups);
+        candidate->has_wait = expanded.has_wait;
+        candidate->secondary_expansion = false;
+        return;
+      }
       std::vector<Symbol> normal, order_only;
       ApplyOutputPattern(*secondary_rule, n->lexical_output, expanded.inputs,
                          &normal);
@@ -8609,12 +9059,24 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       FilterOrderOnly(n->actual_inputs, &n->actual_order_only_inputs);
   }
 
+  // Unlike &: rules, two &:: entries may overlap without forming one
+  // larger output set. Share the recipe only across this particular entry.
+  std::unordered_map<const Rule*, Symbol> double_colon_owners_;
+
   void ResolveDoubleColon(DepNode* n,
                           const RuleMerger& merger,
                           const Rule* pattern_rule,
                           Frame* frame) {
     auto& groups = n->MutableDoubleColon();
     for (const Rule* rule : merger.rules) {
+      if (rule->is_grouped) {
+        const auto [owner, inserted] =
+            double_colon_owners_.emplace(rule, n->lexical_output);
+        if (!inserted && !(owner->second == n->lexical_output)) {
+          n->actual_order_only_inputs.push_back(owner->second);
+          continue;
+        }
+      }
       // Use the ordinary recipe-first merge within each entry. In particular,
       // an implicit recipe contributes inputs visible to the explicit rule's
       // second expansion. No other double-colon entry contributes anything.
@@ -8644,6 +9106,9 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       groups.has_prerequisites.push_back(
           !entry.actual_inputs.empty() ||
           !entry.actual_order_only_inputs.empty());
+      groups.expansion_messages.push_back(
+          entry.expansion_messages ? std::move(entry.expansion_messages->before)
+                                   : std::string());
       groups.inputs.push_back(std::move(entry.actual_inputs));
       groups.order_only_inputs.push_back(
           std::move(entry.actual_order_only_inputs));
@@ -8696,6 +9161,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       stamp->has_rule = true;
       stamp->loc = n->loc;
       stamp->is_phony = true;
+      stamp->wait_barrier = true;
       stamp->deps = deps;
       return stamp;
     };
@@ -8715,15 +9181,44 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
       }
       if (previous.empty())
         continue;
+      // Block the later branch down to its producers. Exclude the
+      // entire earlier closure so diamonds, repeated names and shared
+      // inputs cannot introduce circular dependencies.
+      std::unordered_set<DepNode*> earlier;
+      std::vector<DepNode*> queue;
+      for (const auto& edge : previous)
+        queue.push_back(edge.second);
+      auto append = [&](DepNode* node) {
+        for (const auto* edges : {&node->deps, &node->order_onlys})
+          for (const auto& edge : *edges)
+            queue.push_back(edge.second);
+      };
+      earlier.insert(n);
+      while (!queue.empty()) {
+        auto* node = queue.back();
+        queue.pop_back();
+        if (earlier.insert(node).second) {
+          if (g_flags.generate_ninja && g_flags.keep_going &&
+              !node->wait_barrier)
+            node->defer_wait_failure = true;
+          append(node);
+        }
+      }
       DepNode* barrier = make_wait_stamp(previous);
-      for (Symbol input : n->wait_groups[group + 1]) {
-        const auto* dep = find_original(input);
-        if (dep == nullptr)
+      for (Symbol input : n->wait_groups[group + 1])
+        if (const auto* dep = find_original(input))
+          queue.push_back(dep->second);
+      while (!queue.empty()) {
+        auto* node = queue.back();
+        queue.pop_back();
+        if (!earlier.insert(node).second || node->wait_barrier)
           continue;
-        // Attach the barrier to the later prerequisite itself. A wrapper
-        // with both edges would leave those edges siblings in Ninja and
-        // would not establish an ordering relationship.
-        dep->second->order_onlys.push_back({barrier->output, barrier});
+        append(node);
+        if (g_flags.generate_ninja && node->cmds.empty() &&
+            node->deps.empty() && !node->is_phony)
+          continue;
+        node->after_wait = true;
+        node->order_onlys.push_back({barrier->output, barrier});
       }
     }
   }
@@ -8757,6 +9252,15 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     auto found = done_.find(output);
     if (found != done_.end()) {
       return found->second;
+    }
+
+    if (needed_by.empty() && !rules_.count(output) && !ev_->vpaths().empty()) {
+      const auto provider = DeclaredProvider(output);
+      if (provider.IsValid() && !(provider == output)) {
+        DepNode* child = BuildPlan(provider, output);
+        done_[output] = child;
+        return child;
+      }
     }
 
     // Special-target sets use normalized names, while rule selection and
@@ -8880,6 +9384,7 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         return provider;
       }
       if (default_rule_) {
+        n->default_recipe = true;
         n->cmds = default_rule_->cmds;
         RuleMerger::FillDepNodeLoc(default_rule_.get(), n);
         n->has_rule = true;
@@ -8906,6 +9411,67 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         return n;
     }
 
+    // A named VPATH provider with its own recipe wins over the logical
+    // alias. Keep both prerequisite lists, starting with the winning rule.
+    std::optional<RuleMerger> combined_rules;
+    if (rule_merger && rule_merger->primary_rule && !ev_->vpaths().empty() &&
+        !rule_merger->is_double_colon && !n->is_phony) {
+      // Only a declared VPATH alternative can compete with a recipe.
+      // Recording the local output's existence unconditionally would make
+      // a reusable producer depend on its own first build.
+      auto provider = rules_.end();
+      for (const auto& vp : ev_->vpaths()) {
+        if (!Pattern(vp.pattern).Match(output.str()))
+          continue;
+        for (const auto& dir : vp.directories) {
+          const auto candidate = ConcatDir(dir, output.str());
+          const auto symbol = FindSymbol(candidate);
+          if (symbol.IsValid())
+            provider = rules_.find(symbol);
+          if (ObservationLog::Active()) {
+            if (provider != rules_.end() ||
+                (symbol.IsValid() && phony_.exists(symbol)))
+              ObservationLog::Invalidate();
+            else
+              ObservationLog::Record({ObservationKind::SelectionMembership,
+                                      {"declared", candidate, "0"}});
+          }
+          if (provider != rules_.end())
+            break;
+        }
+        if (provider != rules_.end())
+          break;
+      }
+      if (provider != rules_.end()) {
+        // A VPATH file may be declared but not yet made on disk.
+        if (::Exists(output.str())) {
+          provider = rules_.end();
+        } else {
+          auto path = ev_->ResolveVpath(output);
+          if (!path.empty())
+            provider = rules_.find(Intern(path));
+        }
+      }
+      if (provider != rules_.end() && provider->second.primary_rule &&
+          !provider->second.is_double_colon &&
+          &provider->second != rule_merger) {
+        const auto* original = rule_merger->primary_rule;
+        WarnRecipeAlias(
+            output, provider->first,
+            original->cmd_lineno ? original->cmd_loc() : original->loc);
+        combined_rules = provider->second;
+        auto& additional = combined_rules->rules;
+        additional.insert(additional.end(), rule_merger->rules.begin(),
+                          rule_merger->rules.end());
+        rule_merger = &*combined_rules;
+        n->directory_alias = output;
+        n->lexical_output = n->output = output = provider->first;
+        normalized_output = output.str();
+        done_[output] = n;
+        vars = MergeImplicitRuleVars(output, vars);
+      }
+    }
+
     static const RuleMerger empty_merger;
     const RuleMerger* active_merger = rule_merger ? rule_merger : &empty_merger;
     auto layout = active_merger->FillDepNode(output, pattern_rule.get(), n);
@@ -8922,6 +9488,12 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         if (!HasPrefix(name, prefix) || !HasSuffix(name, ")") ||
             name.size() <= prefix.size() + 1 || rules_.count(input))
           break;
+        if (!g_flags.generate_ninja) {
+          auto candidates =
+              GetImplicitRuleCandidates(implicit_rules_.get(), input);
+          if (candidates.size() != 1 || candidates[0] != archive_rule_.get())
+            break;
+        }
         members.push_back(Intern(
             name.substr(prefix.size(), name.size() - prefix.size() - 1)));
       }
@@ -9051,6 +9623,75 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
                 MappedProviderInput(output) == raw_normal[0]
             ? output
             : Symbol();
+    auto libraries = [&](std::vector<Symbol>* inputs) {
+      for (auto& input : *inputs) {
+        if (!HasPrefix(input.str(), "-l") || input.str().size() <= 2 ||
+            rules_.count(input) || ::Exists(input.str()))
+          continue;
+        const auto patterns = ev_->EvalVar(Intern(".LIBPATTERNS"));
+        std::vector<std::string> names;
+        for (auto pattern : WordScanner(patterns)) {
+          const auto pos = pattern.find('%');
+          if (pos == pattern.npos)
+            continue;
+          auto& name = names.emplace_back(pattern);
+          name.replace(pos, 1, input.str().substr(2));
+        }
+        // Directory search takes precedence over library type. In
+        // particular a local archive wins over a system shared library.
+        auto search = [&](std::string_view dir, std::string_view pattern) {
+          for (const auto& name : names) {
+            if (!Pattern(pattern).Match(name))
+              continue;
+            const auto candidate = ConcatDir(dir, name);
+            if (::Exists(candidate)) {
+              input = Intern(candidate);
+              return true;
+            }
+          }
+          return false;
+        };
+        if (search("", "%"))
+          continue;
+        for (bool specific : {true, false}) {
+          if (std::any_of(ev_->vpaths().begin(), ev_->vpaths().end(),
+                          [&](const auto& vp) {
+                            return vp.from_vpath == specific &&
+                                   std::any_of(vp.directories.begin(),
+                                               vp.directories.end(),
+                                               [&](const auto& dir) {
+                                                 return search(dir, vp.pattern);
+                                               });
+                          }))
+            break;
+        }
+        if (!HasPrefix(input.str(), "-l"))
+          continue;
+        for (const char* dir : {"/lib", "/usr/lib", "/usr/local/lib"})
+          if (search(dir, "%"))
+            break;
+      }
+    };
+    if (pattern_rule && HasPrefix(output.str(), "-l") &&
+        output.str().size() > 2) {
+      // A library search can succeed only after its producer has run.
+      auto patterns = ev_->EvalVar(Intern(".LIBPATTERNS"));
+      for (auto word : WordScanner(patterns)) {
+        const auto pos = word.find('%');
+        if (pos == word.npos)
+          continue;
+        auto candidate =
+            Intern(std::string(word).replace(pos, 1, output.str().substr(2)));
+        if (rules_.count(candidate) && rules_.at(candidate).primary_rule &&
+            std::find(n->actual_inputs.begin(), n->actual_inputs.end(),
+                      candidate) != n->actual_inputs.end()) {
+          n->library_provider = candidate;
+          break;
+        }
+      }
+    }
+    libraries(&n->actual_inputs);
+    libraries(&n->actual_order_only_inputs);
     ResolveVpathInputs(&n->actual_inputs, mapped_owner);
     ResolveVpathInputs(&n->actual_order_only_inputs);
     if (n->first_mentions) {
@@ -9082,8 +9723,19 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
     }
 
     for (Symbol output : n->implicit_outputs) {
-      if (precious_.exists(Intern(TrimLeadingCurdir(output.str()))))
+      const Symbol peer = CanonicalPrerequisite(output);
+      if (precious_.exists(peer))
         n->ProtectPeer(output);
+      const bool implicit_peer = pattern_rule && !rules_.count(peer) &&
+                                 !explicit_prerequisites_.exists(peer) &&
+                                 ImplicitChain(needed_by, peer);
+      if ((intermediate_.exists(peer) || implicit_peer) && !secondary_all_ &&
+          !retain_all_ && !secondary_.exists(peer) && !retained_.exists(peer) &&
+          !n->PreciousPeer(output)) {
+        if (!n->intermediate_peers)
+          n->intermediate_peers = std::make_unique<std::vector<Symbol>>();
+        n->intermediate_peers->push_back(output);
+      }
       done_[output] = n;
       CheckOutput(*n, output);
     }
@@ -9167,6 +9819,28 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
           n->deps.back().first == binding->name)
         binding->producer = c;
 
+      // Chained implicit search establishes inner candidates before
+      // committing the outer rule's deferred expansion.
+      if (selected_implicit_rule && c->intermediate && c->expansion_messages &&
+          n->expansion_messages && ImplicitChain(output, input)) {
+        n->expansion_messages->before.insert(0, c->expansion_messages->before);
+        c->expansion_messages->before.clear();
+      }
+      // A shared producer may have been reached through a different
+      // output before this edge established an implicit chain.
+      if (c->output_pattern.IsValid() && !(input == c->output) &&
+          ImplicitChain(output, input) && !rules_.count(input) &&
+          !explicit_prerequisites_.exists(input) && !secondary_all_ &&
+          !retain_all_ && !secondary_.exists(input) &&
+          !retained_.exists(input) && !c->PreciousPeer(input) &&
+          std::find(c->implicit_outputs.begin(), c->implicit_outputs.end(),
+                    input) != c->implicit_outputs.end()) {
+        if (!c->intermediate_peers)
+          c->intermediate_peers = std::make_unique<std::vector<Symbol>>();
+        auto& peers = *c->intermediate_peers;
+        if (std::find(peers.begin(), peers.end(), input) == peers.end())
+          peers.push_back(input);
+      }
       bool is_phony = c->is_phony;
       if (!is_phony && !c->has_rule && g_flags.top_level_phony) {
         is_phony = input.str().find('/') == std::string::npos;
@@ -9230,13 +9904,36 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
         }
         ev_->set_current_scope(outer);
       }
-      // An explicit group can have additional rules on its peers. Those
-      // inputs order the writer but must not appear in the triggering $^.
-      if (n->grouped) {
+      // Extra rules on any peer order the shared producer without
+      // changing the triggering target's automatic variables.
+      if (n->grouped || (selected_implicit_rule &&
+                         selected_implicit_rule->output_patterns.size() > 1)) {
         for (Symbol peer : n->implicit_outputs) {
           auto it = rules_.find(peer);
           if (it == rules_.end())
             continue;
+          if (std::any_of(it->second.rules.begin(), it->second.rules.end(),
+                          [](const Rule* rule) {
+                            return rule->NeedsSecondExpansion();
+                          })) {
+            DepNode member(peer, phony_.exists(peer), false);
+            auto layout = it->second.FillDepNode(peer, nullptr, &member);
+            ResolveInputs(&member, nullptr, plan.trace->Current(), layout);
+            if (member.expansion_messages) {
+              if (!n->expansion_messages)
+                n->expansion_messages =
+                    std::make_unique<DepNode::ExpansionMessages>();
+              n->expansion_messages->peers.emplace_back(
+                  n->deps.size() + extras.size(),
+                  std::move(member.expansion_messages->before));
+            }
+            extras.insert(extras.end(), member.actual_inputs.begin(),
+                          member.actual_inputs.end());
+            ordering.insert(ordering.end(),
+                            member.actual_order_only_inputs.begin(),
+                            member.actual_order_only_inputs.end());
+            continue;
+          }
           for (const Rule* rule : it->second.rules) {
             if (rule->is_grouped)
               continue;
@@ -9505,12 +10202,15 @@ class DepBuilder : public std::enable_shared_from_this<DepBuilder> {
   uint64_t selection_vpath_revision_ = 0;
   std::string selection_vpath_context_;
   std::unordered_map<const Rule*, size_t> selection_rule_ids_;
+  ArchiveIndex archive_index_;
+  std::unique_ptr<Rule> archive_rule_;
   std::unique_ptr<RuleTrie> implicit_rules_;
   std::unordered_map<const Rule*, size_t> implicit_rule_order_;
   typedef std::unordered_map<std::string_view,
                              std::vector<std::shared_ptr<Rule>>>
       SuffixRuleMap;
   SuffixRuleMap suffix_rules_;
+  bool posix_suffixes_ = false;
   bool suffixes_specified_ = false;
   std::unordered_set<std::string> active_suffixes_;
   std::vector<std::string> active_suffix_order_;

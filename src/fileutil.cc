@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep batched directory misses in the active file observation scope.
+// Expand archive path and member patterns together for Direct queries.
+// Treat an overlong lookup as an unsuccessful filesystem probe.
 // Track writes through symbolic links during failed recipe cleanup.
 // Retain negative resolver probes for Direct graph reuse.
 // Read bounded recipe records without allocating a separate stdio stream.
@@ -81,6 +84,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "archive.h"
 #include "fact_stats.h"
 #include "flags.h"
 #include "graph_capsule.h"
@@ -204,6 +208,7 @@ ScopedFilesystemEffect::~ScopedFilesystemEffect() {
 }
 
 struct FileObservationState {
+  static constexpr size_t kFileLimit = 100000;
   struct Observation {
     struct stat metadata;
     int error;
@@ -276,6 +281,18 @@ bool ScopedFileObservations::valid() const {
          SessionService<FilesystemSession>().effects.load(
              std::memory_order_acquire) == 0;
 }
+bool ScopedFileObservations::RecordMissing(const std::string& path,
+                                           uint64_t token) {
+  // Refuse a stale scan or an incompatible prior answer. The caller then
+  // uses the ordinary probe, including any active observation capture.
+  if (!token || token != ActiveFileObservationToken() ||
+      active_->files.size() >= FileObservationState::kFileLimit ||
+      ObservationLog::Active() || FactCensusEnabled())
+    return false;
+  auto entry = active_->files.try_emplace(
+      path, FileObservationState::Observation{{}, ENOENT});
+  return entry.first->second.error == ENOENT;
+}
 bool ScopedFileObservations::CollectMissing(
     std::unordered_set<std::string>* paths) const {
   if (!valid())
@@ -337,7 +354,7 @@ bool ObserveFileImpl(const std::string& name, struct stat* st, bool capture) {
     }
     auto found = state->files.find(name);
     if (found == state->files.end()) {
-      if (state->files.size() >= 100000) {
+      if (state->files.size() >= FileObservationState::kFileLimit) {
         state->valid = false;
         return stat(path, st) == 0;
       }
@@ -493,17 +510,14 @@ ssize_t ObserveReadlink(const char* path, char* bytes, size_t capacity) {
 }
 
 bool Exists(std::string_view filename) {
-  CHECK(filename.size() < PATH_MAX);
   return Exists(std::string(filename));
 }
 
 bool Exists(const std::string& filename) {
-  CHECK(filename.size() < PATH_MAX);
   return ObserveExists(filename);
 }
 
 bool Exists(const char* filename) {
-  CHECK(strlen(filename) < PATH_MAX);
   return ObserveExists(filename);
 }
 
@@ -516,12 +530,10 @@ double GetTimestampFromStat(const struct stat& st) {
 }
 
 double GetTimestamp(std::string_view filename) {
-  CHECK(filename.size() < PATH_MAX);
   return GetTimestamp(std::string(filename));
 }
 
 double GetTimestamp(const std::string& filename) {
-  CHECK(filename.size() < PATH_MAX);
   struct stat st;
   if (!ObserveFile(filename, &st))
     return -2.0;
@@ -529,7 +541,6 @@ double GetTimestamp(const std::string& filename) {
 }
 
 double GetTimestamp(const char* filename) {
-  CHECK(strlen(filename) < PATH_MAX);
   struct stat st;
   if (!ObserveFile(filename, &st)) {
     return -2.0;
@@ -932,16 +943,28 @@ class GlobCache {
       // Only a fresh probe needs a NUL-terminated copy of the bounded word.
       std::string key(pat);
       GlobMap::mapped_type files;
-      if (!LiteralGlob(key)) {
+      auto member =
+          g_flags.generate_ninja ? ArchiveMember{} : ArchiveMember::Parse(key);
+      if (member && LiteralGlob(std::string(member.archive))) {
+        files = ArchiveIndex().Glob(member);
+      } else if (member || !LiteralGlob(key)) {
         glob_t gl = {};
-        int result = glob(key.c_str(), 0, NULL, &gl);
+        std::string archive(member.archive);
+        int result = glob(member ? archive.c_str() : key.c_str(), 0, NULL, &gl);
         // glob() may fail with GLOB_NOMATCH, GLOB_ABORTED, or GLOB_NOSPACE.
         // Its output is not valid on failure, so never inspect gl_pathc or
         // gl_pathv unless the call succeeded.  A failed wildcard expands to
         // no files, matching the behavior expected by make wildcard users.
         if (result == 0) {
-          for (size_t i = 0; i < gl.gl_pathc; i++)
-            files.push_back(gl.gl_pathv[i]);
+          ArchiveIndex index;
+          for (size_t i = 0; i < gl.gl_pathc; i++) {
+            if (member) {
+              for (auto& name : index.Glob({gl.gl_pathv[i], member.member}))
+                files.push_back(std::move(name));
+            } else {
+              files.push_back(gl.gl_pathv[i]);
+            }
+          }
         }
         globfree(&gl);
       } else {

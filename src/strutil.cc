@@ -1,4 +1,6 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share wildcard unquoting between text operations and static rules.
+// Exclude directory components when extracting a suffix.
 // Recognize directory goals even with repeated separators.
 // Normalize shell output in a single bounded pass over the retained text.
 // Scan long words, rule prefixes and makefile lines in bounded batches.
@@ -172,6 +174,30 @@ std::string_view TrimSuffix(std::string_view str, std::string_view suffix) {
   if (size_diff < 0 || str.substr(size_diff) != suffix)
     return str;
   return str.substr(0, size_diff);
+}
+
+size_t UnquotePattern(std::string_view pat, std::string* out) {
+  std::string& literal = *out;
+  literal.clear();
+  // Pairs of backslashes quote one another. The first unquoted
+  // percent is the wildcard and subsequent characters are literal.
+  size_t wildcard = pat.npos;
+  for (size_t i = 0; i < pat.size(); ++i) {
+    if (pat[i] == '%') {
+      size_t escapes = 0;
+      while (escapes < literal.size() &&
+             literal[literal.size() - escapes - 1] == '\\')
+        ++escapes;
+      literal.resize(literal.size() - (escapes + 1) / 2);
+      if (escapes % 2 == 0) {
+        wildcard = literal.size();
+        literal.append(pat.substr(i));
+        break;
+      }
+    }
+    literal += pat[i];
+  }
+  return wildcard;
 }
 
 Pattern::Pattern(std::string_view pat)
@@ -355,7 +381,7 @@ std::string_view Basename(std::string_view s) {
 
 std::string_view GetExt(std::string_view s) {
   size_t found = s.rfind('.');
-  if (found == std::string::npos)
+  if (found == std::string::npos || s.find('/', found) != s.npos)
     return std::string_view("");
   return s.substr(found);
 }

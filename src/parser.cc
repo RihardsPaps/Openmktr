@@ -1,4 +1,7 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share assignment-name and modifier parsing for export and unexport.
+// Distinguish assignment names from modifiers and parse unexport bindings.
+// Keep computed assignment names for evaluation in the target scope.
 // Parse each argv assignment separately from Makefile lines and directives.
 // Resume a selected branch's rule after switching to prefix-aware parsing.
 // Honor live recipe prefixes across includes and active conditional branches.
@@ -346,6 +349,11 @@ class Parser {
   void ParseRule(std::string_view line, size_t sep) {
     if (current_directive_ != AssignDirective::NONE) {
       if (static_cast<int>(current_directive_) &
+          static_cast<int>(AssignDirective::UNEXPORT)) {
+        CreateExport(line, false);
+        return;
+      }
+      if (static_cast<int>(current_directive_) &
           static_cast<int>(AssignDirective::EXPORT)) {
         CreateExport(line, true);
         return;
@@ -356,7 +364,10 @@ class Parser {
       line = orig_line_with_directives_;
     }
 
-    line = TrimLeftSpace(line);
+    const auto trimmed = TrimLeftSpace(line);
+    if (sep != std::string_view::npos)
+      sep -= line.size() - trimmed.size();
+    line = trimmed;
     if (line.empty())
       return;
 
@@ -375,8 +386,14 @@ class Parser {
     if (found != std::string::npos) {
       found += sep + 1;
 
-      rule_stmt->lhs =
-          ParseExpr(&mutable_loc, TrimSpace(line.substr(0, found)));
+      auto lhs = TrimSpace(line.substr(0, found));
+      if (line[found] == '=' && rule_stmt->has_literal_colon &&
+          sep < lhs.size() && lhs.substr(sep + 1).find('$') != lhs.npos) {
+        rule_stmt->assignment_name =
+            ParseExpr(&mutable_loc, lhs.substr(sep + 1));
+        lhs = lhs.substr(0, sep + 1);
+      }
+      rule_stmt->lhs = ParseExpr(&mutable_loc, lhs);
       if (line[found] == ';') {
         rule_stmt->sep = RuleStmt::SEP_SEMICOLON;
       } else if (line[found] == '=') {
@@ -706,7 +723,8 @@ class Parser {
   }
 
   void ParseModifier(std::string_view line, std::string_view directive) {
-    const auto modifier = directive == "export"    ? AssignDirective::EXPORT
+    const auto modifier = directive == "unexport"  ? AssignDirective::UNEXPORT
+                          : directive == "export"  ? AssignDirective::EXPORT
                           : directive == "private" ? AssignDirective::PRIVATE
                                                    : AssignDirective::OVERRIDE;
     current_directive_ = static_cast<AssignDirective>(
@@ -715,9 +733,6 @@ class Parser {
       ParseRuleOrAssign(line);
   }
 
-  void ParseUnexport(std::string_view line, std::string_view) {
-    CreateExport(line, false);
-  }
   bool CheckIfStack(const char* keyword) {
     if (if_stack_.empty()) {
       Error(StringPrintf("*** extraneous `%s'.", keyword));
@@ -758,7 +773,16 @@ class Parser {
         found->second != &Parser::ParseModifier &&
         found->second != &Parser::ParseDefine)
       return false;
-    (this->*found->second)(DirectiveBody(line, directive), directive);
+    const auto body = DirectiveBody(line, directive);
+    // A directive name is also a valid variable name.
+    if (found->second == &Parser::ParseModifier &&
+        (HasPrefix(body, "=") || HasPrefix(body, ":=") ||
+         HasPrefix(body, "+=") || HasPrefix(body, "?=") ||
+         HasPrefix(body, "!=") || HasPrefix(body, "::=") ||
+         HasPrefix(body, ":::=") ||
+         (current_directive_ != AssignDirective::NONE && body.empty())))
+      return false;
+    (this->*found->second)(body, directive);
     return true;
   }
 
@@ -845,7 +869,7 @@ const Parser::DirectiveMap Parser::make_directives_ = {
     {"ifneq", &Parser::ParseIf},          {"else", &Parser::ParseElse},
     {"endif", &Parser::ParseEndif},       {"override", &Parser::ParseModifier},
     {"private", &Parser::ParseModifier},  {"export", &Parser::ParseModifier},
-    {"unexport", &Parser::ParseUnexport}};
+    {"unexport", &Parser::ParseModifier}};
 
 static void ParseAssignmentName(std::string_view line,
                                 size_t sep,

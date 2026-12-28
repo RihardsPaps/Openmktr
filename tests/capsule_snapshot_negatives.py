@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -132,7 +133,15 @@ def negative_case(mode):
         elif mode == "corrupt":
             packs = list((root / ".kati_recipes").glob(".pack-*"))
             assert len(packs) == 1, packs
-            packs[0].write_bytes(b"corrupt")
+            # Published packs are read-only. Allow the fixture's owner to
+            # corrupt the bytes, then restore the mode before validation.
+            pack = packs[0]
+            original_mode = stat.S_IMODE(pack.stat().st_mode)
+            pack.chmod(original_mode | stat.S_IWUSR)
+            try:
+                pack.write_bytes(b"corrupt")
+            finally:
+                pack.chmod(original_mode)
         elif mode == "candidate":
             (root / "source.c").write_text("new candidate\n")
         elif mode == "candidate_rule":

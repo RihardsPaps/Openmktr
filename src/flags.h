@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Report archive member and recursive jobserver capabilities.
 // Share one automatic jobs and cache policy across builds.
 // Track Make invocation, scheduling and compatibility inspection options.
 // Track deliberate adoption of existing Ninja outputs.
@@ -57,10 +58,15 @@
 #include "symtab.h"
 
 // Names shared by the Makefile feature probe and the CLI mode report.
-// Advertise a common subset only when both execution paths are covered.
-inline constexpr char kMakeFeatures[] =
-    "target-specific order-only second-expansion else-if undefine oneshell "
-    "output-sync grouped-target extra-prereqs";
+// Direct can update members independently and inherit pipe descriptors.
+inline const std::string& MakeFeatures(bool ninja) {
+  static const std::string common =
+      "target-specific order-only second-expansion else-if undefine oneshell "
+      "output-sync grouped-target extra-prereqs";
+  static const std::string direct =
+      common + " archives jobserver jobserver-fifo";
+  return ninja ? common : direct;
+}
 
 class BuildTimeline;
 

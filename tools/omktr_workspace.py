@@ -1144,7 +1144,8 @@ def recipe_plan(directory, generation_root):
         files = {p.name for p in generation.iterdir()}
         if (not {"manifest", ".lease", "build.ninja", "ninja.sh"} <= files or
                 files - {"manifest", ".lease", "build.ninja", "env.sh", ".kati_stamp",
-                         ".kati_stamp.includes", "ninja.sh", "ninja.sh.launch"}):
+                         ".kati_stamp.includes", ".kati_stamp.vpath",
+                         "ninja.sh", "ninja.sh.launch"}):
             raise RuntimeError("only complete ordinary Ninja generations support recipe collection")
         for name in files:
             path = generation / name

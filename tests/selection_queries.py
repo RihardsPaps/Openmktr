@@ -83,6 +83,20 @@ class SelectionQueries(unittest.TestCase):
             elif root.name.endswith("off"):
                 self.assertEqual(counters.get("selection_hits", 0), 0)
 
+    def test_reused_negative_link_probe_survives_ninja_regeneration(self):
+        (self.root / "Makefile").write_text(
+            ".PHONY: all\nall: result\nresult: app\n\t@cp $< $@\n"
+            "LINK.f = cp $< $@; :\n")
+        (self.root / "app").write_text("before")
+        for i in range(3):
+            self.graph_edit(self.root, f"\n.PHONY: unrelated{i}\n")
+            counters, _ = self.invoke(self.root, "build", "reuse")
+            self.assertEqual((self.root / "result").read_text(), "before")
+        self.assertGreater(counters.get("selection_negative_hits", 0), 0)
+        (self.root / "app.f").write_text("after")
+        self.invoke(self.root, "build", "reuse")
+        self.assertEqual((self.root / "result").read_text(), "after")
+
     def test_previously_rejected_earlier_provider_becomes_available(self):
         source = (".SUFFIXES:\nVPATH = first second\n.PHONY: all\nall: item.o\n"
                   "%.o: %.fast\n\t@cp $< $@\n%.o: %.c\n\t@cp $< $@\n")

@@ -15,6 +15,32 @@ BINARY = Path(os.environ.get("OMKTR_BINARY", Path(__file__).resolve().parents[1]
 
 
 class VpathKindRegeneration(unittest.TestCase):
+    def test_unavailable_directory_keeps_other_link_scans_batched(self):
+        with tempfile.TemporaryDirectory(prefix="omktr-link-dirs-") as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/app").write_text("old")
+            (root / "Makefile").write_text(
+                ".PHONY: all\nall: absent/leaf result\nabsent/leaf:\n"
+                "result: src/app\n\t@cp $< $@\nLINK.c = cp $< $@; :\n")
+
+            def generate():
+                subprocess.run([BINARY, "--emit-ninja=.", "-j1", "all"],
+                               check=True, cwd=root, capture_output=True, timeout=60)
+                subprocess.run(["ninja", "-j1", "result"], check=True, cwd=root,
+                               capture_output=True, timeout=60)
+
+            generate()
+            proof = (root / "build.ninja").resolve().with_name(".kati_stamp.vpath")
+            contents = proof.read_bytes()
+            self.assertIn(b"absent/leaf.c", contents)
+            self.assertIn(b"link-directories-v1", contents)
+            self.assertNotIn(b"src/app.c", contents)
+            self.assertEqual((root / "result").read_text(), "old")
+            (root / "src/app.c").write_text("new")
+            generate()
+            self.assertEqual((root / "result").read_text(), "new")
+
     def test_provider_changes_between_file_and_directory(self):
         with tempfile.TemporaryDirectory(prefix="omktr-vpath-kind-") as directory:
             root = Path(directory)

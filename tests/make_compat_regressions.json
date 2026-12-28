@@ -418,16 +418,16 @@
     "expected_files": {}
   },
   {
-    "name": "primary_phony_recipe_once",
+    "name": "primary_phony_not_remade",
     "text": ".PHONY: Makefile\nall:\n\t@echo OK > result\nMakefile:\n\t@echo rebuilt > marker; touch Makefile\n",
     "expected_status": 0,
     "expected_files": {
       "result": "OK\n",
-      "marker": "rebuilt\n"
+      "marker": null
     }
   },
   {
-    "name": "included_existing_phony_once",
+    "name": "included_existing_phony_not_remade",
     "text": "include inc.mk\n.PHONY: inc.mk\ninc.mk:\n\t@echo \"# rebuilt\" > inc.mk\nall:\n\t@echo OK > result\n",
     "files": {
       "inc.mk": "# original\n"
@@ -435,16 +435,16 @@
     "expected_status": 0,
     "expected_files": {
       "result": "OK\n",
-      "inc.mk": "# rebuilt\n"
+      "inc.mk": "# original\n"
     }
   },
   {
-    "name": "included_missing_phony_once",
+    "name": "included_missing_phony_not_remade",
     "text": "include inc.mk\n.PHONY: inc.mk\ninc.mk:\n\t@echo \"# rebuilt\" > inc.mk\nall:\n\t@echo OK > result\n",
-    "expected_status": 0,
+    "expected_status": 2,
     "expected_files": {
-      "result": "OK\n",
-      "inc.mk": "# rebuilt\n"
+      "result": null,
+      "inc.mk": null
     }
   },
   {
@@ -462,9 +462,9 @@
   {
     "name": "included_missing_double_not_remade",
     "text": "include inc.mk\ninc.mk::\n\t@echo \"# rebuilt\" > inc.mk\nall:\n\t@echo OK > result\n",
-    "expected_status": 0,
+    "expected_status": 2,
     "expected_files": {
-      "result": "OK\n",
+      "result": null,
       "inc.mk": null
     }
   },

@@ -664,6 +664,29 @@ class ResolvedSubgraphs(unittest.TestCase):
         self.generate('off')
         self.assertEqual((self.root / 'result').read_text(), 'preferred')
 
+    def test_reused_plan_preserves_missing_link_source(self):
+        (self.root / 'app').write_text('before')
+        source = ('.PHONY: all\nall: result\nresult: app\n\t@cp $< $@\n'
+                  'LINK.f = cp $< $@; :\n')
+
+        def rebuild():
+            stats = self.root / 'stats.jsonl'
+            stats.unlink(missing_ok=True)
+            self.command([BINARY, '--emit-ninja=.', '-j1',
+                          '--internal-resolved-subgraphs=reuse',
+                          '--stats-json=stats.jsonl', 'all'])
+            self.command(['ninja', '-j4', 'all'])
+            return json.loads(stats.read_text().splitlines()[-1])['counters']
+
+        for i in range(3):
+            self.write(source + f'.PHONY: unrelated{i}\n')
+            counters = rebuild()
+            self.assertEqual((self.root / 'result').read_text(), 'before')
+        self.assertGreater(counters.get('resolved.bypasses', 0), 0)
+        (self.root / 'app.f').write_text('after')
+        rebuild()
+        self.assertEqual((self.root / 'result').read_text(), 'after')
+
     def test_reused_vpath_proof_regenerates_for_earlier_provider(self):
         # The shared boundary is resolved live by the first consumer. A
         # separate private input is only observed by the retained second one.
