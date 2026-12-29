@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Retain directory recipes and distinguish final dot targets in Ninja graphs.
 // Check ordinary exported recipe timestamps in the existing supervisor.
 // Keep pre-existing leaves of inputless implicit rules current.
 // Order wait branches and share group, staging and toolchain checks.
@@ -873,6 +874,11 @@ class OutputMetadata {
   explicit OutputMetadata(Symbol output) : output_(output) {}
   bool IsRegular() { return Read() && S_ISREG(metadata_.st_mode); }
   bool IsDirectory() { return Read() && S_ISDIR(metadata_.st_mode); }
+  bool IsDirectoryTarget() {
+    const std::string_view name = output_.str();
+    return name == "." || HasSuffix(name, "/") || HasSuffix(name, "/.") ||
+           IsDirectory();
+  }
 
  private:
   bool Read() {
@@ -1410,11 +1416,7 @@ class NinjaGenerator {
       for (const NinjaNode& nn : nodes_) {
         if (!IsSpecialTarget(nn.node->output)) {
           OutputMetadata metadata(nn.node->output);
-          const bool directory = nn.node->output == Intern(".") ||
-                                 (!nn.node->output.str().empty() &&
-                                  nn.node->output.str().back() == '/') ||
-                                 metadata.IsDirectory();
-          if (directory)
+          if (metadata.IsDirectoryTarget())
             record("output", Intern(DirectoryMarker(nn.node->output.str())));
           else if (!nn.node->is_phony)
             record("output", nn.node->output);
@@ -1430,14 +1432,10 @@ class NinjaGenerator {
       for (const auto& root : nodes) {
         std::string goal(root.first.str());
         OutputMetadata metadata(root.second->output);
-        if (root.second->output == Intern(".") ||
-            (!goal.empty() && goal.back() == '/') || metadata.IsDirectory()) {
+        const bool directory_goal = metadata.IsDirectoryTarget();
+        if (directory_goal || HasSuffix(goal, "/") || HasSuffix(goal, "/.")) {
           goal = DirectoryMarker(root.second->output.str());
         }
-        const bool directory_goal = root.second->output == Intern(".") ||
-                                    (!root.second->output.str().empty() &&
-                                     root.second->output.str().back() == '/') ||
-                                    metadata.IsDirectory();
         record(root.second->is_phony && !directory_goal ? "phony-goal" : "goal",
                Intern(goal));
       }
@@ -1562,6 +1560,17 @@ class NinjaGenerator {
         ++rule_id_;
       if (!nn.node)
         continue;
+      // Ninja folds "obj/." and "obj/" into "obj". Assign conflicting
+      // producers private phony names, keeping Make's spelling in recipes.
+      const Symbol output = nn.node->output;
+      if (HasDirectoryPeer(output) &&
+          (HasSuffix(output.str(), "/.") || nn.node->is_phony ||
+           !nn.node->deps.empty() || !nn.node->order_onlys.empty() ||
+           !nn.node->validations.empty() || g_flags.always_make ||
+           !IsExistingDirectoryAlias(output))) {
+        directory_aliases_.emplace(
+            output, Intern(DirectoryMarker(output.str()) + ".alias"));
+      }
       for (const auto& edge : nn.node->deps)
         if (edge.second->intermediate)
           intermediate_parents_[edge.second].push_back(nn.node);
@@ -2194,7 +2203,8 @@ class NinjaGenerator {
   }
 
   bool IsOutputMkdir(const char* name, std::string_view cmd) {
-    if (!HasPrefix(cmd, "mkdir -p ")) {
+    // For "obj/." the apparent parent is the output directory itself.
+    if (!HasPrefix(cmd, "mkdir -p ") || HasSuffix(name, "/.")) {
       return false;
     }
     cmd = cmd.substr(9, cmd.size());
@@ -2486,7 +2496,8 @@ class NinjaGenerator {
         for (bool value :
              {edge.second->is_phony, edge.second->has_rule,
               edge.second->intermediate, IsCycleEdge(node.output, edge.first),
-              IsExistingDirectoryAlias(edge.first, true)})
+              IsExistingDirectoryAlias(edge.first),
+              directory_aliases_.count(edge.first) != 0})
           flags += value ? '1' : '0';
         AppendGraphString(flags, &entry);
         AppendGraphString(entry, &list);
@@ -2561,9 +2572,7 @@ class NinjaGenerator {
       return "intermediate";
     if (node.vpath_provider.IsValid())
       return "vpath_output";
-    if (node.precious || node.output.str() == "." ||
-        (!node.output.str().empty() && node.output.str().back() == '/') ||
-        metadata.IsDirectory())
+    if (node.precious || metadata.IsDirectoryTarget())
       return "special_output";
     if (!node.DoubleColon().for_cmd.empty() || !node.wait_groups.empty() ||
         node.runtime_inputs)
@@ -2985,10 +2994,7 @@ class NinjaGenerator {
     // output would make "ninja -t clean" delete the source file.
     const bool elided_source_recipe =
         IsSourceNoop(*node, commands, output_metadata);
-    const bool directory_output =
-        node->output == EmissionIntern(".") ||
-        (!node->output.str().empty() && node->output.str().back() == '/') ||
-        output_metadata.IsDirectory();
+    const bool directory_output = output_metadata.IsDirectoryTarget();
     std::string directory_marker;
     if (directory_output)
       directory_marker = DirectoryMarker(node->output.str());
@@ -3944,6 +3950,11 @@ class NinjaGenerator {
   }
 
   const std::string& EscapeBuildTarget(Symbol s) const {
+    if (!directory_aliases_.empty()) {
+      const auto alias = directory_aliases_.find(s);
+      if (alias != directory_aliases_.end())
+        s = alias->second;
+    }
     // Most graph paths need no rewriting. Their interned spelling already
     // has the lifetime of this generator.
     const auto& spelling = s.str();
@@ -4624,25 +4635,27 @@ class NinjaGenerator {
       MakefileCacheManager::Get().AddGeneratedGraphDep(artifact);
   }
 
-  bool IsExistingDirectoryAlias(Symbol dependency,
-                                bool preflight = false) const {
-    std::string_view path = dependency.str();
+  bool HasDirectoryPeer(Symbol name) const {
+    std::string_view path = name.str();
+    if (HasSuffix(path, "/.")) {
+      path.remove_suffix(1);
+      if (done_.exists(FindSymbol(path)))
+        return true;
+    }
     if (path.empty() || path.back() != '/')
       return false;
-
-    // Ninja canonicalizes a trailing slash, so an existing directory such
-    // as "doc/" would resolve to the unrelated Make target "doc". Preserve
-    // that lexical distinction. Ordinary directory prerequisites, including
-    // ".", still retain their timestamp and producer dependencies.
-    while (!path.empty() && path.back() == '/')
+    while (path.size() > 1 && path.back() == '/')
       path.remove_suffix(1);
-    if (path.empty())
+    return path != "/" && done_.exists(FindSymbol(path));
+  }
+
+  bool IsExistingDirectoryAlias(Symbol dependency) const {
+    // An existing directory input without its own Ninja name would
+    // accidentally depend on the competing producer, possibly itself.
+    if (!HasDirectoryPeer(dependency) || directory_aliases_.count(dependency))
       return false;
-    // Preflight must not intern names before the ordinary emitter would.
-    const Symbol target = preflight ? FindSymbol(path) : EmissionIntern(path);
     struct stat st;
-    return done_.exists(target) && stat(dependency.c_str(), &st) == 0 &&
-           S_ISDIR(st.st_mode);
+    return stat(dependency.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
   }
 
   std::string KbuildDependencyScope() const {
@@ -4857,21 +4870,11 @@ class NinjaGenerator {
                  const std::string& pinned_command,
                  const std::string& required_success) {
     const DepNode* node = nn.node;
-    const bool directory_output =
-        node->output == EmissionIntern(".") ||
-        (!node->output.str().empty() && node->output.str().back() == '/') ||
-        output_metadata.IsDirectory();
+    const bool directory_output = output_metadata.IsDirectoryTarget();
     std::string directory_marker;
     if (directory_output) {
-      // Use a real marker inside the directory. A synthetic output that never
-      // exists forces Ninja to launch the guarded mkdir recipe on every build.
-      // Keeping the marker inside the directory also makes directory removal
-      // invalidate it naturally, while interruption cleanup removes only the
-      // marker and never attempts to unlink a directory. Include the lexical
-      // target and import scope in its name: distinct Make targets can denote
-      // the same directory (for example `prepare` and `prepare/`) and may
-      // arrive through separate recursive graph imports. Sharing one Ninja
-      // output between those edges is invalid, even though Make accepts both.
+      // Ninja may remove interrupted outputs. Give it a private marker for
+      // each Make spelling and import scope, leaving the directory intact.
       directory_marker = DirectoryMarker(node->output.str());
     }
     const bool precious_output =
@@ -5081,7 +5084,7 @@ class NinjaGenerator {
       const std::string_view path = edge.first.str();
       // Directory-alias filtering observes the live filesystem. A nested
       // shell in a tag expression can change it between emitted edges.
-      if (!path.empty() && path.back() == '/')
+      if (HasSuffix(path, "/") || HasSuffix(path, "/."))
         cacheable = false;
     }
     // Cycle filtering is output-specific. Ordinary immutable sequences can
@@ -5730,6 +5733,8 @@ class NinjaGenerator {
         std::string(g_flags.ninja_dir ? g_flags.ninja_dir : ".") + "/build" +
         (g_flags.ninja_suffix ? g_flags.ninja_suffix : "") + ".ninja";
     launch.jobs = std::to_string(g_flags.num_jobs);
+    for (const auto& [name, alias] : directory_aliases_)
+      launch.directory_aliases.emplace(name.str(), alias.str());
     if (g_flags.remote_num_jobs > 0)
       launch.remote_jobs = "-j" + std::to_string(g_flags.remote_num_jobs);
     if (!intermediate_proof_nodes_.empty()) {
@@ -5789,6 +5794,9 @@ class NinjaGenerator {
               : capsule_arena::NodeView(nn.graph).name(0);
       if (!output.empty() && output.back() == '/')
         add_generated_directory(std::string(output));
+      else if (HasSuffix(output, "/."))
+        add_generated_directory(
+            std::string(output.substr(0, output.size() - 1)));
       const size_t marker = output.find("/.kati-directory-marker");
       if (marker != std::string_view::npos)
         add_generated_directory(std::string(output.substr(0, marker + 1)));
@@ -6017,6 +6025,7 @@ class NinjaGenerator {
   CommandEvaluator ce_;
   Evaluator* ev_;
   SymbolSet done_;
+  std::unordered_map<Symbol, Symbol> directory_aliases_;
   std::unordered_set<std::string> recipe_state_paths_;
   std::unordered_set<std::string> ninja_depfiles_;
   std::unordered_set<std::string> imported_outputs_;

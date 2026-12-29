@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Resolve explicit directory goals in exported Ninja graphs.
 // Hold the validated generation lease until managed Ninja finishes.
 // Defer indexing phony names until a makefile remake needs them.
 // Expose Direct archive and jobserver support.
@@ -2309,7 +2310,8 @@ static int HandleRunNinja(const char* load,
                           char** argv,
                           bool supervise = false,
                           const std::string& owned_graph = {},
-                          const std::string& original_graph = {}) {
+                          const std::string& original_graph = {},
+                          NinjaLaunchPlan* plan = nullptr) {
   NinjaLaunchResources resources;
   InstallBuildSignals("Ninja");
   if (const char* lease = getenv("OMKTR_GENERATION_LEASE_FD")) {
@@ -2352,8 +2354,6 @@ static int HandleRunNinja(const char* load,
       preview |= flags.find('n') != flags.npos &&
                  flags.find_first_not_of("hnv") == flags.npos;
     }
-    if (!separator && (!options || arg.empty() || arg[0] != '-'))
-      preview_goals.push_back(argv[i]);
     if (separator || tool) {
       if (tool)
         known_goals = false;
@@ -2386,11 +2386,22 @@ static int HandleRunNinja(const char* load,
       load_set = true;
       continue;
     }
-    if (!separator && (!options || arg.empty() || arg.front() != '-'))
+    char* argument = argv[i];
+    if (!separator && (!options || arg.empty() || arg.front() != '-')) {
+      // Keep logical goals for freshness checks. Only translate operands
+      // of our generated graph, never tool arguments or option values.
+      if (plan && !plan->directory_aliases.empty() && known_goals &&
+          ninja_file == argv[1]) {
+        auto alias = plan->directory_aliases.find(GoalPath(arg));
+        if (alias != plan->directory_aliases.end())
+          argument = alias->second.data();
+      }
+      preview_goals.push_back(argument);
       goals += std::to_string(arg.size()) + ":" + std::string(arg);
+    }
     if (HasPrefix(short_option, "f"))
       ninja_file = std::string(short_option.substr(1));
-    arguments.push_back(argv[i]);
+    arguments.push_back(argument);
   }
   const char* defaults = getenv("KATI_NINJA_DEFAULT_GOALS");
   if (goals.empty()) {
@@ -2571,7 +2582,7 @@ static int RunGeneratedNinja(GenerationReader& generation,
   // The same native parent keeps the reader lease until Ninja has exited.
   return HandleRunNinja(plan.load.c_str(), plan.ninja.data(), arguments.size(),
                         arguments.data(), true, owned ? graph : "",
-                        original_graph);
+                        original_graph, &plan);
 }
 
 static void HandleRealpath(int argc, char** argv) {

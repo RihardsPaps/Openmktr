@@ -639,10 +639,14 @@ int main() {
     plan.jobs = "4";
     plan.exports.emplace_back("VALUE", "literal '$text'\nsecond line");
     plan.unsets.push_back("REMOVED");
+    plan.directory_aliases.emplace("obj/.", ".kati-directory-marker-1.alias");
     NinjaLaunchPlan decoded;
     const std::string encoded = plan.Encode();
     assert(decoded.Decode(encoded) && decoded.Encode() == encoded);
     assert(!decoded.Decode(encoded.substr(0, encoded.size() - 1)));
+    plan.directory_aliases["obj/."] = "-n";
+    assert(!decoded.Decode(plan.Encode()));
+    plan.directory_aliases.clear();
     plan.graph = "../build.ninja";
     assert(!decoded.Decode(plan.Encode()));
     plan.graph = "build.ninja";
