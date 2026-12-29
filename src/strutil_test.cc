@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Check that Make retains a final dot without changing filesystem paths.
 // Check that normalized directory goals retain a usable target name.
 // Exercise every position in a scan batch and bounded tails.
 // Check single-pattern filters and exclusions against bounded word iteration.
@@ -208,6 +209,10 @@ void TestNormalizePath() {
   ASSERT_EQ(RulePath("././", &scratch), ".");
   ASSERT_EQ(GoalPath(".//./"), ".");
   ASSERT_EQ(GoalPath("./obj/./sub/"), "obj/sub/");
+  ASSERT_EQ(GoalPath("./obj/."), "obj/.");
+  ASSERT_EQ(RulePath("/build/./obj//.", &scratch), "/build/obj/.");
+  ASSERT_EQ(NormalizeMakePath("/."), "/.");
+  ASSERT_EQ(NormalizePath("obj/."), "obj");
   ASSERT_EQ(GoalPath("./obj/.."), "obj/..");
   ASSERT_EQ(RulePath(".//file", &scratch), "file");
   ASSERT_EQ(RulePath("./obj//./a.o", &scratch), "obj/a.o");
