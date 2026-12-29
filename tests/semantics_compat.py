@@ -375,7 +375,8 @@ class MakeSemantics(unittest.TestCase):
             self.assertEqual((root / "selected").read_text(), ".dir/\n")
 
     def test_normalized_directory_goals(self):
-        for spelling, goal in ((".", "."), ("./", "."), ("./obj/./sub/", "obj/sub/")):
+        for spelling, goal in ((".", "."), ("./", "."), ("./obj/./sub/", "obj/sub/"),
+                               ("./obj/.", "obj/.")):
             for root in self.cases(
                     f".DEFAULT_GOAL := {spelling}\n"
                     "other:\n\t@touch wrong\n"
@@ -391,6 +392,100 @@ class MakeSemantics(unittest.TestCase):
                     self.assertEqual((root / "selected").read_text(), f"{goal}:first second\n")
                     (root / "selected").unlink()
                     self.assertFalse((root / "wrong").exists())
+
+    def test_directory_dot_prerequisite(self):
+        # glibc's Makerules use a final dot to name the directory via $(@D).
+        for root in self.cases(
+                "objpfx := $(CURDIR)/obj/\n"
+                "all: $(objpfx)a.o $(objpfx)b.o\n"
+                "ifeq (,$(wildcard $(objpfx).))\n"
+                "before := $(objpfx).\n"
+                "$(objpfx).:\n"
+                "\t@mkdir -p $(@D)\n"
+                "\t@test -d $(@D) && echo '$@:$(@D):$(@F)' >> created\n"
+                "endif\n"
+                "$(objpfx)%.o: %.c $(before)\n"
+                "\t@echo '$^' > $@\n", {"a.c": "", "b.c": ""}):
+            self.invoke("-j4")
+            for stem in ("a", "b"):
+                self.assertEqual((root / "obj" / f"{stem}.o").read_text(),
+                                 f"{stem}.c {root}/obj/.\n")
+            self.invoke("-j4")
+            self.assertEqual((root / "created").read_text(), f"{root}/obj/.:{root}/obj:.\n")
+
+    def test_directory_dot_static_pattern_and_glob(self):
+        for root in self.cases(
+                "all: src/*/. | out/.\n"
+                "\t@echo '$^:$|' > inputs\n"
+                "out/.: %/.: %.in\n"
+                "\t@mkdir -p $(@D)\n"
+                "\t@echo '$@:$*:$<' >> log\n",
+                {"src/one/file": "", "out.in": ""}):
+            for count in (1, 1, 2):
+                if count == 2:
+                    (root / "out").rmdir()
+                self.invoke()
+                self.assertTrue((root / "out").is_dir())
+                self.assertEqual((root / "log").read_text(), "out/.:out:out.in\n" * count)
+                self.assertEqual((root / "inputs").read_text(), "src/one/.:out/.\n")
+
+    def test_directory_dot_and_plain_goal_are_distinct(self):
+        for root in self.cases(
+                ".PHONY: all obj\n"
+                "all: obj obj/.\n"
+                "obj:\n\t@echo '$@' >> plain\n"
+                "obj/.:\n\t@mkdir -p $(@D)\n\t@echo '$@' >> dotted\n"):
+            self.invoke()
+            self.invoke()
+            self.assertTrue((root / "obj").is_dir())
+            self.assertEqual((root / "plain").read_text(), "obj\nobj\n")
+            self.assertEqual((root / "dotted").read_text(), "obj/.\n")
+
+    def test_existing_directory_dot_input_is_not_a_self_dependency(self):
+        for root in self.cases(
+                ".PHONY: obj\nobj: obj/.\n\t@echo '$@:$<' > log\n",
+                {"obj/input": ""}):
+            self.invoke()
+            self.assertEqual((root / "log").read_text(), "obj:obj/.\n")
+
+    def test_directory_aliases_keep_producer_prerequisites(self):
+        for root in self.cases(
+                ".PHONY: all obj force\nall: obj obj/ obj/.\n"
+                "obj/ obj/.: force\n\t@echo '$@' >> log\n"
+                "obj:\n\t@echo '$@' >> log\n", {"obj/input": ""}):
+            self.invoke()
+            self.assertCountEqual((root / "log").read_text().splitlines(),
+                                  ["obj", "obj/", "obj/."])
+
+    def test_exported_directory_goal_selection(self):
+        for root in self.cases(
+                ".PHONY: all obj obj/ obj/.\n"
+                "all: obj obj/ obj/.\n"
+                "obj obj/ obj/.:\n\t@echo '$@' >> selected\n",
+                modes=(MODES[2],)):
+            self.invoke(launch=False)
+            for goal in ("obj/.", "obj/", "obj"):
+                subprocess.run(["sh", "./ninja.sh", "-j2", "--", "./" + goal],
+                               cwd=root, check=True, capture_output=True, timeout=20)
+                self.assertEqual((root / "selected").read_text(), goal + "\n")
+                (root / "selected").unlink()
+
+    def test_exported_existing_directory_goal(self):
+        for root in self.cases(
+                ".PHONY: all obj\nall: obj obj/\n"
+                "obj:\n\t@touch wrong\n"
+                "obj/:\n\t@mkdir -p $@\n\t@echo '$@' >> created\n",
+                modes=(MODES[2],)):
+            (root / "obj").mkdir()
+            self.invoke(launch=False)
+            for existing in (True, False):
+                if not existing:
+                    (root / "obj").rmdir()
+                subprocess.run(["sh", "./ninja.sh", "obj/"], cwd=root,
+                               check=True, capture_output=True, timeout=20)
+                self.assertFalse((root / "wrong").exists())
+                self.assertTrue((root / "obj").is_dir())
+                self.assertEqual((root / "created").exists(), not existing)
 
     def test_shell_assignment_and_immediate_forms(self):
         for root in self.cases(
@@ -473,6 +568,29 @@ class MakeSemantics(unittest.TestCase):
                 self.invoke("--jobserver-style=pipe", "-j2", "all")
             else:
                 self.assertIn("fifo", self.invoke("--jobserver-style=pipe", fail=True).stderr)
+
+    def test_pattern_include_peers_share_a_single_remake(self):
+        # Kbuild includes ./include/config/auto.conf and its unprefixed
+        # .cmd peer. Both must use the same stem for the syncconfig recipe.
+        for existing in (False, True):
+            files = {"seed": ""}
+            if existing:
+                files.update({"inc/config": "", "inc/config.cmd": ""})
+            for root in self.cases(
+                    "all:\n\t@echo '$(READY)' > result\n"
+                    "include ./inc/config inc/config.cmd\n"
+                    "%/config %/config.cmd: seed\n"
+                    "\t@echo '$*' >> remakes\n"
+                    "\t@mkdir -p inc\n"
+                    "\t@echo 'READY := yes' > inc/config\n"
+                    "\t@touch inc/config.cmd\n", files):
+                if existing:
+                    for name in ("inc/config", "inc/config.cmd"):
+                        os.utime(root / name, (1, 1))
+                self.invoke("-j8")
+                self.invoke("-j8")
+                self.assertEqual((root / "remakes").read_text(), "inc\n")
+                self.assertEqual((root / "result").read_text(), "yes\n")
 
     def test_escaped_include_and_warning(self):
         for root in self.cases(

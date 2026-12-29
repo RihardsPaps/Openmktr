@@ -22,6 +22,11 @@ std::string NinjaLaunchPlan::Encode() const {
     AppendGraphString(name, &bytes);
     AppendGraphString("", &bytes);
   }
+  for (const auto& [name, alias] : directory_aliases) {
+    AppendGraphString("directory", &bytes);
+    AppendGraphString(name, &bytes);
+    AppendGraphString(alias, &bytes);
+  }
   return bytes;
 }
 
@@ -44,8 +49,17 @@ bool NinjaLaunchPlan::Decode(const std::string& bytes) {
     return false;
   while (!data.empty()) {
     std::string kind, name, value;
-    if (exports.size() + unsets.size() >= 65536 || !take(&kind) ||
-        !take(&name) || !take(&value) || !IsShellIdentifier(name))
+    if (exports.size() + unsets.size() + directory_aliases.size() >= 65536 ||
+        !take(&kind) || !take(&name) || !take(&value))
+      return false;
+    if (kind == "directory") {
+      if ((!HasSuffix(name, "/.") && !HasSuffix(name, "/")) || value.empty() ||
+          value.front() == '-' ||
+          !directory_aliases.emplace(name, value).second)
+        return false;
+      continue;
+    }
+    if (!IsShellIdentifier(name))
       return false;
     if (kind == "set")
       exports.emplace_back(std::move(name), std::move(value));

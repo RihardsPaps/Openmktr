@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Preserve a final dot component in Make directory targets.
 // Share wildcard unquoting between text operations and static rules.
 // Exclude directory components when extracting a suffix.
 // Recognize directory goals even with repeated separators.
@@ -451,9 +452,15 @@ void NormalizePath(std::string* o) {
 
 void NormalizeMakePath(std::string* o) {
   const bool trailing_slash = o->size() > 1 && o->back() == '/';
+  // Directory creation rules use "obj/." so that $(@D) expands to "obj".
+  const bool trailing_dot = HasSuffix(*o, "/.");
   NormalizePath(o);
-  if (trailing_slash && !o->empty() && o->back() != '/')
+  if (o->empty())
+    return;
+  if ((trailing_slash || trailing_dot) && o->back() != '/')
     o->push_back('/');
+  if (trailing_dot)
+    o->push_back('.');
 }
 
 std::string_view RulePath(std::string_view word,

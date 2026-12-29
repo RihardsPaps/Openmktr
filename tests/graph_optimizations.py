@@ -1181,8 +1181,9 @@ class GraphOptimizations(unittest.TestCase):
             ".PHONY: all dir\nall: a b dir\na b: dir/\n"
             "a: .KATI_TAGS = $(if $(shell rmdir dir),removed,removed)\n"
             "a:\n\t@printf a > $@\nb:\n\t@test -d dir && printf b > $@\n"
-            "dir:\n\t@mkdir -p dir\ndir/:\n\t@mkdir -p dir\n")
-        # Visit the existing directory alias before the tag removes it.
+            "dir:\n\t@mkdir -p dir\n")
+        # A directory input without its own rule is filtered only while it
+        # exists. Visit the source before the tag removes it.
         self.run_tool("--emit-ninja=.", "-j32", *ALL_FEATURES,
                       "dir/", "all")
         graph = (self.root / "build.ninja").read_text()
@@ -1193,6 +1194,22 @@ class GraphOptimizations(unittest.TestCase):
                        timeout=30)
         self.assertEqual((self.root / "a").read_text(), "a")
         self.assertEqual((self.root / "b").read_text(), "b")
+
+    def test_directory_producer_survives_emission_effects(self):
+        (self.root / "dir").mkdir()
+        self.makefile(
+            ".PHONY: all dir\nall: a b dir\na b: dir/\n"
+            "a: .KATI_TAGS = $(if $(shell rmdir dir),removed,removed)\n"
+            "a b:\n\t@test -d dir && printf '$@' > $@\n"
+            "dir:\n\t@touch plain\ndir/:\n\t@mkdir -p dir\n")
+        self.run_tool("--emit-ninja=.", "-j32", *ALL_FEATURES, "dir/", "all")
+        self.assertFalse((self.root / "dir").exists())
+        subprocess.run(["ninja", "-j32"], cwd=self.root, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=30)
+        for name in ("a", "b"):
+            self.assertEqual((self.root / name).read_text(), name)
+        self.assertTrue((self.root / "plain").exists())
 
     def test_shared_prerequisite_fragments_preserve_duplicates_and_target_scopes(self):
         (self.root / "first").write_text("ready")

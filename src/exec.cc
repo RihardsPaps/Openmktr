@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Match normalized remake roots while preserving include diagnostics.
 // Coordinate archive writers and stop query recipes at the first pending
 // command. Observe member timestamps and serialize updates to the same archive.
 // Visit double-colon entries independently and report recipe and peer outcomes.
@@ -1415,9 +1416,9 @@ class Executor {
     auto root = found->second;
     if (reported_includes_.insert(root).second) {
       for (const auto& inc : ce_.evaluator()->missing_includes())
-        if (inc.required && inc.filename == root.str())
-          fprintf(stderr, "%s:%d: %s: %s\n", LOCF(inc.loc), root.c_str(),
-                  strerror(inc.error));
+        if (inc.required && TrimLeadingCurdir(inc.filename) == root.str())
+          fprintf(stderr, "%s:%d: %s: %s\n", LOCF(inc.loc),
+                  inc.filename.c_str(), strerror(inc.error));
     }
     return true;
   }
@@ -1430,7 +1431,7 @@ class Executor {
                  Intern(TrimLeadingCurdir(name.str()))) &&
              std::none_of(g_flags.makefiles.begin(), g_flags.makefiles.end(),
                           [target = name](const char* f) {
-                            return target.str() == f;
+                            return target.str() == TrimLeadingCurdir(f);
                           }) &&
              std::find(g_flags.targets.begin(), g_flags.targets.end(), name) ==
                  g_flags.targets.end()))

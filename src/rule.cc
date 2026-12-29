@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Keep directory spellings in wildcard inputs and static target patterns.
 // Expand archive lists and match member patterns inside the archive.
 // Parse deferred input names and quoted static pattern wildcards.
 // Expand archive member lists and deferred stem-dependent inputs.
@@ -241,14 +242,8 @@ void Rule::ParseInputs(const std::string_view& inputs_str) {
       const auto& files = Glob(trimmed);
 
       if (!files.empty()) {
-        for (const std::string& file : files) {
-          std::string normalized_file(TrimLeadingCurdir(file));
-          if (normalized_file.find("../") == std::string::npos &&
-              normalized_file != "..")
-            NormalizePath(&normalized_file);
-          Symbol input_sym = Intern(normalized_file);
-          add_input(input_sym);
-        }
+        for (const std::string& file : files)
+          add_input(Intern(RulePath(file, &scratch)));
         return;
       }
     }
@@ -352,7 +347,7 @@ void Rule::ParsePrerequisites(const std::string_view& line,
 
   for (std::string_view target_pattern : WordScanner(target_prereq)) {
     std::string normalized_target_pattern(TrimLeadingCurdir(target_pattern));
-    NormalizePath(&normalized_target_pattern);
+    NormalizeMakePath(&normalized_target_pattern);
     std::string literal;
     const size_t wildcard = UnquotePattern(normalized_target_pattern, &literal);
     if (wildcard == literal.npos)
