@@ -470,6 +470,23 @@ class MakeSemantics(unittest.TestCase):
                 self.assertEqual((root / "selected").read_text(), goal + "\n")
                 (root / "selected").unlink()
 
+    def test_exported_existing_directory_goal(self):
+        for root in self.cases(
+                ".PHONY: all obj\nall: obj obj/\n"
+                "obj:\n\t@touch wrong\n"
+                "obj/:\n\t@mkdir -p $@\n\t@echo '$@' >> created\n",
+                modes=(MODES[2],)):
+            (root / "obj").mkdir()
+            self.invoke(launch=False)
+            for existing in (True, False):
+                if not existing:
+                    (root / "obj").rmdir()
+                subprocess.run(["sh", "./ninja.sh", "obj/"], cwd=root,
+                               check=True, capture_output=True, timeout=20)
+                self.assertFalse((root / "wrong").exists())
+                self.assertTrue((root / "obj").is_dir())
+                self.assertEqual((root / "created").exists(), not existing)
+
     def test_shell_assignment_and_immediate_forms(self):
         for root in self.cases(
                 "A != printf 'one\\ntwo\\n'; exit 6\n"

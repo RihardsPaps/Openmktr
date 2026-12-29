@@ -1560,14 +1560,11 @@ class NinjaGenerator {
         ++rule_id_;
       if (!nn.node)
         continue;
-      // Ninja folds "obj/." and "obj/" into "obj". Assign conflicting
-      // producers private phony names, keeping Make's spelling in recipes.
+      // Ninja folds "obj/." and "obj/" into "obj". Give each conflicting
+      // producer its own name even if the directory already exists. A later
+      // invocation of the exported graph may need to recreate it.
       const Symbol output = nn.node->output;
-      if (HasDirectoryPeer(output) &&
-          (HasSuffix(output.str(), "/.") || nn.node->is_phony ||
-           !nn.node->deps.empty() || !nn.node->order_onlys.empty() ||
-           !nn.node->validations.empty() || g_flags.always_make ||
-           !IsExistingDirectoryAlias(output))) {
+      if (HasDirectoryPeer(output)) {
         directory_aliases_.emplace(
             output, Intern(DirectoryMarker(output.str()) + ".alias"));
       }
@@ -2981,13 +2978,6 @@ class NinjaGenerator {
         silent_noop || vpath_source_alias ? empty : nn.commands;
     const bool vpath_output = node->vpath_provider.IsValid() &&
                               !node->is_phony && !vpath_source_alias;
-
-    // Make distinguishes "doc" from "doc/", but Ninja normalizes both to
-    // the same path.  If the directory already exists and "doc" is another
-    // target, the directory recipe is unnecessary and would emit a duplicate
-    // Ninja output.  Its prerequisite edges are omitted for the same reason.
-    if (IsExistingDirectoryAlias(node->output))
-      return;
 
     // An existing source file may match a silent dummy rule such as FFmpeg's
     // "%.h:; @:". It is an input, not a generated output: declaring it as an
