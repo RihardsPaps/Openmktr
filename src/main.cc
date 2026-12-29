@@ -1,4 +1,5 @@
 // FORK MODIFICATION NOTICE (2026)
+// Share include remake roots across leading current-directory prefixes.
 // Resolve explicit directory goals in exported Ninja graphs.
 // Hold the validated generation lease until managed Ninja finishes.
 // Defer indexing phony names until a makefile remake needs them.
@@ -1651,6 +1652,15 @@ static int Run(char** argv,
      */
     {
       std::vector<Symbol> include_targets;
+      std::unordered_set<Symbol> seen_includes;
+      // Match the rule spelling before implicit search. Otherwise "./inc/a"
+      // and "inc/b" get different stems in a multi-target pattern rule and
+      // can run the same include generator twice in parallel.
+      auto add_include = [&](std::string_view filename) {
+        const Symbol target = Intern(TrimLeadingCurdir(filename));
+        if (seen_includes.insert(target).second)
+          include_targets.push_back(target);
+      };
 
       // Most builds have no makefile to remake. Don't index every phony
       // target a second time just to discard the set on that path.
@@ -1704,7 +1714,7 @@ static int Run(char** argv,
           continue;
         const auto name = TrimLeadingCurdir(file);
         if (named.at(name) && !unconditional_outputs.count(name))
-          include_targets.push_back(Intern(file));
+          add_include(file);
       }
 
       for (const auto& include : ev.missing_includes()) {
@@ -1712,23 +1722,18 @@ static int Run(char** argv,
           skipped_remakes.insert(TrimLeadingCurdir(include.filename));
         if (has_unconditional_double_colon(include.filename))
           continue;
-        include_targets.push_back(Intern(include.filename));
+        add_include(include.filename);
       }
-      std::unordered_set<Symbol> seen_includes(include_targets.begin(),
-                                               include_targets.end());
       for (const auto& include : ev.included_makefiles()) {
         if (has_unconditional_double_colon(include))
           continue;
-        Symbol target = Intern(include);
-        if (seen_includes.insert(target).second) {
-          include_targets.push_back(target);
-        }
+        add_include(include);
       }
 
       if (g_flags.makefiles.empty() &&
           (!g_flags.eval_options.empty() || getenv("MAKEFILES"))) {
         for (const char* name : {"GNUmakefile", "makefile", "Makefile"})
-          include_targets.push_back(Intern(name));
+          add_include(name);
       }
       if (include_targets.empty())
         goto includes_done;
@@ -1856,9 +1861,10 @@ static int Run(char** argv,
           } else if (required(target) &&
                      (keep || !(target == root.second->output))) {
             for (const auto& inc : ev.missing_includes())
-              if (inc.required && target.str() == inc.filename)
+              if (inc.required &&
+                  target.str() == TrimLeadingCurdir(inc.filename))
                 fprintf(stderr, "%s:%d: Failed to remake makefile '%s'.\n",
-                        LOCF(inc.loc), target.c_str());
+                        LOCF(inc.loc), inc.filename.c_str());
           }
         }
         if (!result.failed && (g_flags.explain || g_flags.is_dry_run)) {

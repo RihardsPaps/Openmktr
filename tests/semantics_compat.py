@@ -569,6 +569,29 @@ class MakeSemantics(unittest.TestCase):
             else:
                 self.assertIn("fifo", self.invoke("--jobserver-style=pipe", fail=True).stderr)
 
+    def test_pattern_include_peers_share_a_single_remake(self):
+        # Kbuild includes ./include/config/auto.conf and its unprefixed
+        # .cmd peer. Both must use the same stem for the syncconfig recipe.
+        for existing in (False, True):
+            files = {"seed": ""}
+            if existing:
+                files.update({"inc/config": "", "inc/config.cmd": ""})
+            for root in self.cases(
+                    "all:\n\t@echo '$(READY)' > result\n"
+                    "include ./inc/config inc/config.cmd\n"
+                    "%/config %/config.cmd: seed\n"
+                    "\t@echo '$*' >> remakes\n"
+                    "\t@mkdir -p inc\n"
+                    "\t@echo 'READY := yes' > inc/config\n"
+                    "\t@touch inc/config.cmd\n", files):
+                if existing:
+                    for name in ("inc/config", "inc/config.cmd"):
+                        os.utime(root / name, (1, 1))
+                self.invoke("-j8")
+                self.invoke("-j8")
+                self.assertEqual((root / "remakes").read_text(), "inc\n")
+                self.assertEqual((root / "result").read_text(), "yes\n")
+
     def test_escaped_include_and_warning(self):
         for root in self.cases(
                 "include dir\\ name/rules.mk\nall:\n\t@echo '$(LABEL)' > result\n",
